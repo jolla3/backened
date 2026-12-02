@@ -14,6 +14,17 @@ const CENT = 0.01;
 
 const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 
+const createFarmerBalanceSnapshot = (storedBalance) => {
+  const rawBalance = Number(storedBalance ?? 0);
+  if (!Number.isFinite(rawBalance)) {
+    throw new Error('Farmer balance is not a finite number');
+  }
+  return {
+    rawBalance,
+    roundedBalance: round2(rawBalance),
+  };
+};
+
 const amountsMatch = (a, b) => Math.abs(round2(a) - round2(b)) < CENT;
 
 const money = (n) => {
@@ -164,6 +175,7 @@ const computeClosingOutstandingBalance = (totalPayable, resolutionAmount) =>
 
 module.exports = {
   round2,
+  createFarmerBalanceSnapshot,
   money,
   amountsMatch,
   getPeriodBounds,

@@ -17,10 +17,10 @@ const updateFarmerBalance = async (farmerId, newBalance, ledgerId, session = nul
   const filter = { _id: farmerId, ...condition };
 
   if (session) {
-    const result = await Farmer.findOneAndUpdate(filter, { $set: update }, { session, new: false });
+    const result = await Farmer.findOneAndUpdate(filter, { $set: update }, { session, returnDocument: 'before' });
     return result;
   } else {
-    const result = await Farmer.findOneAndUpdate(filter, { $set: update }, { new: false });
+    const result = await Farmer.findOneAndUpdate(filter, { $set: update }, { returnDocument: 'before' });
     return result;
   }
 };

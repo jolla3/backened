@@ -31,6 +31,7 @@ const {
   round2,
   money,
   amountsMatch,
+  createFarmerBalanceSnapshot,
   getPeriodBounds,
   getNairobiYearMonth,
   isPeriodClosed,
@@ -703,7 +704,8 @@ const settleBatch = async (batchId, userId, cooperativeId, ip = null) => {
         throw new Error(`Farmer ${settlement.farmerId} not found`);
       }
 
-      const farmerCurrentBalance = round2(farmer.currentBalance || 0);
+      const balanceSnapshot = createFarmerBalanceSnapshot(farmer.currentBalance);
+      const farmerCurrentBalance = balanceSnapshot.roundedBalance;
 
       // Live ledger wallet (ALL time) — must match farmer.currentBalance.
       // Do NOT compare currentBalance to *period* closing: by the time we settle
@@ -829,7 +831,7 @@ const settleBatch = async (batchId, userId, cooperativeId, ip = null) => {
             ledgerDoc._id,
             session,
             {
-              currentBalance: farmerCurrentBalance,
+              currentBalance: balanceSnapshot.rawBalance,
               cooperativeId: coopId,
             }
           );
@@ -1392,7 +1394,8 @@ const approveSettlementOverride = async (
       .session(session);
     if (!farmer) throw new Error('Farmer not found');
 
-    const farmerCurrentBalance = round2(farmer.currentBalance || 0);
+    const balanceSnapshot = createFarmerBalanceSnapshot(farmer.currentBalance);
+      const farmerCurrentBalance = balanceSnapshot.roundedBalance;
 
     // Negative balance = debt to cooperative: never pay out, debt stays.
     let payout = 0;
@@ -1442,7 +1445,7 @@ const approveSettlementOverride = async (
           ledgerDoc._id,
           session,
           {
-            currentBalance: farmerCurrentBalance,
+            currentBalance: balanceSnapshot.rawBalance,
             cooperativeId: coopId,
           }
         );
