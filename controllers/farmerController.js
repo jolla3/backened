@@ -207,7 +207,7 @@ const exportFarmersExcel = async (req, res) => {
     ]);
 
     const cooperativeName = cooperative?.name || '';
-    const workbook = await createFarmersListWorkbook(farmers, { cooperativeName });
+    const workbook = await createFarmersListWorkbook(farmers);
     const filename = buildFarmersListFilename({ cooperativeName });
 
     res.setHeader(

@@ -21,7 +21,7 @@ const totalFill = {
  * @returns {Promise<ExcelJS.Workbook>}
  */
 const createMonthlySummaryWorkbook = async (paymentResult) => {
-  const { cooperative, period, rows, totals } = paymentResult;
+  const { rows, totals } = paymentResult;
   const wb = new ExcelJS.Workbook();
   wb.creator = 'MaziwaSmart';
   wb.created = new Date();
@@ -88,26 +88,6 @@ const createMonthlySummaryWorkbook = async (paymentResult) => {
   totalRow.getCell('bonuses').numFmt = moneyFmt;
   totalRow.getCell('adjustments').numFmt = moneyFmt;
   totalRow.getCell('netPayout').numFmt = moneyFmt;
-
-  // Metadata sheet
-  const meta = wb.addWorksheet('Meta');
-  meta.columns = [
-    { header: 'Field', key: 'field', width: 22 },
-    { header: 'Value', key: 'value', width: 40 },
-  ];
-  meta.addRow({ field: 'Cooperative', value: cooperative.name });
-  meta.addRow({ field: 'Year', value: period.year });
-  meta.addRow({ field: 'Month', value: period.month });
-  meta.addRow({
-    field: 'Period Start (UTC)',
-    value: period.periodStart.toISOString(),
-  });
-  meta.addRow({
-    field: 'Period End (UTC)',
-    value: period.periodEnd.toISOString(),
-  });
-  meta.addRow({ field: 'Farmer Rows', value: rows.length });
-  meta.addRow({ field: 'Source', value: 'Ledger (settleable types)' });
 
   return wb;
 };

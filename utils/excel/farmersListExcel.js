@@ -16,10 +16,9 @@ const inactiveFill = {
 
 /**
  * @param {Array<object>} farmers - normalized farmer rows
- * @param {{ cooperativeName?: string }} metadata
  * @returns {Promise<ExcelJS.Workbook>}
  */
-const createFarmersListWorkbook = async (farmers, metadata = {}) => {
+const createFarmersListWorkbook = async (farmers) => {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'MaziwaSmart';
   wb.created = new Date();
@@ -74,25 +73,6 @@ const createFarmersListWorkbook = async (farmers, metadata = {}) => {
         cell.fill = inactiveFill;
       });
     }
-  });
-
-  const meta = wb.addWorksheet('Meta');
-  meta.columns = [
-    { header: 'Field', key: 'field', width: 22 },
-    { header: 'Value', key: 'value', width: 40 },
-  ];
-  if (metadata.cooperativeName) {
-    meta.addRow({ field: 'Cooperative', value: metadata.cooperativeName });
-  }
-  meta.addRow({ field: 'Exported At', value: new Date().toISOString() });
-  meta.addRow({ field: 'Farmer Count', value: farmers.length });
-  meta.addRow({
-    field: 'Active Count',
-    value: farmers.filter((f) => f.active !== false).length,
-  });
-  meta.addRow({
-    field: 'With Bank Account',
-    value: farmers.filter((f) => String(f.accountNumber || '').trim()).length,
   });
 
   return wb;
