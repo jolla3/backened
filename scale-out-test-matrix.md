@@ -52,11 +52,11 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | WS-07 | Cooperative isolation | Users from two cooperatives attempt cross-room access | User receives only authorized cooperative events |
 | WS-08 | Role isolation | Regular user attempts admin/staff room | Access denied |
 | WS-09 | User private room | User attempts another user's room | Access denied |
-| WS-10 | Event compatibility | Run real frontend event flows against new backend | Existing event names/payloads expected by actual frontend remain compatible |
+| WS-10 | Event compatibility | Run flows from each verified deployed Socket.IO consumer against new backend | Existing event names/payloads expected by those actual consumers remain compatible |
 | WS-11 | Global admin room removal | Attempt to subscribe to legacy global admin room | No unauthenticated or cross-cooperative access |
 | WS-12 | No sensitive payload | Inspect emitted event payloads | No bearer token, password, Redis URL or secret included |
 | WS-13 | Publisher audit | Trigger every real backend event publisher | Each emitter uses authorized room and expected payload |
-| WS-14 | CORS/origin | Connect from allowed and disallowed browser origins | Only approved origins are accepted according to configured policy |
+| WS-14 | CORS/origin | For verified browser-based socket consumers, connect from allowed and disallowed origins | Only approved browser origins are accepted; native Android client behaviour is tested separately if applicable |
 
 ## D. Cross-instance Redis adapter
 

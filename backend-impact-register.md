@@ -3,7 +3,7 @@
 **Purpose:** Preserve the small but important details in the existing Dairy Hub backend that can be affected by adding a load balancer and Redis.  
 **Repository:** jolla3/backened  
 **Audited revision:** b30735995d3d6f68eb11ef6d6529474969de097d (4 December 2026)  
-**Status:** Source-backed review; implementation and final production frontend contract still pending.
+**Status:** Source-backed review; implementation, Android POS endpoint verification and final deployed socket-consumer contract still pending.
 
 This register supplements PRD.md and architecture.md. It is deliberately focused on existing runtime behaviour and risks, not every unrelated CRUD endpoint.
 
@@ -94,7 +94,7 @@ The stale window can be up to the remaining five-minute TTL. This is not merely 
 - It accepts socket.on('join', room) and passes the client-supplied room directly to socket.join(room).
 - It exports emitToAdmin(event, data), which emits to a global room named admin.
 - No Socket.IO handshake JWT middleware is present in the inspected websocket/index.js.
-- The complete list of emitToAdmin callers, additional event publishers and actual frontend consumers is not yet verified.
+- The complete list of emitToAdmin callers, additional event publishers and actual deployed socket consumers is not yet verified.
 
 ### Why this must be fixed before Redis fan-out
 
@@ -109,7 +109,7 @@ A client can request membership in any room name, including admin. Redis adapter
 - Replace global admin room with a cooperative-scoped room model.
 - Check server authorization for every protected room.
 - Enforce JWT expiry for connected sockets.
-- Confirm every event name, payload and emitter call site against the real frontend before changing room/event contracts.
+- Confirm every event name, payload and emitter call site against the real deployed socket consumers before changing room/event contracts.
 - Keep event payloads free of tokens, secrets and cross-cooperative data.
 - Treat CORS/origin validation separately from authentication.
 
@@ -272,6 +272,6 @@ A credential-shaped value was found in commented legacy SMS configuration. Its v
 
 ## 12. Scope and audit limitations
 
-The source inspection confirms the behaviours above. The complete event-emitter call-site inventory and the actual operational frontend remain open. Do not infer that an emitter helper is unused merely because its call sites were not yet verified. Before implementation, search the entire checked-out backend and the confirmed frontend for socket creation, emits, joins, rooms, namespaces and event names.
+The source inspection confirms the behaviours above. The complete event-emitter call-site inventory and the actual Android POS source/build/endpoint map and deployed socket-consumer inventory remain open. Do not infer that an emitter helper is unused merely because its call sites were not yet verified. Before implementation, search the entire checked-out backend and the confirmed deployed socket consumers for socket creation, emits, joins, rooms, namespaces and event names.
 
 Render and MongoDB infrastructure are out of scope. No app code or infrastructure is changed by this register.

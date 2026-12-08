@@ -37,16 +37,15 @@ A load balancer alone does not solve those application-level problems. Redis alo
 
 ## 3. Goals
 
-1. Allow multiple backend API instances to serve the same application behind a provider-neutral Layer 7 HTTP load balancer.
+1. Run multiple backend API instances behind a provider-neutral Layer 7 HTTP load balancer.
 2. Preserve the existing public API host, endpoint paths and Android POS wire contract.
 3. Keep the separately handled POS traffic path unchanged.
-2. Preserve authenticated Socket.IO connectivity through the load balancer.
-3. Deliver Socket.IO broadcasts across backend instances.
-4. Remove unsafe dependence on process-local authorization caches.
-5. Make shared cache behaviour consistent across instances.
-6. Keep SMS worker execution and rate limiting from multiplying merely because API instances are added.
-7. Make Redis outages, instance draining and recovery observable and predictable.
-8. Prove the design with integration tests that run two backend instances.
+4. Deliver authenticated Socket.IO broadcasts across backend instances where actual deployed consumers require it.
+5. Remove unsafe dependence on process-local authorization caches.
+6. Make shared cache behaviour consistent across instances.
+7. Keep SMS worker execution and rate limiting from multiplying merely because API instances are added.
+8. Make Redis outages, instance draining and recovery observable and predictable.
+9. Prove the design with two independent backend instances and the already-deployed Android POS build.
 
 ## 4. Non-goals
 
@@ -65,15 +64,22 @@ This work does not:
 
 ## 5. Requirements
 
-### FR-01: Load-balanced HTTP traffic
+### FR-01: Transparent HTTP load balancing
 
-The load balancer must distribute HTTP/API requests among healthy backend instances and stop assigning new requests to instances that are unhealthy or draining.
+The load balancer must distribute requests among healthy backend instances while preserving the existing client-facing endpoint contract.
 
-### FR-02: Socket.IO transport support
+- Keep the same public hostname/base URL used by the Android POS.
+- Keep every existing POS endpoint path and method unchanged.
+- Preserve request headers, authentication, payload formats, response formats and status-code semantics.
+- Do not redirect the Android POS to a new hostname, port, base path or endpoint.
+- Change only internal upstream selection and health-based routing.
+- Do not merge the POS traffic path into another pool if it is separately routed today.
 
-The load balancer must support WebSocket upgrades on the Socket.IO path, preserve upgraded connections, and use appropriate idle timeouts.
+### FR-02: Socket.IO transport compatibility
 
-When HTTP long-polling is enabled as a transport or fallback, all requests belonging to one Socket.IO polling session must be routed to the backend instance that created that session.
+The backend currently attaches Socket.IO to its HTTP server, but the deployed client(s) and their socket routes have not yet been verified. Do not assume the Android POS uses Socket.IO or that socket traffic traverses this HTTP load-balancer pool.
+
+Any socket routing, WebSocket upgrade, polling-affinity or client-compatibility decision must be based on the actual deployed consumer(s). Preserve existing socket paths, namespaces, events, payloads and authentication. If a verified client uses polling through a particular load-balancer pool, requests for one session must continue reaching the instance that created that session.
 
 ### FR-03: Cross-instance Socket.IO delivery
 
@@ -149,4 +155,4 @@ The earlier inspection of jolla3/maziwa-smart was the wrong repository selection
 
 ## 9. Definition of done
 
-The architecture documents agree with one another, the frontend transport contract is verified against the correct repository, the open decisions are resolved or explicitly accepted, and the two-instance test plan is executable. No application code is included in this PRD.
+The architecture documents agree with one another, the deployed Android POS build and endpoint contract are verified, the existing POS traffic route is preserved, actual Socket.IO consumers are verified where applicable, the open decisions are resolved or explicitly accepted, and the two-instance test plan is executable. No application code or Android client change is included in this PRD.

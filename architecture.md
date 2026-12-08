@@ -231,7 +231,7 @@ These are naming examples, not permission grants. Each join must be authorized s
 
 ### 8.3 Event contract
 
-Before implementation, inventory the actual emitted and received events, payload shapes, namespace names and room semantics from the confirmed frontend/backend pair. Preserve the existing product event contract unless a specific security defect requires a change.
+Before implementation, inventory the actual emitted and received events, payload shapes, namespace names and room semantics from the confirmed deployed socket consumer(s) and backend emitters. Do not assume the Android POS is one of those consumers. Preserve the existing product event contract unless a specific security defect requires a change.
 
 ## 9. Worker ownership
 
@@ -284,8 +284,8 @@ The implementation must explicitly close Socket.IO and Redis resources. Closing 
 |---|---|---|
 | API distribution | Two backend instances behind the test load balancer | Requests reach both instances |
 | Unhealthy removal | Fail one instance's readiness | Load balancer stops routing new work to it |
-| WebSocket upgrade | Connect client through the load balancer | Upgrade succeeds and remains open |
-| Polling affinity | Enable polling and issue repeated requests for one session | Every request reaches the originating instance |
+| WebSocket upgrade | Only if a verified socket route traverses this load balancer: connect through it | Existing upgrade succeeds and remains open; otherwise leave the separate socket route unchanged |
+| Polling affinity | Only if a verified consumer uses polling through this load balancer: issue repeated requests for one session | Every request reaches the originating instance |
 | Cross-node room broadcast | Client A connects to server A; event emitted on B | Authorized client A receives the event |
 | Room authorization | User attempts to join another cooperative/admin room | Server rejects or ignores unauthorized request |
 | Gateway revoke | Authenticate through A, revoke token/state, authenticate through B | B rejects the revoked credentials |
@@ -298,14 +298,14 @@ The implementation must explicitly close Socket.IO and Redis resources. Closing 
 
 | Decision | Current proposal | Status |
 |---|---|---|
-| Load balancer | External Layer 7, WebSocket-aware, health-aware | Proposed |
-| Sticky sessions | Required whenever polling is enabled | Conditional requirement |
-| Socket.IO adapter | Official Redis adapter | Proposed |
+| Load balancer | External Layer 7 HTTP balancer for its assigned pool; do not assume it owns the POS or socket routes | Proposed |
+| Sticky sessions | Required only when a verified polling consumer traverses a particular LB pool | Conditional requirement |
+| Socket.IO adapter | Official Redis adapter if multiple Socket.IO instances serve verified consumers | Conditional proposal |
 | Redis client | Existing ioredis package with separate publisher/subscriber/command connections | Proposed |
 | Gateway authorization cache | Do not trust local positive caches for security decisions | Required correction |
 | SMS worker | Single explicit owner, not per API replica | Proposed |
 | Redis Streams | Not needed unless durable event replay is proven necessary | Deferred |
-| Frontend transport | WebSocket primary; polling fallback only after actual deployed client verification | Open |
+| Socket transport | Establish only from actual deployed socket consumers; no default transport is selected for the Android POS | Open |
 | Provider/product selection | Not part of this architecture decision | Out of scope |
 
 ## 13. External references
