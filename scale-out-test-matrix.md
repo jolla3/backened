@@ -36,8 +36,8 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | LB-13 | Drain | Mark A draining while B stays healthy | LB stops assigning new work to A |
 | LB-14 | Long-lived socket drain | Only if sockets are verified to traverse this LB: drain A with connected clients | Client reconnection/state resync follows documented server disconnect policy |
 | LB-15 | Public endpoint preservation | Compare the configured browser-facing public hostname, TLS, base path and endpoint paths before and after the LB change | No URL/endpoint redirect or path change is visible to existing clients |
-| LB-17 | Ambiguous mutation response | API A commits a write but the response is dropped before the client receives it | The LB does not replay the POST/PUT/PATCH/DELETE to API B; existing application idempotency behavior remains unchanged |
 | LB-16 | Assigned ingress scope | Review route/host rules before and after the general HTTP LB change | Only the approved general/browser ingress is changed; POS handling remains outside the change set |
+| LB-17 | Ambiguous mutation response | API A commits a write but the response is dropped before the client receives it | The LB does not replay the POST/PUT/PATCH/DELETE to API B; existing application idempotency behavior remains unchanged |
 
 ## C. Socket authentication, rooms and event contracts
 

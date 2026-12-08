@@ -121,7 +121,7 @@ The infrastructure slice is ready for implementation review when all of the foll
 
 1. HTTP requests are served by both backend instances.
 2. Unhealthy and draining instances stop receiving new requests.
-3. WebSocket connections upgrade successfully through the load balancer.
+3. If the verified browser Socket.IO route traverses this load balancer, WebSocket upgrades succeed while preserving the existing browser transport contract.
 4. If polling is enabled, session affinity prevents cross-instance polling requests.
 5. A client connected to instance A receives an authorized event emitted by instance B.
 6. A client cannot join another cooperative's room or a privileged admin room by supplying a room name.
