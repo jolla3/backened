@@ -11,25 +11,38 @@
 
 ## Goal
 
-Run multiple backend API instances behind a Layer 7 load balancer while preserving the live Dairy Hub application's business rules, security and SMS delivery safety.
+Run multiple backend API instances behind the HTTP load balancer while preserving business rules, security and SMS delivery safety. The Android POS is a deployed client: its public host, endpoint paths and wire contract must remain unchanged, and its existing separate traffic path must not be merged or repointed.
 
 ## Target topology
 
-    Clients
-       |
-    Layer 7 Load Balancer
-       | HTTP + WebSocket Upgrade
-       +-----------------------------+
-       |                             |
-    API instance A                API instance B
-    Express + Socket.IO           Express + Socket.IO
-       |                             |
-       +--------- Shared Redis ------+
-                 Socket.IO Pub/Sub
-                 Selective cache
+    Existing general HTTP clients
+    Same public hostname and endpoint paths
+                   |
+          HTTP load balancer
+             /         \
+          API A       API B
+             \         /
+              Shared Redis
+       Pub/Sub for verified socket consumers
+       Selective non-authoritative cache
+
+    Android POS (existing installed build)
+                   |
+       Existing separate POS traffic path
+             (unchanged)
+                   |
+       Current backend route/pool
 
     One explicitly owned SMS worker
     Existing durable store remains authoritative
+
+## Android POS contract: hard gate
+
+- The production POS is Android. Changing server endpoint definitions can require a POS menu/client change and a new compile.
+- Do not change its configured host/base URL, endpoint paths, methods, headers, authentication, request/response shapes or status-code semantics.
+- The HTTP balancer changes internal upstream selection only. No Android recompile or client rollout is part of this project.
+- POS traffic has its own path according to the product owner. Keep it separate and unchanged until its live routing configuration is recorded and separately approved.
+- The earlier inspection of jolla3/maziwa-smart was the wrong repository and is withdrawn. It supplies no evidence about the Android POS or its socket contract.
 
 ## Non-negotiable preservation rules
 
@@ -62,8 +75,8 @@ Run multiple backend API instances behind a Layer 7 load balancer while preservi
 
 ## Open blockers
 
-- Correct operational Dairy Hub frontend and its namespace/transport/event contract.
-- Complete backend event publisher/call-site inventory.
+- Actual Android POS source/build, configured endpoint map and POS-specific traffic route.
+- Verified inventory of actual deployed Socket.IO consumers and backend event publishers/call sites; do not assume the POS is a socket consumer.
 - Redis server version and standard versus sharded adapter choice.
 - Explicit realtime behaviour while Redis is unavailable.
 - A tested single-owner SMS worker entry point.

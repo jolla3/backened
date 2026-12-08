@@ -113,31 +113,50 @@ A client can request membership in any room name, including admin. Redis adapter
 - Keep event payloads free of tokens, secrets and cross-cooperative data.
 - Treat CORS/origin validation separately from authentication.
 
-## 5. Frontend compatibility is not signed off
+## 5. Android POS compatibility and endpoint freeze
 
-The accessible older repository jolla3/maziwa-smart was inspected at commit b6c7e3ff8e11fe1a3881ed7a38baaa81155948a9. It is a candidate only, not the confirmed operational Dairy Hub frontend.
+### Product-owner facts
 
-Its package declares socket.io-client 4.8.3. Candidate clients:
-- AuthContext.js: root namespace, WebSocket then polling.
-- useAdminSocket.js: root namespace, WebSocket then polling.
-- chat useSocket.js: root namespace, WebSocket then polling.
-- DashboardPage.jsx: /monitor namespace, WebSocket only.
+- The production POS is an Android application.
+- Server-side endpoint changes can require changing the Android menu/client configuration and compiling a new POS build.
+- The product owner states POS traffic has its own path. The exact current route and upstream mapping still need to be recorded.
+- The existing endpoint contract and POS traffic path are not approved for change in this infrastructure slice.
 
-The first three list WebSocket before polling but do not set tryAllTransports. In Socket.IO 4.8, tryAllTransports defaults to false, so polling fallback is not guaranteed. The current backend file registers the default namespace only; /monitor is not registered there.
+### Audit correction
 
-The separate maziwa-smart-2.0-frontend repository is a scaffold. Do not use either candidate as the production contract. Identify the real Dairy Hub frontend, deployed commit and socket configuration before finalizing transport, namespace, event or room design.
+The earlier inspection of jolla3/maziwa-smart was an incorrect repository selection. It is withdrawn from the Dairy Hub evidence set. Its React code, socket.io-client version, transport ordering, /monitor namespace and event usage are not evidence about the Android POS and must not be used in architecture decisions.
+
+### Required compatibility evidence
+
+Before implementation, inspect the real Android POS source and deployed build/configuration, then record:
+
+- deployed build/version and current configured API base URL
+- scheme, host, port and any base path
+- endpoint paths, methods, required headers and authentication
+- request and response schemas, status codes and error envelopes
+- retry and timeout behaviour
+- actual POS route/load-balancer mapping
+- whether the Android application uses Socket.IO or another real-time transport
+
+### Non-negotiable design consequence
+
+The infrastructure rollout must work with the already-installed Android POS build. Preserve the public host and every client-facing endpoint detail. Only internal upstream routing may change. Do not require a menu edit, new header, URL migration, API response change, Android recompile, APK rebuild or client rollout.
+
+Keep the POS's separately handled traffic path separate. Do not silently place it in the new general HTTP pool.
+
+The backend's Socket.IO implementation is a separate concern. Only verify and change it against actual deployed socket consumers; do not assume the Android POS uses it.
 
 ## 6. Load balancer details that affect existing code
 
-- Route HTTP API and the Socket.IO path to the same compatible backend pool.
-- Support WebSocket Upgrade and Connection handling.
+- Route only the traffic assigned to this HTTP load balancer; do not merge the separately handled POS route into this pool.
+- Preserve the current Socket.IO route separately unless source/runtime evidence confirms it traverses this HTTP load balancer; if it does, preserve its path and upgrade behaviour.
 - Keep the load balancer idle timeout above the configured Socket.IO heartbeat window plus a margin.
-- If polling is enabled, sticky sessions are required. The Redis adapter does not remove affinity requirements.
+- If a verified socket consumer uses polling through this same pool, sticky sessions are required. The Redis adapter does not remove affinity requirements.
 - Cookie affinity needs verification against actual browser origin, SameSite/Secure behaviour and credential configuration. IP affinity is less reliable behind NAT/shared mobile egress.
 - app.js does not configure Express trust proxy.
 - gatewayController.rotateToken records req.ip or the connection remote address. Behind a proxy this can log the proxy address unless trust proxy is correctly set.
 - Trust only known proxy hops/addresses. Do not blindly trust arbitrary X-Forwarded-For or X-Forwarded-Proto supplied by clients.
-- Do not pick round-robin or least-connections without verifying the actual mix of short HTTP requests and long-lived socket sessions.
+- Select the balancing algorithm from the workload of the actual HTTP pool. Consider persistent sockets only if they are proven to traverse that pool.
 
 ## 7. Redis details
 

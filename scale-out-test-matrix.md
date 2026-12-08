@@ -13,8 +13,10 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | BASE-02 | Existing user JWT | Use valid, expired and invalid user tokens | Existing eight-hour expiry and signature validation are preserved |
 | BASE-03 | Gateway auth baseline | Authenticate valid/invalid gateway token with X-Gateway-Id | Existing intended gateway auth contract is recorded |
 | BASE-04 | Worker safety baseline | Run worker against queued, failed, low-credit and UNKNOWN jobs | Existing classification and no-duplicate rules are preserved |
-| BASE-05 | Actual frontend contract | Inspect deployed frontend code and exercise every socket namespace/transport/event | Namespace, auth, event and transport contract documented |
-| BASE-06 | Package worker command | Execute declared worker command in isolated environment | Entry point exists, starts only worker role and shuts down correctly |
+| BASE-05 | Android POS contract | Capture the currently deployed Android build and enumerate its configured base URL, endpoint paths, methods, headers, auth, payloads and responses | Existing POS API contract is frozen as a compatibility baseline |
+| BASE-06 | Android POS unchanged-build test | Run the already-installed/deployed POS build against the scaled environment without changing its menu/configuration or recompiling | Existing POS workflows continue to work; no client rebuild is needed |
+| BASE-07 | Actual socket consumer contract | Inspect only verified deployed Socket.IO consumers and exercise their namespace/transport/event contract | Real consumers and server event contract are documented; POS is not assumed to use Socket.IO |
+| BASE-08 | Package worker command | Execute declared worker command in isolated environment | Entry point exists, starts only worker role and shuts down correctly |
 
 ## B. Load balancer and transport
 
@@ -24,16 +26,18 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | LB-02 | Instance identity | Return non-sensitive instance identity in health/diagnostic endpoint | Request routing can be observed without leaking infrastructure secrets |
 | LB-03 | Unhealthy target | Make A fail readiness while B stays ready | New traffic stops reaching A |
 | LB-04 | Recovery | Restore A readiness | A returns to pool only after ready |
-| LB-05 | WebSocket upgrade | Connect through LB and inspect upgraded connection | Upgrade succeeds and remains open |
+| LB-05 | WebSocket upgrade | Only if the verified socket route traverses this LB: connect and inspect upgraded connection | Existing upgrade succeeds and remains open; otherwise the existing socket route stays unchanged |
 | LB-06 | Heartbeat timeout | Keep socket idle longer than ordinary HTTP timeout but within configured Socket.IO heartbeat contract | LB does not close healthy socket prematurely |
-| LB-07 | Polling affinity | If polling enabled, connect by polling and issue multiple requests for the same session | All polling requests reach session-owning instance |
-| LB-08 | Missing affinity negative test | Disable affinity in isolated test | Session-unknown failure is reproduced and confirms why affinity is required |
-| LB-09 | Affinity cookie | Test cookie scope, SameSite, Secure and cross-origin credentials in supported browsers | Session affinity remains reliable |
-| LB-10 | WebSocket-only limitation | If selected, block WebSocket in test network | Client displays/reports failure as expected; no undocumented polling fallback is assumed |
+| LB-07 | Polling affinity | Only for a verified polling consumer using this LB: connect by polling and issue multiple requests for the same session | All polling requests reach session-owning instance |
+| LB-08 | Missing affinity negative test | Only for a verified polling consumer using this LB: disable affinity in isolated test | Session-unknown failure is reproduced and confirms why affinity is required |
+| LB-09 | Affinity cookie | Only if the selected socket consumer and LB affinity mechanism use cookies: test cookie scope, SameSite, Secure and credentials | Session affinity remains reliable without changing the POS contract |
+| LB-10 | WebSocket-only limitation | Only for a verified WebSocket-only consumer: block WebSocket in test network | Client displays/reports failure as expected; no undocumented polling fallback is assumed |
 | LB-11 | Forwarded IP | Send request through known LB and compare audit IP to source test client | req.ip and audit IP reflect intended client source |
 | LB-12 | Forged forwarded header | Attempt direct or untrusted forwarded-header spoofing | Untrusted client cannot choose trusted source IP/protocol |
 | LB-13 | Drain | Mark A draining while B stays healthy | LB stops assigning new work to A |
-| LB-14 | Long-lived socket drain | Drain A with connected clients | Client reconnection/state resync follows documented server disconnect policy |
+| LB-14 | Long-lived socket drain | Only if sockets are verified to traverse this LB: drain A with connected clients | Client reconnection/state resync follows documented server disconnect policy |
+| LB-15 | Public endpoint preservation | Compare the configured public hostname, TLS, base path and endpoint paths before and after the LB change | No URL/endpoint redirect or path change is visible to existing clients |
+| LB-16 | POS route isolation | Inspect and exercise the current POS-specific route before and after general HTTP LB rollout | POS route and upstream mapping remain unchanged |
 
 ## C. Socket authentication, rooms and event contracts
 
@@ -155,7 +159,7 @@ The release owner records each test ID as PASS/FAIL/BLOCKED with test commit, en
 Production approval requires:
 
 - all security, gateway, worker, Redis and lifecycle tests passing
-- actual frontend transport and namespace contract verified
+- existing Android POS build and endpoint contract pass without a rebuild; actual socket consumers are independently verified where applicable
 - no duplicate SMS or stale gateway authorization
 - no cross-cooperative event leakage
 - Redis reconnect demonstrated

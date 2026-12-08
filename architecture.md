@@ -3,7 +3,7 @@
 **Status:** Draft proposal; no application code changed  
 **Backend repository:** jolla3/backened  
 **Audited revision:** b30735995d3d6f68eb11ef6d6529474969de097d  
-**Frontend verification:** Candidate inspected; actual Dairy Hub repository still unconfirmed
+**Client verification:** Production POS confirmed Android by product owner; source/build/API endpoint map unverified; unrelated MaziwaSmart repository inspection withdrawn
 
 ## 1. Purpose and boundaries
 
@@ -66,88 +66,93 @@ The backend repository was inspected at the audited revision stated above.
 
 ## 4. Target topology
 
-The load balancer is a separate network component. Redis is a shared coordination service. Neither belongs inside the Express request handler as a substitute for the backend's domain logic.
+The HTTP load balancer distributes only the traffic assigned to its configured pool. It must not silently change the public API contract or absorb a separately handled POS route.
 
-    Clients
-       |
-    Layer 7 Load Balancer
-       | HTTP + WebSocket Upgrade
-       +---------------------+
-       |                     |
-    API instance A        API instance B
-    Express + Socket.IO   Express + Socket.IO
-       |                     |
-       +------ Shared Redis -+
-               Pub/Sub adapter
-               Shared cache
-               Selective coordination
+    General HTTP clients
+    Existing hostname + paths
+             |
+    Existing public HTTP entrypoint / load balancer
+             |
+       +-----+-----+
+       |           |
+    API A        API B
+    Express      Express
+       |           |
+       +-- Shared Redis
+           Pub/Sub (for verified socket consumers)
+           Selective non-authoritative cache
 
-    Existing durable store remains unchanged.
-    One explicitly owned SMS worker is not multiplied with API replicas.
+    Android POS (existing installed build)
+             |
+    Current POS-specific traffic path
+    (keep unchanged; map exact components before rollout)
+             |
+    Current POS backend route/pool
+
+    One explicitly owned SMS worker remains separate from API replicas.
+    Existing durable store remains authoritative.
 
 Redis does not replace durable business records. The existing data store remains authoritative for cooperative entities, transactions, ledger entries, settlements, gateway state and queued SMS jobs.
 
-## 5. Load balancer contract
+**Endpoint compatibility rule:** internal upstream selection may change, but the public POS hostname/base URL, endpoint paths, HTTP methods, required headers, authentication, request/response shapes and status-code semantics must remain compatible with the currently deployed Android build.
 
-### 5.1 Routing
+## 5. HTTP load balancer contract
 
-- Route normal API requests to a pool of healthy API instances.
-- Route the Socket.IO path to the same API pool.
-- Support the WebSocket Upgrade and Connection headers correctly.
+### 5.1 Routing and endpoint preservation
+
+- Distribute only the traffic assigned to this HTTP load balancer's configured pool.
+- Preserve the same public hostname/base URL, TLS identity, ports and path mapping currently used by those clients.
+- Keep all Android POS endpoint paths, methods, required headers, authentication behaviour, request/response shapes and status-code semantics unchanged.
+- Do not redirect the Android POS to a new hostname, port, base path or endpoint.
+- Change internal upstream selection only; do not require a new Android menu configuration, app compile, APK or client rollout.
+- The product owner states that POS traffic has its own path. Preserve that route and its current pool. Do not merge or repoint it into the general HTTP pool without a separately approved, source-backed routing plan.
 - Preserve the original host, scheme and client-address information using standard forwarded headers.
 - Configure the backend to trust forwarded headers only from the known proxy/load-balancer network or hops. Do not blindly trust arbitrary forwarded headers.
-- Use a WebSocket idle timeout longer than the Socket.IO heartbeat interval plus an appropriate safety margin.
 - Stop sending new requests to an instance as soon as it is marked draining or unhealthy.
 
-Do not select a load-balancing algorithm solely by habit. The final choice should account for ordinary HTTP request duration and the number/duration of persistent WebSocket connections.
+Choose the balancing algorithm using the traffic characteristics of the pool this load balancer actually serves. Account for long-lived connections only if they are verified to traverse this same pool.
 
-### 5.2 Session affinity and transport policy
+### 5.2 Socket.IO is a separate compatibility gate
 
-Socket.IO's polling transport uses multiple HTTP requests for one logical connection. When polling is allowed, those requests must reach the same server instance. The Redis adapter does not remove this requirement.
+The backend currently attaches Socket.IO to its HTTP server. That fact does not prove that the Android POS uses Socket.IO, nor that the POS socket path is part of this HTTP load-balancer pool.
 
-The recommended target is:
-
-- WebSocket as the preferred transport.
-- Polling as an intentional fallback, if confirmed as a product requirement.
-- Sticky sessions enabled at the load balancer whenever polling is enabled.
-- A cookie-based affinity mechanism where the selected load balancer supports it reliably.
-
-If the product explicitly chooses WebSocket-only, sticky sessions are not needed for Socket.IO. That choice removes polling fallback, so it must be tested on networks where WebSocket connections may fail.
+- Identify every deployed Socket.IO consumer and its actual endpoint/path before changing socket routing.
+- If a socket path already traverses this load balancer, preserve its current public path and transport contract.
+- If socket traffic has a separate route, keep that route separate until a specific reviewed design changes it.
+- If a verified consumer uses HTTP long-polling, all requests belonging to one session must reach the instance that created it. Sticky sessions are required; the Redis adapter does not remove this requirement.
+- Apply WebSocket upgrade forwarding, heartbeat-compatible idle timeouts and polling affinity only to a pool that is confirmed to carry those socket connections.
+- Do not impose a new socket transport, namespace, cookie or client configuration on the Android POS as part of this HTTP scale-out.
 
 ### 5.3 Forwarded headers
 
 Configure Express proxy trust against the actual known proxy topology. Avoid app.set('trust proxy', true) unless the entire path is controlled and the trust assumptions have been validated. The value must not allow a direct client to forge source IP or protocol metadata.
 
-## 6. Frontend transport audit and compatibility blocker
+## 6. Android POS client and endpoint contract
 
-The accessible repository jolla3/maziwa-smart was inspected as a candidate only. Its default branch is master, and the relevant source snapshot is b6c7e3ff8e11fe1a3881ed7a38baaa81155948a9.
+The product owner has confirmed that the production POS is an **Android application**. A server-side endpoint change can require changing the Android menu/client configuration and compiling a new POS build. That dependency makes endpoint compatibility a hard release constraint.
 
-It is **not confirmed as the Dairy Hub frontend**. Its package is named maziwasmart, its README describes the older MaziwaSmart React application, and its socket/API assumptions do not line up with the current jolla3/backened backend. The separate jolla3/maziwa-smart-2.0-frontend repository is only a scaffold and is not the Dairy Hub client.
+The earlier inspection of jolla3/maziwa-smart was an incorrect repository selection. It is withdrawn from the Dairy Hub evidence set. Its React files, Socket.IO client version, transport list, namespace and event usage must not be used to infer anything about the Android POS. No POS transport or event contract was established by that inspection.
 
-The candidate's socket usage is:
+### Required verification before implementation
 
-| Frontend file | Namespace/target | Transport configuration |
-|---|---|---|
-| src/components/PrivateComponents/AuthContext.js | Root namespace | ['websocket', 'polling'] |
-| src/components/SUPERaDMIN/hook/useAdminSocket.js | Root namespace | ['websocket', 'polling'] |
-| src/components/globals/CHAT/chatroom/hooks/useSocket.js | Root namespace | ['websocket', 'polling'] |
-| src/components/SUPERaDMIN/pages/DashboardPage.jsx | /monitor namespace | ['websocket'] |
+Identify the actual Android POS source repository and deployed build. From the deployed source/configuration and the existing backend route definitions, record:
 
-The candidate declares socket.io-client 4.8.3. In Socket.IO 4.8+, tryAllTransports defaults to false. Therefore, listing WebSocket first and polling second does not by itself guarantee that polling will be attempted after a WebSocket failure. The inspected candidate does not set tryAllTransports: true or implement the documented fallback change in its connection-error handlers.
+- deployed application version/build identifier
+- configured base URL, hostname, scheme and port
+- every endpoint path and HTTP method used by the POS
+- required headers and authentication/token handling
+- request payloads, response payloads and status/error semantics
+- timeout, retry and reconnect behaviour
+- whether the POS uses HTTP only, WebSocket, Socket.IO or another transport
+- the current POS-specific traffic route/load balancer and its upstream mapping
 
-There is also a namespace mismatch worth verifying: the current backend registers a default-namespace io.on('connection') handler only. It does not register io.of('/monitor'). The candidate's dashboard connects to /monitor. Do not silently treat this candidate as the active client contract.
+### Compatibility rule
 
-Source links:
+The existing installed Android POS build must continue working without a menu/configuration change or a recompile. The new HTTP load balancer may change which internal API instance receives a request, but it must not change the client-facing endpoint contract.
 
-- [Candidate frontend package.json](https://github.com/jolla3/maziwa-smart/blob/b6c7e3ff8e11fe1a3881ed7a38baaa81155948a9/package.json)
-- [Candidate AuthContext.js](https://github.com/jolla3/maziwa-smart/blob/b6c7e3ff8e11fe1a3881ed7a38baaa81155948a9/src/components/PrivateComponents/AuthContext.js)
-- [Candidate useAdminSocket.js](https://github.com/jolla3/maziwa-smart/blob/b6c7e3ff8e11fe1a3881ed7a38baaa81155948a9/src/components/SUPERaDMIN/hook/useAdminSocket.js)
-- [Candidate chat useSocket.js](https://github.com/jolla3/maziwa-smart/blob/b6c7e3ff8e11fe1a3881ed7a38baaa81155948a9/src/components/globals/CHAT/chatroom/hooks/useSocket.js)
-- [Candidate DashboardPage.jsx](https://github.com/jolla3/maziwa-smart/blob/b6c7e3ff8e11fe1a3881ed7a38baaa81155948a9/src/components/SUPERaDMIN/pages/DashboardPage.jsx)
-- [Socket.IO client transport options](https://socket.io/docs/v4/client-options/)
-- [Socket.IO multi-node guidance](https://socket.io/docs/v4/using-multiple-nodes/)
+Do not add required client headers, change token format, rename routes, change JSON fields, change response envelopes, introduce redirects or move the POS to a new host as part of this work.
 
-**Blocking action:** identify the actual Dairy Hub frontend repository and re-run this transport/namespace audit before frontend code or final transport-specific decisions are made.
+The backend's Socket.IO implementation must be audited separately against its actual deployed consumers. Do not assume the Android POS is one of those consumers until its source or runtime evidence proves it.
 
 ## 7. Redis integration
 
@@ -300,7 +305,7 @@ The implementation must explicitly close Socket.IO and Redis resources. Closing 
 | Gateway authorization cache | Do not trust local positive caches for security decisions | Required correction |
 | SMS worker | Single explicit owner, not per API replica | Proposed |
 | Redis Streams | Not needed unless durable event replay is proven necessary | Deferred |
-| Frontend transport | WebSocket primary; polling fallback only after actual frontend verification | Open |
+| Frontend transport | WebSocket primary; polling fallback only after actual deployed client verification | Open |
 | Provider/product selection | Not part of this architecture decision | Out of scope |
 
 ## 13. External references
