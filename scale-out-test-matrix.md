@@ -13,9 +13,8 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | BASE-02 | Existing user JWT | Use valid, expired and invalid user tokens | Existing eight-hour expiry and signature validation are preserved |
 | BASE-03 | Gateway auth baseline | Authenticate valid/invalid gateway token with X-Gateway-Id | Existing intended gateway auth contract is recorded |
 | BASE-04 | Worker safety baseline | Run worker against queued, failed, low-credit and UNKNOWN jobs | Existing classification and no-duplicate rules are preserved |
-| BASE-05 | Android POS contract | Capture the currently deployed Android build and enumerate its configured base URL, endpoint paths, methods, headers, auth, payloads and responses | Existing POS API contract is frozen as a compatibility baseline |
-| BASE-06 | Android POS unchanged-build test | Run the already-installed/deployed POS build against the scaled environment without changing its menu/configuration or recompiling | Existing POS workflows continue to work; no client rebuild is needed |
-| BASE-07 | Actual socket consumer contract | Inspect only verified deployed Socket.IO consumers and exercise their namespace/transport/event contract | Real consumers and server event contract are documented; POS is not assumed to use Socket.IO |
+| BASE-05 | POS scope guard | Review the proposed change set and ingress scope | No Android POS source/build, endpoint configuration or existing traffic handling is changed; no Android build is required |
+| BASE-06 | Browser socket consumer contract | Inspect the verified browser Socket.IO client and exercise its namespace/transport/event contract | Browser consumer and server event contract are documented; Android POS is out of scope |
 | BASE-08 | Package worker command | Execute declared worker command in isolated environment | Entry point exists, starts only worker role and shuts down correctly |
 
 ## B. Load balancer and transport
@@ -30,14 +29,15 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | LB-06 | Heartbeat timeout | Keep socket idle longer than ordinary HTTP timeout but within configured Socket.IO heartbeat contract | LB does not close healthy socket prematurely |
 | LB-07 | Polling affinity | Only for a verified polling consumer using this LB: connect by polling and issue multiple requests for the same session | All polling requests reach session-owning instance |
 | LB-08 | Missing affinity negative test | Only for a verified polling consumer using this LB: disable affinity in isolated test | Session-unknown failure is reproduced and confirms why affinity is required |
-| LB-09 | Affinity cookie | Only if the selected socket consumer and LB affinity mechanism use cookies: test cookie scope, SameSite, Secure and credentials | Session affinity remains reliable without changing the POS contract |
+| LB-09 | Affinity cookie | Only if the browser socket consumer and LB affinity mechanism use cookies: test cookie scope, SameSite, Secure and credentials | Session affinity remains reliable without changing the browser client contract |
 | LB-10 | WebSocket-only limitation | Only for a verified WebSocket-only consumer: block WebSocket in test network | Client displays/reports failure as expected; no undocumented polling fallback is assumed |
 | LB-11 | Forwarded IP | Send request through known LB and compare audit IP to source test client | req.ip and audit IP reflect intended client source |
 | LB-12 | Forged forwarded header | Attempt direct or untrusted forwarded-header spoofing | Untrusted client cannot choose trusted source IP/protocol |
 | LB-13 | Drain | Mark A draining while B stays healthy | LB stops assigning new work to A |
 | LB-14 | Long-lived socket drain | Only if sockets are verified to traverse this LB: drain A with connected clients | Client reconnection/state resync follows documented server disconnect policy |
-| LB-15 | Public endpoint preservation | Compare the configured public hostname, TLS, base path and endpoint paths before and after the LB change | No URL/endpoint redirect or path change is visible to existing clients |
-| LB-16 | POS route isolation | Inspect and exercise the current POS-specific route before and after general HTTP LB rollout | POS route and upstream mapping remain unchanged |
+| LB-15 | Public endpoint preservation | Compare the configured browser-facing public hostname, TLS, base path and endpoint paths before and after the LB change | No URL/endpoint redirect or path change is visible to existing clients |
+| LB-17 | Ambiguous mutation response | API A commits a write but the response is dropped before the client receives it | The LB does not replay the POST/PUT/PATCH/DELETE to API B; existing application idempotency behavior remains unchanged |
+| LB-16 | Assigned ingress scope | Review route/host rules before and after the general HTTP LB change | Only the approved general/browser ingress is changed; POS handling remains outside the change set |
 
 ## C. Socket authentication, rooms and event contracts
 
@@ -46,7 +46,7 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | WS-01 | Missing token | Connect without handshake token | Connection rejected |
 | WS-02 | Invalid token | Connect with bad signature | Connection rejected |
 | WS-03 | Expired token | Connect with expired JWT | Connection rejected |
-| WS-04 | Token expiry while connected | Keep socket connected through token expiry policy | Socket is no longer authorized after expiry |
+| WS-04 | Token expiry while connected | Use a short-expiry test JWT and keep the socket connected through `exp` | Socket is disconnected at expiry; no refresh-token or Redis-session behavior is introduced |
 | WS-05 | Valid user | Connect with valid user JWT | Server stores verified identity in socket.data |
 | WS-06 | Arbitrary room join | Client attempts join('admin') and other arbitrary room names | Server does not honour client-selected privileged room |
 | WS-07 | Cooperative isolation | Users from two cooperatives attempt cross-room access | User receives only authorized cooperative events |
@@ -56,7 +56,7 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | WS-11 | Global admin room removal | Attempt to subscribe to legacy global admin room | No unauthenticated or cross-cooperative access |
 | WS-12 | No sensitive payload | Inspect emitted event payloads | No bearer token, password, Redis URL or secret included |
 | WS-13 | Publisher audit | Trigger every real backend event publisher | Each emitter uses authorized room and expected payload |
-| WS-14 | CORS/origin | For verified browser-based socket consumers, connect from allowed and disallowed origins | Only approved browser origins are accepted; native Android client behaviour is tested separately if applicable |
+| WS-14 | CORS/origin | Connect the verified browser socket consumer from allowed and disallowed origins | Only approved browser origins are accepted; no Android client transport test is in scope |
 
 ## D. Cross-instance Redis adapter
 
@@ -76,7 +76,7 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | RED-12 | Redis restart | Restart Redis under connected API nodes | Recovery occurs without silent adapter misreporting |
 | RED-13 | Channel prefix | Run staging and test prefixes against same Redis test service | No cross-environment event delivery |
 | RED-14 | ACL denial | Use client without required Pub/Sub permissions | Connection fails visibly; no fallback to insecure open Redis |
-| RED-15 | Redis secret hygiene | Inspect logs and key names | No raw tokens, passwords or Redis URLs exposed |
+| RED-15 | Redis secret hygiene | Inspect adapter configuration and logs | No raw tokens, passwords or Redis URLs exposed; no generic shared-cache keys are introduced |
 | RED-16 | Adapter compatibility | Validate lockfile peer dependencies and runtime Socket.IO version | Adapter and server versions compatible |
 | RED-17 | Connection-state recovery | Attempt recovery feature with standard adapter | System does not claim unsupported recovery |
 
@@ -92,10 +92,10 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | GW-06 | Gateway status | Change status through heartbeat/provision lifecycle on A | B does not rely on stale security-sensitive metadata |
 | GW-07 | needs_update | Set gateway to needs_update | Every node enforces existing denial rule |
 | GW-08 | Revoked device | Mark device revoked and invalidate gateway | Every node rejects device |
-| GW-09 | Cache key sensitivity | Inspect Redis keys/values if any auth caching remains | Raw gateway token is never included |
-| GW-10 | Redis outage during revoke | Redis unavailable when gateway is revoked | Security decision does not fail open or rely on missed invalidation |
-| GW-11 | Mongoose DTO | Inspect any cached gateway metadata | No secret/plainSecret/token fields serialized |
-| GW-12 | Audit IP | Rotate token through LB | Recorded IP is the intended client IP, not forged header or proxy address |
+| GW-09 | No shared gateway cache | Inspect Redis adapter configuration/keys | No gateway token, authorization result or metadata cache is introduced in Redis |
+| GW-10 | Redis outage during revoke | Redis unavailable when gateway is revoked | Gateway authorization still checks authoritative state and does not fail open |
+| GW-11 | Stale local document | Warm local gateway document, revoke/change state through A, authenticate through B | Security-sensitive state is not accepted from stale process-local cache |
+| GW-12 | Audit IP | Rotate token through the general LB | Recorded IP is the intended client IP, not a forged header or proxy address |
 
 ## F. SMS worker and recovery safety
 
@@ -103,7 +103,7 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 |---|---|---|---|
 | SMS-01 | Two API processes | Start A and B in API-only role | Neither starts a worker |
 | SMS-02 | Single worker owner | Start designated worker role | Exactly one worker process is active |
-| SMS-03 | Worker count alarm | Accidentally start second worker in isolated test | Ownership guard or operational alarm detects it |
+| SMS-03 | Worker count alarm | Accidentally start second worker in isolated test | Operational alert detects more than one active worker; desired worker replica count is one |
 | SMS-04 | Global sending rate | Process queued jobs under configured rate | Total provider rate does not multiply with API replica count |
 | SMS-05 | Credit block | Cause provider insufficient-credit result | Worker enters existing credit-block/cooldown behaviour |
 | SMS-06 | Credit block recovery | Exercise current probe/recovery behaviour | Existing block semantics preserved |
@@ -130,7 +130,7 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | LIFE-04 | Redis startup failure | Start with unavailable Redis | API and realtime readiness follow documented policy |
 | LIFE-05 | Health live | Probe liveness | Reports process state only |
 | LIFE-06 | Health ready | Probe API readiness | Reports ability to serve normal API work |
-| LIFE-07 | Health realtime | Disconnect Redis publisher/subscriber | Reports realtime degraded independently |
+| LIFE-07 | Health realtime | Disconnect Redis publisher/subscriber | Reports realtime degraded independently; API readiness remains healthy where API routes do not depend on Redis |
 | LIFE-08 | Draining state | Mark instance draining | Readiness fails before close begins |
 | LIFE-09 | Socket.IO close | Shut down node with live WebSocket clients | Clients are explicitly disconnected and reconnect path is verified |
 | LIFE-10 | Redis close | Shut down node | All Redis clients close cleanly |
@@ -159,7 +159,8 @@ The release owner records each test ID as PASS/FAIL/BLOCKED with test commit, en
 Production approval requires:
 
 - all security, gateway, worker, Redis and lifecycle tests passing
-- existing Android POS build and endpoint contract pass without a rebuild; actual socket consumers are independently verified where applicable
+- Android POS source, build, endpoint and traffic handling remain untouched; no Android build is required
+- verified browser socket consumers and publisher audiences are covered
 - no duplicate SMS or stale gateway authorization
 - no cross-cooperative event leakage
 - Redis reconnect demonstrated

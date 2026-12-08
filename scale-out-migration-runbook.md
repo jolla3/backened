@@ -11,29 +11,26 @@
 - Do not make a half-upgraded Socket.IO pool appear healthy.
 - Do not use FLUSHDB, delete unknown Redis keys or clear unrelated data.
 - Do not log tokens, secret values, Redis URLs or sensitive event payloads.
-- Do not infer the Android POS contract from an unrelated web repository. The earlier React repository inspection was the wrong repository and is withdrawn.
+- Do not expand this migration into Android POS source, build or endpoint work; POS remains outside scope.
 - Every stage has a test gate. A failed gate stops progression.
 
-## 2. Gate 0: verify Android POS compatibility and freeze the baseline
+## 2. Gate 0: freeze the general API baseline and scope
 
 Before implementation:
 
-1. Identify the actual Android POS source repository and the currently deployed build/version.
-2. Record the exact configured POS base URL, hostname, scheme, port and base path from the installed build/configuration.
-3. Inventory every POS endpoint path, HTTP method, required header, authentication rule, request payload, response shape, status code and error envelope used by the deployed build.
-4. Record the current POS-specific traffic route/load balancer and upstream mapping. The product owner states POS traffic has its own path; preserve it and do not merge it with the general HTTP pool.
-5. Capture the existing installed POS build as the compatibility client for pre-cutover and post-cutover tests. No Android menu/configuration change, recompile, APK rebuild or client rollout is in scope.
-6. Identify which other deployed clients, if any, use Socket.IO. Do not assume the Android POS uses it. For each real socket consumer, record endpoint/path, namespace, transport, auth, cookies/credentials, reconnection, room joins and event listeners.
-7. Inventory backend Socket.IO publishers and consumers, event names, namespaces, payload shapes and room membership. Include helpers imported indirectly by services/controllers.
-8. Record current backend commit and package-lock versions.
-9. Record current API error rate, request latency, connected sockets, SMS sending rate, worker activity and queued/processing/unknown SMS counts.
-10. Record current gateway revoke/rotate behaviour and test it on the single-instance baseline.
-11. Confirm Redis server version/topology before selecting classic or sharded adapter.
-12. Confirm the same JWT verification secret and token configuration will be supplied to every API instance.
-13. Verify Redis credentials, ACLs, TLS and private network exposure. Do not put secrets in documentation or logs.
-14. Review the commented legacy SMS configuration credential finding separately. Confirm validity with the provider and rotate if required.
+1. Record the backend baseline commit and locked dependency versions.
+2. Record the existing browser API origin and the intended general HTTP ingress; do not change the browser-visible URL or API contract.
+3. Verify the browser Socket.IO origin, path, namespace, transport, JWT handshake and reconnect behavior from the actual deployed configuration where available.
+4. Inventory the six browser dashboard event subscriptions and every backend publisher/call site, including each event's intended audience.
+5. Record current API error rate, request latency, connected browser sockets, SMS sending rate, worker activity and queued/processing/UNKNOWN SMS counts.
+6. Record current gateway revoke/rotate behaviour and test it on the single-instance baseline.
+7. Confirm Redis server version, connectivity, credentials, ACLs and TLS requirements.
+8. Confirm every API instance uses the same JWT verification secret/settings and synchronized clocks.
+9. Confirm the load balancer's trusted proxy chain and current host/path handling for the selected general/browser ingress.
 
-**Gate:** the installed Android POS build, its endpoint map and its existing traffic route are recorded and frozen; real Socket.IO consumers are identified separately; the single-instance baseline is captured. No endpoint change or Android rebuild is allowed in this project.
+**POS boundary:** do not inspect, build, reconfigure or migrate the Android POS. Its existing API endpoints and traffic handling are outside this rollout and must remain unchanged. No Android/npm build is a gate.
+
+**Gate:** the general/browser API baseline, browser socket contract, backend publisher inventory, gateway revoke/rotate behavior, worker metrics and Redis connectivity assumptions are recorded. The POS is untouched and excluded from this implementation plan.
 
 ## 3. Gate 1: separate API and worker lifecycle
 
@@ -65,7 +62,7 @@ Required behaviour:
 3. Construct Redis clients with explicit lifecycle and readiness tracking.
 4. Attach the Socket.IO adapter before accepting socket connections.
 5. Do not start the API listener until its declared readiness conditions are satisfied.
-6. If Redis is unavailable but API operation is allowed, expose API readiness separately from realtime readiness and apply the chosen socket failure policy.
+6. Do not block ordinary API startup indefinitely on Redis. Keep API readiness independent where existing API dependencies permit; keep realtime readiness degraded until both adapter connections are ready.
 7. Add stable instance identity to health and logs.
 8. Add liveness, API readiness, realtime readiness and draining state.
 9. Configure Express trust proxy only for the actual trusted proxy chain.
@@ -77,16 +74,15 @@ Required behaviour:
 
 Before attaching Redis fan-out:
 
-1. Add handshake JWT verification using the existing eight-hour user token contract.
-2. Reject invalid/expired tokens.
-3. Define what happens when a connected socket reaches token expiry; it must not stay authorized indefinitely.
-4. Remove arbitrary client-selected join(room) handling.
-5. Define cooperative-scoped rooms derived from authenticated identity and authorization rules.
-6. Replace the global admin room with cooperative-aware membership.
-7. Verify server-side authorization for user, admin, staff and any device-specific rooms.
-8. Establish the actual event publisher/consumer contract and preserve payload compatibility.
-9. Validate browser origins independently of authentication.
-10. Ensure no event contains raw tokens, secrets or another cooperative's data.
+1. Add handshake JWT verification using the existing stateless user-token contract and shared verification configuration.
+2. Reject missing, invalid and expired tokens.
+3. Use the existing eight-hour `exp`; disconnect the socket when it expires. Do not introduce a refresh-token endpoint, new token format or Redis session. After expiry, the browser uses the existing login flow.
+4. Remove arbitrary client-selected `join(room)` handling.
+5. Inventory every publisher and its actual audience before defining room names. Do not replace the legacy global admin audience until cooperative-admin and platform-admin recipients are distinguished.
+6. Derive room membership server-side from verified identity and authorization; preserve existing event names/payloads unless a reviewed security fix requires a contract change.
+7. Validate browser origins independently of authentication.
+8. Ensure no event contains raw tokens, secrets or another cooperative's data.
+9. Do not add Developer Portal socket authentication; its current key-based interaction remains HTTP-only unless a real socket requirement is identified.
 
 **Gate:** tests prove a client cannot join another user's or cooperative's private room. Existing legitimate event consumers can still connect and receive only their authorized events.
 
@@ -94,13 +90,13 @@ Before attaching Redis fan-out:
 
 1. Select a compatible official Socket.IO Redis adapter release based on installed Socket.IO version and Redis topology.
 2. Decide classic versus sharded adapter only after confirming Redis server version and expected scale.
-3. Create separate publisher, subscriber and ordinary command/cache connections.
+3. Create publisher and subscriber Redis connections only. Do not create a third command/cache connection because generic shared caching is removed from v1.
 4. Await and track readiness/reconnection for each connection.
 5. Use a unique environment/application channel prefix.
 6. Configure ACLs and restrict Pub/Sub channels.
 7. Attach the adapter before accepting client connections.
 8. Add safe event fan-out diagnostics that do not disclose payload secrets.
-9. Add the selected Redis outage policy.
+9. Add the Redis outage policy: ordinary API remains ready where independent of Redis; realtime is marked degraded until both Pub/Sub connections recover.
 10. Verify cross-instance broadcasts with one client on each instance.
 11. Verify Redis recovery and subscription restoration.
 12. Confirm no one expects the standard adapter to replay missed events; clients must refetch API state.
@@ -114,7 +110,7 @@ Perform this before exposing multiple API instances to gateway traffic.
 - Remove or neutralize process-local positive token authorization caching.
 - Do not copy the current gateway token cache key into Redis because it contains the raw bearer token.
 - Re-check gateway/device status from the authoritative source or use a design with a proven immediate revocation guarantee.
-- If non-security gateway metadata remains cached, define safe DTO fields, TTL and every invalidation mutation.
+- Do not introduce a Redis gateway metadata cache in this phase. If a local non-security metadata cache is retained, it must not contain approval/revocation/token fields used in authorization.
 - Test warmed-cache scenarios: authenticate on B, revoke device on A, then authenticate on B; authenticate on B, rotate token on A, then test old and new tokens on B.
 - Test gateway state changes including pending, revoked and needs_update.
 - Test device approval/revocation and provisioning transitions.
@@ -124,19 +120,18 @@ Perform this before exposing multiple API instances to gateway traffic.
 
 ## 8. Gate 6: HTTP load balancer preparation
 
-- Configure the load balancer only for the traffic pool it is intended to serve.
-- Preserve the current public hostname/base URL, TLS identity, port, path mapping and all existing POS endpoint paths.
-- Preserve methods, required headers, authentication behaviour, request/response shapes and status/error semantics.
-- Do not redirect Android POS clients to a new hostname or route.
-- Change only internal upstream selection and health-based target membership.
-- Keep the separately handled POS traffic route and its current upstream mapping unchanged. Do not merge POS traffic into the general HTTP pool.
+- Configure the load balancer only for the selected general/browser traffic pool.
+- Preserve the existing browser-visible public API origin, TLS identity, port, path mapping, methods, headers, authentication, request/response shapes and status/error semantics.
+- Change only internal upstream selection and health-based target membership for that general/browser ingress.
+- Do not inspect, reconfigure, redirect or migrate the Android POS. Its current API and traffic handling remain outside this change.
 - Configure health checks and draining so new HTTP requests stop going to unhealthy/draining instances.
 - Configure trusted forwarded headers and Express proxy trust only for the actual known proxy chain.
 - Select the balancing algorithm from the observed workload of this HTTP pool.
 - Apply WebSocket upgrade, heartbeat timeout and polling-affinity settings only if the actual socket route is verified to traverse this same pool. Otherwise leave its existing route alone.
-- Do not add Android headers, cookies, endpoint changes or transport requirements.
+- Do not add required client headers, cookies, endpoint changes or transport requirements.
+- Disable automatic replay of POST, PUT, PATCH and DELETE requests after ambiguous upstream failures. Preserve current idempotency keys and test a committed write whose response is dropped.
 
-**Gate:** two-instance HTTP distribution and target health/draining pass; the original Android POS build works unchanged through its existing route; no public endpoint or POS traffic-path changes have occurred.
+**Gate:** two-instance general/browser HTTP distribution, endpoint compatibility, no-mutation-replay behavior, target health/draining and trusted-proxy tests pass. The Android POS has not been changed or brought into the new pool.
 
 ## 9. Gate 7: controlled live cutover
 
@@ -146,7 +141,7 @@ Recommended cutover:
 
 1. Have all new API instances running the same application release and adapter configuration in an isolated pool.
 2. Verify health, security and two-instance delivery before routing real traffic.
-3. Prepare a planned realtime reconnect window or drain existing old-generation sockets while the HTTP API remains available.
+3. Prepare a planned browser realtime reconnect window or drain existing old-generation sockets while the HTTP API remains available.
 4. Ensure every instance receiving new socket connections has the compatible Redis adapter and room-auth code.
 5. Route the socket pool only after the compatible instances are ready.
 6. Keep the old generation isolated from the new socket pool until its existing sockets are drained.
@@ -200,4 +195,4 @@ Rollback procedure:
 
 ## 12. Final release gate
 
-Do not declare the migration complete until all rows in scale-out-test-matrix.md pass, the deployed Android POS build and endpoint contract are verified and actual socket consumers are verified where applicable, the worker role is singular, rollback has been rehearsed, and monitoring shows stable behaviour. No release is justified by a successful health check alone.
+Do not declare the migration complete until all applicable rows in scale-out-test-matrix.md pass, the browser socket consumers and event audiences are verified, the worker role is singular, mutation replay is disabled, rollback has been rehearsed, and monitoring shows stable behaviour. The Android POS is outside this release gate and must remain untouched. No release is justified by a successful health check alone.

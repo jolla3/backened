@@ -3,7 +3,7 @@
 **Purpose:** Preserve the small but important details in the existing Dairy Hub backend that can be affected by adding a load balancer and Redis.  
 **Repository:** jolla3/backened  
 **Audited revision:** b30735995d3d6f68eb11ef6d6529474969de097d (4 December 2026)  
-**Status:** Source-backed review; implementation, Android POS endpoint verification and final deployed socket-consumer contract still pending.
+**Status:** Source-backed review; implementation and final deployed browser socket-consumer/event contract still pending. Android POS source/build inspection is outside this project.
 
 This register supplements PRD.md and architecture.md. It is deliberately focused on existing runtime behaviour and risks, not every unrelated CRUD endpoint.
 
@@ -41,8 +41,9 @@ Split construction from startup and shutdown. Build the Express app without open
 - All API instances must use the same JWT verification secret and compatible verification settings.
 - Instance clock drift must not create inconsistent expiry decisions.
 - Do not add a Redis session store merely because Redis is being added.
-- Socket handshake authentication must follow the same token claims and eight-hour expiry policy.
-- A socket must not retain protected access after its JWT expires.
+- Socket handshake authentication must follow the same existing token verification rules and eight-hour expiry.
+- Disconnect a socket when its JWT expires; do not add a refresh-token flow or Redis session.
+- The current stateless JWT model does not provide immediate user/role revocation on every request; any stronger revocation requirement is a separate authentication change.
 - User role/cooperative changes are not checked against the database by the inspected middleware on every request. Any decision to introduce immediate user revocation is a separate policy change, not a hidden side effect of this infrastructure work.
 
 ## 3. Gateway authorization: critical cross-instance risk
@@ -113,46 +114,20 @@ A client can request membership in any room name, including admin. Redis adapter
 - Keep event payloads free of tokens, secrets and cross-cooperative data.
 - Treat CORS/origin validation separately from authentication.
 
-## 5. Android POS compatibility and endpoint freeze
+## 5. Android POS boundary (out of scope)
 
-### Product-owner facts
+The Android POS client, its existing endpoints and its current traffic handling are explicitly outside this work. No POS repository/source inspection, endpoint inventory, build, configuration change, API contract change or route migration is required. Do not make POS operation dependent on the new general/browser load-balancer pool. The browser application's POS monitoring screen remains part of the web frontend and is not the Android POS client.
 
-- The production POS is an Android application.
-- Server-side endpoint changes can require changing the Android menu/client configuration and compiling a new POS build.
-- The product owner states POS traffic has its own path. The exact current route and upstream mapping still need to be recorded.
-- The existing endpoint contract and POS traffic path are not approved for change in this infrastructure slice.
-
-### Audit correction
-
-The earlier inspection of jolla3/maziwa-smart was an incorrect repository selection. It is withdrawn from the Dairy Hub evidence set. Its React code, socket.io-client version, transport ordering, /monitor namespace and event usage are not evidence about the Android POS and must not be used in architecture decisions.
-
-### Required compatibility evidence
-
-Before implementation, inspect the real Android POS source and deployed build/configuration, then record:
-
-- deployed build/version and current configured API base URL
-- scheme, host, port and any base path
-- endpoint paths, methods, required headers and authentication
-- request and response schemas, status codes and error envelopes
-- retry and timeout behaviour
-- actual POS route/load-balancer mapping
-- whether the Android application uses Socket.IO or another real-time transport
-
-### Non-negotiable design consequence
-
-The infrastructure rollout must work with the already-installed Android POS build. Preserve the public host and every client-facing endpoint detail. Only internal upstream routing may change. Do not require a menu edit, new header, URL migration, API response change, Android recompile, APK rebuild or client rollout.
-
-Keep the POS's separately handled traffic path separate. Do not silently place it in the new general HTTP pool.
-
-The backend's Socket.IO implementation is a separate concern. Only verify and change it against actual deployed socket consumers; do not assume the Android POS uses it.
+The release change set must not alter POS-related client configuration or existing POS ingress/route handling. If the selected general ingress cannot be changed without touching that existing POS handling, stop and revise the ingress scope.
 
 ## 6. Load balancer details that affect existing code
 
-- Route only the traffic assigned to this HTTP load balancer; do not merge the separately handled POS route into this pool.
+- Route only the selected general/browser traffic assigned to this HTTP load balancer. Existing Android POS API/traffic handling remains unchanged and is not part of this pool or cutover.
 - Preserve the current Socket.IO route separately unless source/runtime evidence confirms it traverses this HTTP load balancer; if it does, preserve its path and upgrade behaviour.
 - Keep the load balancer idle timeout above the configured Socket.IO heartbeat window plus a margin.
 - If a verified socket consumer uses polling through this same pool, sticky sessions are required. The Redis adapter does not remove affinity requirements.
-- Cookie affinity needs verification against actual browser origin, SameSite/Secure behaviour and credential configuration. IP affinity is less reliable behind NAT/shared mobile egress.
+- Cookie affinity needs verification against the actual browser origin, SameSite/Secure behaviour and credential configuration. IP affinity is less reliable behind NAT/shared egress.
+- Do not automatically replay POST, PUT, PATCH or DELETE requests after ambiguous upstream failures. A backend may have committed before the response was lost; preserve existing idempotency semantics and test this failure case.
 - app.js does not configure Express trust proxy.
 - gatewayController.rotateToken records req.ip or the connection remote address. Behind a proxy this can log the proxy address unless trust proxy is correctly set.
 - Trust only known proxy hops/addresses. Do not blindly trust arbitrary X-Forwarded-For or X-Forwarded-Proto supplied by clients.
@@ -166,15 +141,14 @@ The backend's Socket.IO implementation is a separate concern. Only verify and ch
 - config/redis.js constructs one ioredis client directly from process.env.REDIS_URL.
 - The module is not imported in the inspected app.js startup or websocket/index.js.
 - Its try/catch catches synchronous constructor failures. Connection errors occur asynchronously and are logged through an error listener.
-- App startup does not await Redis readiness.
+- App startup does not await Redis readiness. Ordinary API startup must not wait indefinitely for Redis; realtime readiness stays degraded until publisher and subscriber recover.
 - The module does not provide separate publisher, subscriber and ordinary command-client lifecycle.
 
 ### Required design
 
-- Use separate publisher, subscriber and command/cache clients.
+- Use separate publisher and subscriber clients only; no generic shared cache or command-based Redis feature is in scope.
 - Track ready, reconnecting, error and end states separately.
 - Attach the selected Socket.IO adapter before accepting socket connections.
-- Do not use the subscriber connection for ordinary cache commands.
 - Add bounded startup/readiness behaviour and explicit close/quit handling.
 - Keep Redis private, authenticated and least-privileged, with TLS where required.
 - Use application/environment channel prefixes. Redis Pub/Sub channels are not isolated by Redis database number.
@@ -272,6 +246,6 @@ A credential-shaped value was found in commented legacy SMS configuration. Its v
 
 ## 12. Scope and audit limitations
 
-The source inspection confirms the behaviours above. The complete event-emitter call-site inventory and the actual Android POS source/build/endpoint map and deployed socket-consumer inventory remain open. Do not infer that an emitter helper is unused merely because its call sites were not yet verified. Before implementation, search the entire checked-out backend and the confirmed deployed socket consumers for socket creation, emits, joins, rooms, namespaces and event names.
+The source inspection confirms the behaviours above. The complete event-emitter call-site inventory and deployed browser socket-consumer inventory remain open. Do not infer that an emitter helper is unused merely because its call sites were not yet verified. Before implementation, search the entire checked-out backend and the browser client for socket creation, emits, joins, rooms, namespaces and event names.
 
 Render and MongoDB infrastructure are out of scope. No app code or infrastructure is changed by this register.

@@ -11,41 +11,35 @@
 
 ## Goal
 
-Run multiple backend API instances behind the HTTP load balancer while preserving business rules, security and SMS delivery safety. The Android POS is a deployed client: its public host, endpoint paths and wire contract must remain unchanged, and its existing separate traffic path must not be merged or repointed.
+Run the selected general/browser API traffic across multiple backend instances while preserving business rules, authorization and SMS delivery safety. The Android POS and its existing API/traffic handling are out of scope and remain untouched; no POS source inspection or Android build is required.
 
 ## Target topology
 
-    Existing general HTTP clients
-    Same public hostname and endpoint paths
+    Existing general/browser API origin
                    |
           HTTP load balancer
              /         \
           API A       API B
              \         /
-              Shared Redis
-       Pub/Sub for verified socket consumers
-       Selective non-authoritative cache
+         Shared Redis
+      Socket.IO Pub/Sub only
 
-    Android POS (existing installed build)
-                   |
-       Existing separate POS traffic path
-             (unchanged)
-                   |
-       Current backend route/pool
+    Android POS API/traffic handling
+       unchanged; outside this rollout
 
     One explicitly owned SMS worker
     Existing durable store remains authoritative
 
-## Android POS contract: hard gate
+## Android POS boundary
 
-- The production POS is Android. Changing server endpoint definitions can require a POS menu/client change and a new compile.
-- Do not change its configured host/base URL, endpoint paths, methods, headers, authentication, request/response shapes or status-code semantics.
-- The HTTP balancer changes internal upstream selection only. No Android recompile or client rollout is part of this project.
-- POS traffic has its own path according to the product owner. Keep it separate and unchanged until its live routing configuration is recorded and separately approved.
-- The earlier inspection of jolla3/maziwa-smart was the wrong repository and is withdrawn. It supplies no evidence about the Android POS or its socket contract.
+- Android POS is out of scope. Do not inspect or modify its source, build, API endpoints, authentication or current traffic handling.
+- Do not run an Android/npm build. No POS update, endpoint migration or client rollout is required.
+- Keep the existing POS API and ingress behavior as deployed. The new load balancer serves only the selected general/browser traffic.
+- Dairy Hub web's `/pos` page is POS monitoring and remains part of the browser application; it is not the Android POS client.
 
 ## Non-negotiable preservation rules
 
+- Redis is used only for Socket.IO Pub/Sub in v1; no generic shared cache, Redis session, distributed worker lock or global rate limiter.
 - No financial/cooperative records move into Redis.
 - Existing eight-hour stateless user JWT behaviour is not silently changed.
 - Gateway tokens remain separate from user JWTs.
@@ -55,7 +49,7 @@ Run multiple backend API instances behind the HTTP load balancer while preservin
 - Preserve conditional SMS job claims, idempotency and provider rate-limit rules.
 - API replica count must not multiply SMS worker count or global send rate.
 - Socket events are notifications; durable API data is the source of truth.
-- Redis outage must be visible. Pub/Sub messages missed during outage are not replayed.
+- Redis outage must be visible as realtime degradation. Pub/Sub messages missed during outage are not replayed. API availability is independent when ordinary routes do not require Redis.
 - No mixed old in-memory/new Redis-adapter socket pool may be declared cluster healthy.
 - Do not use FLUSHDB or change durable business records during rollback.
 
@@ -75,12 +69,11 @@ Run multiple backend API instances behind the HTTP load balancer while preservin
 
 ## Open blockers
 
-- Actual Android POS source/build, configured endpoint map and POS-specific traffic route.
-- Verified inventory of actual deployed Socket.IO consumers and backend event publishers/call sites; do not assume the POS is a socket consumer.
-- Redis server version and standard versus sharded adapter choice.
+- Verified browser Socket.IO consumer and backend event publisher/audience inventory.
+- Redis server version and adapter compatibility; start with the standard adapter unless evidence requires otherwise.
 - Explicit realtime behaviour while Redis is unavailable.
 - A tested single-owner SMS worker entry point.
-- Any change to current stateless JWT freshness/revocation policy.
+- Browser socket JWT expiry behavior and verified event audience/room rules. Keep the existing eight-hour stateless token; no refresh-token flow or Redis session.
 
 ## Release gate
 

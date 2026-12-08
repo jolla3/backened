@@ -17,11 +17,9 @@ The people and systems affected by this infrastructure slice are:
 - **Registered devices and SMS gateways:** authenticate to the backend and exchange operational data.
 - **Application operators:** maintain backend availability, real-time delivery and safe instance replacement.
 
-The production POS is an **Android application**. It uses backend endpoint configuration already present in the deployed client. Changing server endpoint definitions or the client-facing API contract can require an Android menu/configuration change and a new compiled build.
+The Android POS is explicitly outside this infrastructure change. Its current client, API endpoints, authentication, payloads and existing traffic handling remain untouched. This work does not require inspecting the POS source, changing its endpoint configuration, running an Android build or validating a new POS release. The general load-balancer change must not alter the existing POS route or make POS operation depend on the new pool.
 
-The product owner also states that POS traffic has its own path. Its exact routing components still need to be recorded from the live deployment, but this project must not merge, repoint or alter that path by assumption.
-
-The existing domain workflows, API contract and POS behaviour are not being redesigned by this project.
+The existing domain workflows and API contracts are not being redesigned by this project.
 
 ## 2. Problem statement
 
@@ -37,15 +35,15 @@ A load balancer alone does not solve those application-level problems. Redis alo
 
 ## 3. Goals
 
-1. Run multiple backend API instances behind a provider-neutral Layer 7 HTTP load balancer.
-2. Preserve the existing public API host, endpoint paths and Android POS wire contract.
-3. Keep the separately handled POS traffic path unchanged.
-4. Deliver authenticated Socket.IO broadcasts across backend instances where actual deployed consumers require it.
-5. Remove unsafe dependence on process-local authorization caches.
-6. Make shared cache behaviour consistent across instances.
-7. Keep SMS worker execution and rate limiting from multiplying merely because API instances are added.
+1. Run the selected general/browser API traffic across multiple backend API instances behind a provider-neutral Layer 7 load balancer.
+2. Preserve the existing browser-visible public API origin, endpoint paths and wire contract.
+3. Leave the Android POS client, its current API usage and its existing traffic handling completely unchanged and outside this rollout.
+4. Deliver authenticated Socket.IO broadcasts across backend instances only for verified browser consumers that need them.
+5. Remove unsafe dependence on process-local positive authorization caches.
+6. Use Redis only for the required Socket.IO Pub/Sub adapter in this phase; do not introduce a generic shared application cache.
+7. Keep SMS worker ownership and provider rate limiting independent of API replica count.
 8. Make Redis outages, instance draining and recovery observable and predictable.
-9. Prove the design with two independent backend instances and the already-deployed Android POS build.
+9. Prove the design with two independent backend instances and browser/API regression tests.
 
 ## 4. Non-goals
 
@@ -56,9 +54,8 @@ This work does not:
 - Change database schemas or durable business records.
 - Move the SMS queue or durable jobs into Redis.
 - Replace the existing authentication model or redesign cooperative business workflows.
-- Modify, reconfigure, recompile or rebuild the Android POS client.
-- Change the Android POS public hostname/base URL, paths, methods, headers, authentication, request/response shapes or status-code semantics.
-- Merge the separately handled POS traffic path into the general HTTP pool.
+- Inspect, modify, reconfigure, compile or rebuild the Android POS client, or change its existing endpoint/traffic handling.
+- Add a generic Redis shared-cache layer, Redis-backed browser sessions, distributed worker locks or global Redis rate limiting.
 - Introduce Redis Cluster, Redis Sentinel or sharded Pub/Sub without a demonstrated need.
 - Treat Redis Pub/Sub as durable event storage.
 
@@ -66,20 +63,18 @@ This work does not:
 
 ### FR-01: Transparent HTTP load balancing
 
-The load balancer must distribute requests among healthy backend instances while preserving the existing client-facing endpoint contract.
+The load balancer must distribute only the selected general/browser API traffic among healthy backend instances while preserving its existing public client contract. The Android POS remains outside this change and continues using its current endpoints and traffic handling without modification.
 
-- Keep the same public hostname/base URL used by the Android POS.
-- Keep every existing POS endpoint path and method unchanged.
-- Preserve request headers, authentication, payload formats, response formats and status-code semantics.
-- Do not redirect the Android POS to a new hostname, port, base path or endpoint.
-- Change only internal upstream selection and health-based routing.
-- Do not merge the POS traffic path into another pool if it is separately routed today.
+- Preserve the existing browser-visible API origin, path mapping, methods, headers, authentication, payloads, responses and status/error semantics.
+- Change only internal upstream selection and health-based routing for the selected general/browser pool.
+- Do not redirect, reconfigure or reroute the Android POS as part of this work. If the current ingress arrangement cannot isolate the selected traffic without altering POS handling, stop the rollout rather than changing the POS path.
+- The load balancer must not automatically replay POST, PUT, PATCH or DELETE requests after an ambiguous upstream failure. Preserve existing application idempotency behaviour; do not add new client headers or change request contracts.
 
 ### FR-02: Socket.IO transport compatibility
 
-The backend currently attaches Socket.IO to its HTTP server, but the deployed client(s) and their socket routes have not yet been verified. Do not assume the Android POS uses Socket.IO or that socket traffic traverses this HTTP load-balancer pool.
+The backend currently attaches Socket.IO to its HTTP server. The browser client in Dairy Hub web is the consumer under review. Verify its deployed origin, path, namespace, transport, authentication and reconnect behaviour before changing socket routing. The Android POS is not part of this socket audit or this rollout.
 
-Any socket routing, WebSocket upgrade, polling-affinity or client-compatibility decision must be based on the actual deployed consumer(s). Preserve existing socket paths, namespaces, events, payloads and authentication. If a verified client uses polling through a particular load-balancer pool, requests for one session must continue reaching the instance that created that session.
+Preserve the browser's existing socket contract. If the verified browser client uses polling through the selected load-balancer pool, requests for one session must continue reaching the instance that created that session.
 
 ### FR-03: Cross-instance Socket.IO delivery
 
@@ -89,11 +84,9 @@ A Socket.IO event emitted by one healthy backend instance must reach eligible cl
 
 Socket connections must authenticate using the application's established identity token. Clients must not be able to choose arbitrary privileged rooms. Room membership must be derived and authorized on the server.
 
-### FR-05: Shared cache consistency
+### FR-05: No generic shared cache in v1
 
-Any cache used by multiple instances must have a defined key namespace, TTL, invalidation behaviour and failure policy.
-
-A cached positive gateway-token decision must not remain an authorization source after token revocation or rotation.
+Redis is used only for Socket.IO Pub/Sub in this phase. Do not add a generic shared application cache or move gateway authorization decisions into Redis. Gateway/device state that affects authorization must be checked against the authoritative source; a process-local positive token decision must not remain valid after revocation or rotation.
 
 ### FR-06: Single-owner worker behaviour
 
@@ -110,7 +103,6 @@ The system must distinguish process liveness, API readiness and real-time delive
 If Redis is unavailable:
 
 - API operations that do not require Redis should remain available where their other dependencies permit.
-- Cache misses must use the authoritative data source.
 - Cross-instance real-time delivery must be reported as degraded, not falsely healthy.
 - Clients must be able to reload current state through the API after reconnecting.
 - Redis reconnection must restore cross-instance delivery without requiring a full application restart, subject to the chosen adapter/client behaviour.
@@ -137,22 +129,19 @@ The infrastructure slice is ready for implementation review when all of the foll
 8. API instance count does not multiply SMS sending throughput or worker ownership.
 9. Redis outage produces a visible real-time degraded state while independent API routes remain usable.
 10. Redis recovery restores cross-instance event delivery, and clients can reconcile state missed during the outage.
-11. Graceful instance removal closes sockets and Redis connections in a controlled order.
-12. The currently deployed Android POS build works without a menu/configuration change, recompile, APK rebuild or client rollout.
-13. The POS-specific traffic route remains unchanged.
+11. Graceful instance removal closes sockets and Redis connections in a controlled order without double-closing the HTTP listener.
+12. An ambiguous upstream failure after a committed write does not cause the load balancer to replay the mutation automatically.
+13. The Android POS and its existing API/traffic handling are absent from the change set; no Android build is required.
 
 ## 8. Open decisions and blockers
 
-1. **Android POS source and deployed build:** the production POS is confirmed Android. Its source repository, deployed build/version, configured base URL/menu entries and endpoint map still need to be identified and recorded.
-2. **POS traffic routing:** the product owner states that POS traffic has its own path. Record its current routing/load-balancer configuration and preserve it. Do not merge it with the general HTTP pool by assumption.
-3. **Socket.IO consumers:** identify the actual deployed clients, if any, that use Socket.IO. Confirm namespaces, paths, transports, auth, events, payloads, rooms and reconnect behaviour from those sources. Do not assume the Android POS uses Socket.IO.
-4. **Backend event contract:** complete the backend event publisher/call-site inventory and match it to actual deployed consumers.
-5. **Worker ownership:** confirm the intended single-worker process model before API instances are multiplied.
-6. **Load balancer implementation:** select the provider/product only after the routing, health and POS-preservation contract is agreed.
-7. **Redis version/topology and outage policy:** confirm Redis server version and choose standard versus sharded adapter only after the actual topology and socket requirements are known.
-
-The earlier inspection of jolla3/maziwa-smart was the wrong repository selection. It is withdrawn from the evidence set and must not be used to infer anything about the Android POS.
+1. **Browser Socket.IO deployment:** verify the actual browser socket origin, path, namespace, transport, authentication, expiry and reconnect behaviour.
+2. **Backend event contract:** inventory the browser event publishers/call sites and identify each event's intended audience before defining room names.
+3. **Worker ownership:** confirm the single-worker process model and a working worker-only entry point before API replicas are multiplied.
+4. **Load-balancer target:** confirm the exact general/browser ingress and trusted proxy chain; do not change the POS ingress or endpoint handling.
+5. **Redis topology:** confirm server version, credentials and connectivity; use the standard adapter unless evidence requires a different mode.
+6. **JWT freshness:** retain the existing eight-hour stateless JWT contract. No refresh-token endpoint or Redis session is introduced. Define socket disconnection at token expiry.
 
 ## 9. Definition of done
 
-The architecture documents agree with one another, the deployed Android POS build and endpoint contract are verified, the existing POS traffic route is preserved, actual Socket.IO consumers are verified where applicable, the open decisions are resolved or explicitly accepted, and the two-instance test plan is executable. No application code or Android client change is included in this PRD.
+The architecture documents agree with one another, the browser API/socket contract and event audiences are verified, the selected general pool passes two-instance and failure tests, gateway authorization remains fresh across instances, exactly one SMS worker owns delivery, and rollback is rehearsed. The Android POS and its existing API/traffic handling are untouched and are not a build or rollout dependency.
