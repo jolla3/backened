@@ -1,71 +1,76 @@
-# Architecture Summary: Dairy Hub scale-out
+# Architecture Summary: Dairy Hub safe scale-out
 
 **Status:** Draft proposal  
-**Read this first:** This is the compact working outline. Detailed requirements and reasoning are in [PRD.md](./PRD.md) and [architecture.md](./architecture.md).
+**Read this first:** This is the compact context file. The complete requirements, architecture, operational audit, migration procedure and test matrix are linked below.
+
+- [PRD.md](./PRD.md): users, goals, scope, preservation requirements and acceptance criteria.
+- [architecture.md](./architecture.md): target load-balancer/Redis design and principal technical decisions.
+- [backend-impact-register.md](./backend-impact-register.md): exact existing auth, gateway-cache, socket, Redis and worker behaviours that must not be forgotten.
+- [scale-out-migration-runbook.md](./scale-out-migration-runbook.md): staged implementation, live cutover, monitoring and rollback.
+- [scale-out-test-matrix.md](./scale-out-test-matrix.md): regression and failure tests.
 
 ## Goal
 
-Run multiple existing Dairy Hub backend API instances behind a Layer 7 load balancer while keeping authenticated real-time communication, shared cache behaviour and worker execution correct.
+Run multiple backend API instances behind a Layer 7 load balancer while preserving the live Dairy Hub application's business rules, security and SMS delivery safety.
 
-No business workflow, database schema, hosting provider or durable data store is being redesigned.
-
-## Target shape
+## Target topology
 
     Clients
        |
     Layer 7 Load Balancer
        | HTTP + WebSocket Upgrade
-       +---------------------+
-       |                     |
-    API instance A        API instance B
-       |                     |
-       +---- Shared Redis ---+
-             Socket.IO Pub/Sub
-             Selective cache
-             Coordination only when needed
+       +-----------------------------+
+       |                             |
+    API instance A                API instance B
+    Express + Socket.IO           Express + Socket.IO
+       |                             |
+       +--------- Shared Redis ------+
+                 Socket.IO Pub/Sub
+                 Selective cache
 
-    Single-owner SMS worker
+    One explicitly owned SMS worker
+    Existing durable store remains authoritative
 
-## Proposed decisions
+## Non-negotiable preservation rules
 
-1. Load balancer handles HTTP routing, WebSocket upgrades, health-aware routing and graceful draining.
-2. Sticky sessions are mandatory whenever Socket.IO polling is enabled.
-3. Use the official Socket.IO Redis adapter for cross-instance broadcasts.
-4. Use separate Redis publisher, subscriber and command/cache connections.
-5. Remove process-local gateway authorization caches as an authority. Do not depend on Pub/Sub invalidation for token revocation.
-6. Do not start an SMS worker on every API instance. Keep worker ownership explicit.
-7. Redis is not the durable store for farmers, transactions, ledger, payouts, settlements or queued SMS jobs.
-8. Redis outage degrades cross-instance real-time delivery; HTTP routes that do not require Redis should continue where possible. Clients recover missed state through the API.
+- No financial/cooperative records move into Redis.
+- Existing eight-hour stateless user JWT behaviour is not silently changed.
+- Gateway tokens remain separate from user JWTs.
+- Gateway revoke/rotate must take effect across all API instances.
+- Never migrate the current raw-token-keyed gateway cache into Redis.
+- UNKNOWN SMS outcomes remain UNKNOWN until safely reconciled; do not auto-retry uncertain provider outcomes.
+- Preserve conditional SMS job claims, idempotency and provider rate-limit rules.
+- API replica count must not multiply SMS worker count or global send rate.
+- Socket events are notifications; durable API data is the source of truth.
+- Redis outage must be visible. Pub/Sub messages missed during outage are not replayed.
+- No mixed old in-memory/new Redis-adapter socket pool may be declared cluster healthy.
+- Do not use FLUSHDB or change durable business records during rollback.
 
-## Verified current blockers
+## Verified blockers
 
-- Socket.IO currently uses its in-memory adapter.
-- Socket room joining accepts a client-provided room name.
-- Gateway and positive token caches are process-local.
-- Application bootstrap starts the SMS worker.
-- No dedicated liveness/readiness/realtime health contract was found.
-- Socket.IO and Redis packages are present, but @socket.io/redis-adapter is not installed or wired.
+- Socket.IO uses the in-memory adapter and accepts arbitrary client-selected room names.
+- No handshake JWT auth is present in the inspected Socket.IO module.
+- Gateway document and successful-token caches are process-local, with five-minute TTL.
+- Device revoke/token rotation invalidates only the current process's positive token cache.
+- Redis config exists but is not wired into app startup or awaited for readiness.
+- app.js starts the SMS worker and low-credit recovery during API startup.
+- Worker rate limit, credit-block, batch and timer state are local.
+- Worker shutdown does not wait for active batch completion.
+- The declared worker script points to a path absent from the inspected source tree.
+- app shutdown does not explicitly close Socket.IO or Redis clients.
+- No dedicated liveness/API readiness/realtime health contract was found.
 
-## Frontend status
+## Open blockers
 
-The actual Dairy Hub frontend repository is not yet verified.
+- Correct operational Dairy Hub frontend and its namespace/transport/event contract.
+- Complete backend event publisher/call-site inventory.
+- Redis server version and standard versus sharded adapter choice.
+- Explicit realtime behaviour while Redis is unavailable.
+- A tested single-owner SMS worker entry point.
+- Any change to current stateless JWT freshness/revocation policy.
 
-The discovered jolla3/maziwa-smart candidate uses Socket.IO 4.8.3. Some clients set transports to WebSocket then polling without tryAllTransports enabled; its dashboard uses the /monitor namespace with WebSocket only. The candidate's namespace/API expectations do not match the current backend well enough to accept it as the Dairy Hub client contract.
+## Release gate
 
-**Do not finalize frontend transport or event compatibility until the correct frontend repository is identified.**
+Follow the migration runbook and test matrix. No production cutover until two independent API processes pass the tests, gateway authorization is safe across nodes, exactly one SMS worker owns delivery, Redis failure/recovery is observable, and rollback is rehearsed.
 
-## Required test gate
-
-- Two API instances receive HTTP traffic.
-- WebSocket connections work through the load balancer.
-- Polling affinity works if polling is enabled.
-- Events emitted on A reach authorized clients on B.
-- Unauthorized room joins are rejected.
-- Gateway revocation is enforced across instances.
-- API scaling does not multiply SMS worker throughput.
-- Redis outage and recovery are observable and tested.
-- Draining an instance allows safe client reconnection and state resynchronization.
-
-## Scope boundary
-
-Render and MongoDB infrastructure are deliberately excluded. No implementation changes are included in this documentation branch.
+**Scope boundary:** Render and MongoDB infrastructure are excluded. This documentation-only update does not change application code or production infrastructure.
