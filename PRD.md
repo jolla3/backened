@@ -1,151 +1,276 @@
-# PRD: Dairy Hub multi-instance API and real-time coordination
+# Dairy Cooperative Platform — Product Requirements (v2)
 
-**Status:** Draft for architecture review  
-**Scope:** Load balancing, Redis coordination and multi-instance readiness  
-**Backend baseline:** jolla3/backened, main at b30735995d3d6f68eb11ef6d6529474969de097d (4 December 2026)  
-**Product name:** Dairy Hub, as identified by the product owner
+**Product:** multi-tenant dairy cooperative operations and accounting platform  
+**Backend repository:** `jolla3/backened`  
+**Source baseline reviewed:** `main` at `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**Document status:** revised from the v1 source audit. Requirements marked `CONFIRM` are not implementation-ready until the named business decision is agreed.
 
-> This is a focused infrastructure PRD, not a replacement for the complete Dairy Hub product requirements. It describes how the existing cooperative application should behave when its backend runs as multiple instances.
+---
 
-## 1. Product context
+## 1. Product purpose
 
-Dairy Hub is an existing cooperative operations application. The inspected backend exposes capabilities around cooperative users, farmers, milk transactions, inventory, deductions, settlements, notifications, devices and SMS gateways.
+The product helps a dairy cooperative operate milk collection and farmer accounts, manage farmers and porters, use the existing POS/device workflows, manage feed and inventory, calculate settlements and payments, monitor operations, and produce trustworthy management reports. The browser-based administrator experience also manages and monitors POS operations, devices and orders. The Android POS client remains an established integration whose current workflows and API contract are protected.
 
-The people and systems affected by this infrastructure slice are:
+It is a multi-tenant platform. Each cooperative owns its operational records, users, settings, reporting periods, inventory, rates, financial accounts and integrations. The backend must prevent any cooperative from seeing or modifying another cooperative's data.
 
-- **Cooperative administrators and staff:** use the application to operate and monitor cooperative workflows.
-- **Registered devices and SMS gateways:** authenticate to the backend and exchange operational data.
-- **Application operators:** maintain backend availability, real-time delivery and safe instance replacement.
+Preserve the product's existing configuration and enablement behaviour. Do not reclassify POS or other established workflows as optional, or create a new capability framework, unless the current product already does so.
 
-Android POS is an existing client of this backend. Its current API host, endpoint paths, methods, authentication, payloads, response semantics and operating behaviour must be preserved. Its requests are included in the load-balanced backend API and may be routed to any healthy instance of the same backend application. Do not edit the Android client, change its configured API URL or require a new Android build.
+## 2. Product outcomes
 
-The existing domain workflows and API contracts are not being redesigned by this project.
+1. **Trustworthy numbers:** dashboard cards, graphs, monitoring screens, settlement calculations, reports and exports agree on the same definitions and source records.
+2. **Financial integrity:** each financial operation is atomic, idempotent, auditable and reconciled to the farmer ledger.
+3. **Operational control:** managers can understand milk collection, farmer participation, porter performance, zones, feed sales, inventory risks and outstanding work.
+4. **Configurable operations:** cooperative profile and operating details are stored centrally and returned consistently by settings APIs.
+5. **Reliable existing modules:** Settings, POS, devices, inventory, feed budgets and reporting continue to use their established product workflows and storage.
+6. **Scale without misleading output:** analytics remain bounded and performant as farmers and transaction volume increase; calculation failures are visible rather than converted into healthy zeroes.
 
-## 2. Problem statement
+## 3. Users and permissions
 
-The current backend is a Node.js/Express application with Socket.IO attached to the same HTTP server. Some runtime state is held inside individual Node processes:
+| Actor | Product responsibilities | Permission principle |
+|---|---|---|
+| Platform developer | Create/manage cooperatives and platform-level provider operations | Separate developer identity and routes; no implicit tenant-user privileges |
+| Cooperative Super Admin | Configure cooperative, manage users and approve sensitive operations | Full cooperative administration, restricted to own cooperative |
+| Cooperative Admin | Manage daily operations and operational configuration | Explicit capabilities; no cross-tenant access |
+| Manager | Monitor operations, farmers, porters, inventory and reports | Read/operational actions according to role matrix |
+| Accountant | Review ledger, settlements, payments, reconciliation and finance reports | Financial capability; no unrelated admin privileges by default |
+| Porter | Record or participate in milk collection when the cooperative uses the workflow | Limited actor identity; not a general cooperative admin |
+| POS/device client | Submit signed/authenticated collection evidence and sync operations | Device-specific identity tied to one cooperative and approved operator |
+| SMS gateway | Deliver queued messages for a cooperative that enabled gateway delivery | Dedicated gateway credential and cooperative scope |
 
-- Socket.IO uses its default in-memory adapter.
-- Gateway records and successful token checks are cached in process-local Map instances.
-- The SMS worker is started by application bootstrap and keeps its rate-limit and credit-block state in memory.
+**P0 product requirement:** publish a route/action permission matrix before coding. The role labels in code currently vary (`ADMIN` versus lowercase `admin`) and role checks are inconsistent.
 
-Running multiple backend instances without addressing these behaviours can produce inconsistent authorization decisions, incomplete real-time broadcasts and duplicated worker activity.
+## 4. Core product capabilities
 
-A load balancer alone does not solve those application-level problems. Redis alone does not distribute incoming HTTP requests. Both components need a defined contract.
+### 4.1 Cooperative profile and operating settings
 
-## 3. Goals
+**Required:** legal/display identity, registration identifier, address/location, contact details, active status, relevant financial policy, and a stable settings response.
 
-1. Run all existing backend API traffic, including browser/portal and Android POS requests, across multiple backend instances behind the project load balancer.
-2. Preserve the existing public API host, endpoint paths, methods, authentication and wire contracts for every existing client.
-3. Keep one backend application/API contract; do not split browser and POS traffic into separate client-specific API services. Keep the Android client unchanged and do not require a rebuild.
-4. Deliver authenticated Socket.IO broadcasts across instances for verified existing clients that need them.
-5. Remove unsafe reliance on process-local positive authorization caches.
-6. Use project-owned Redis only for required Socket.IO Pub/Sub in this phase; do not add a generic shared application cache.
-7. Keep SMS worker ownership and provider rate limiting independent of API replica count.
-8. Make Redis outages, instance draining and recovery observable and predictable.
-9. Prove the design with two independent backend instances and regression tests for existing clients, including POS API workflows.
+**Operating details:** these are existing Settings fields. Preserve the labels and values already displayed in the product. Investigate the existing UI request, API mapping, validation, persistence and read path to find why the current fields do not work. Do not add new fields or redesign the settings model.
 
-## 4. Non-goals
+**Requirements:**
+- `COOP-SET-01`: profile and operating settings must have one canonical persistence/API contract.
+- `COOP-SET-02`: settings updates must validate fields and return the saved, normalised configuration.
+- `COOP-SET-03`: financial and operating-setting changes must record actor, timestamp and before/after values.
+- `COOP-SET-04`: settings must not silently ignore fields supported by the product UI.
 
-This work does not:
 
-- Change the hosting provider or produce a provider-specific deployment plan.
-- Reconfigure, replace or optimize MongoDB.
-- Change database schemas or durable business records.
-- Move the SMS queue or durable jobs into Redis.
-- Replace the existing authentication model or redesign cooperative business workflows.
-- Edit or rebuild the Android POS client, change its configured API URL, or change existing server-side POS endpoint paths, methods, authentication or payload contracts. POS API requests remain part of the load-balanced backend traffic.
-- Add a generic Redis shared-cache layer, Redis-backed browser sessions, distributed worker locks or global Redis rate limiting.
-- Introduce Redis Cluster, Redis Sentinel or sharded Pub/Sub without a demonstrated need.
-- Treat Redis Pub/Sub as durable event storage.
+### 4.2 Farmer and porter management
 
-## 5. Requirements
+- Farmer creation, lookup, update, activity status, bank information, balance and historical activity.
+- Porter creation, update, assignment, activity status, performance and farmer/zone relationships.
+- Historical financial/collection records must remain readable after a farmer or porter is deactivated.
+- Farmer and porter codes/contacts must have clearly defined cooperative-scoped uniqueness rules.
+- Porter PINs must be hashed and protected from enumeration/brute-force attempts.
 
-### FR-01: Transparent HTTP load balancing
+### 4.3 Milk collection and corrections
 
-The project load balancer distributes all existing API requests among healthy instances of the same backend application. It is a separate load-balancing component in front of backend instances; it does not require a second browser-only API service or a different application API.
+- Record milk collection through manual and, where enabled, POS/device workflows.
+- Calculate payout using the cooperative's effective rate version at the collection date.
+- Store collection date/session as business data and server receipt timestamp for audit.
+- Enforce duplicate rules and idempotency at cooperative/farmer/date/session scope.
+- Corrections must preserve original accounting history, add an auditable reversal/adjustment, update operational volume, and retain correction reason/actor/history.
+- Daily, weekly, monthly and cumulative milk summaries must use one approved date/status contract.
 
-- Preserve the existing public API host, endpoint paths, methods, headers, authentication, payloads, responses and status/error semantics for web, portal, Android POS and other existing API clients.
-- Change only internal upstream selection and health-based target routing. Keep the public host stable so installed Android clients do not need an endpoint update or rebuild.
-- Keep existing POS endpoints in the same backend route contract and test them through the load balancer. Do not create a separate POS API or special client path.
-- Do not automatically replay POST, PUT, PATCH or DELETE requests after an ambiguous upstream failure. Preserve existing application idempotency behaviour; do not add new client headers or change request contracts.
+### 4.4 Existing POS, Android client and administrator workflows
 
-### FR-02: Socket.IO transport compatibility
+POS is an established product capability, not an excluded module and not a new optional add-on. Version 2 includes both the existing Android POS integration and the administrator-facing POS management experience. They are separate product surfaces and must not be confused.
 
-The backend attaches Socket.IO to the same HTTP server as the API. Verify the existing client(s), public socket path, namespace, transports, authentication and reconnect behaviour before changing routing. Preserve the current socket contract.
+**Android POS client — protected compatibility surface**
 
-- Preserve Socket.IO on the same public API host through the project load balancer, including WebSocket upgrades.
-- If any existing client uses HTTP polling through the load balancer, requests for one session must continue reaching the instance that created that session.
-- Do not add a new client-side transport, URL or authentication requirement without an explicit reviewed contract change.
+The Android client has existing workflows for sign-in/session handling, farmer lookup and search, milk collection, device communication, offline capture/synchronisation and other established POS operations. The actual route-to-client mapping must be verified from the current backend and client request inventory before any route is considered for change.
 
-### FR-03: Cross-instance Socket.IO delivery
+- Preserve the Android application's existing public API host, endpoint paths, HTTP methods, authentication/token conventions, required headers, request fields, response envelopes, status/error semantics, idempotency behaviour and business meaning.
+- Do not rename, remove, move, split, consolidate or repurpose Android-consumed routes. Do not introduce new required request fields, headers, cookies, client transports or authentication steps.
+- Do not change Android source, its configured API URL or its established user workflows. No Android rebuild is part of Version 2.
+- The project load balancer may change which identical backend instance receives a request. It must not change the public endpoint or the contract observed by the Android client.
+- Any backend internal correction that could affect an Android-consumed operation must first be proven compatible against the existing request/response contract. Do not redesign the client workflow as a way to repair an administrator-side problem.
 
-A Socket.IO event emitted by one healthy backend instance must reach eligible clients connected to other instances. The default process-local adapter is not sufficient.
+**Administrator web/portal POS management — in scope**
 
-### FR-04: Socket authentication and authorization
+The browser application's POS administration/monitoring experience is separate from the Android POS client. The existing web `/pos` page is an administrator-facing POS monitoring surface, not the Android application.
 
-Socket connections must authenticate using the application's established identity token. Clients must not be able to choose arbitrary privileged rooms. Room membership must be derived and authorized on the server.
+Version 2 includes repair and improvement of the administrator-facing POS capabilities, including:
 
-### FR-05: No generic shared cache in v1
+- POS monitoring dashboards, selected-period summaries, charts, farmer/porter/zone performance and operational exceptions;
+- device listing, detail, metadata display, approval, assignment, status, heartbeat/last-seen, sync history and revocation;
+- administrator-facing order/transaction listing, search, filters, detail and status/exception visibility, using the existing order/transaction records and lifecycle;
+- POS/device reporting, exports, health indicators and cooperative-scoped operational visibility;
+- the administrator APIs and browser screens needed to expose these capabilities with appropriate role permissions and tenant isolation.
 
-Redis is used only for Socket.IO Pub/Sub in this phase. Do not add a generic shared application cache or move gateway authorization decisions into Redis. Gateway/device state that affects authorization must be checked against the authoritative source; a process-local positive token decision must not remain valid after revocation or rotation.
+Admin-side APIs may be repaired or extended without changing the Android API contract. Trace the actual browser consumer before changing an existing route. A route prefix such as `/api/pos` does not, by itself, prove whether the Android app or the administrator browser calls it.
 
-### FR-06: Single-owner worker behaviour
+**Shared backend data rule**
 
-Increasing the number of API instances must not automatically increase the number of active SMS workers or multiply the global SMS rate limit.
+Device and POS information submitted through the existing Android contract remains stored and interpreted by the established backend data model. Administrator screens consume that data through admin-authorized read/management paths. Do not invent a replacement device protocol, order model or parallel POS data store merely to improve the administrator UI.
 
-Worker ownership must be explicit. If active-active workers are ever required, global rate limiting and credit-block coordination must be designed separately.
+Requirements:
+- `POS-01`: the Android client compatibility contract described above remains unchanged.
+- `POS-02`: administrator POS monitoring uses one agreed metric/date/status definition across cards, charts, tables and exports.
+- `POS-03`: administrator device management shows persisted model fields and distinguishes never-connected, online/recent, stale and revoked states using actual evidence.
+- `POS-04`: administrator order/transaction views use the existing persisted records and lifecycle; do not create a parallel order lifecycle without source evidence.
+- `POS-05`: all administrator POS/device/order data is cooperative-scoped and protected by the administrator role matrix.
+- `POS-06`: offline/device submissions retain their current Android-facing route and wire contract; internal consistency work must not require a client change.
 
-### FR-07: Health and graceful removal
+### 4.5 Feed purchase, feed revenue and feed budgets
 
-The system must distinguish process liveness, API readiness and real-time delivery health. An instance must be removable from new traffic before its sockets and in-flight work are terminated.
+Existing feed purchases support cash and farmer-balance payment methods. Product price and stock must be authoritative on the server, not trusted from the client.
 
-### FR-08: Redis outage and recovery
+- `FEED-01`: all feed purchases must be idempotent across timeouts/retries.
+- `FEED-02`: stock decrements must be atomic and cannot oversell.
+- `FEED-03`: each product line must preserve product, quantity, unit price, line total and purchase grouping for reporting.
+- `FEED-04`: balance purchases must post the correct farmer ledger debit.
+- `FEED-05`: cash purchases must flow consistently through the existing transaction/accounting/report paths; do not add a separate cashbook as a speculative fix.
+- `FEED-06`: feed revenue trends must report by period, product and payment method, based on completed transactions only.
+- `FEED-07`: feed revenue and feed quantity are separate metrics; sales should not be confused with inventory procurement cost or farmer wallet deductions.
 
-If Redis is unavailable:
+**Feed budgets:** the product owner confirms this workflow already exists in the product/settings. Trace the current UI fields, endpoint, persistence location and dashboard/report consumers. Repair that existing path; do not design a new budget model before establishing where the existing values are stored.
 
-- API operations that do not require Redis should remain available where their other dependencies permit.
-- Cross-instance real-time delivery must be reported as degraded, not falsely healthy.
-- Clients must be able to reload current state through the API after reconnecting.
-- Redis reconnection must restore cross-instance delivery without requiring a full application restart, subject to the chosen adapter/client behaviour.
+### 4.6 Inventory
 
-## 6. Quality requirements
+- Product create/list/update/deactivate.
+- Restock/receive, sale/issue, adjustment, return, transfer and reversal movement records.
+- Current stock must reconcile to immutable movements or a verified balance projection.
+- Low-stock thresholds and demand/stockout forecasts must be separate signals.
+- Preserve the existing current-product-price behaviour. Ensure historical sale records retain the price and line total used at the time; do not introduce a new inventory costing method as part of this repair.
+- All operations must be tenant-scoped and audited.
 
-- **Security:** no arbitrary client-selected privileged rooms; Redis is private and authenticated; forwarded headers are trusted only from known proxies.
-- **Consistency:** Redis is not the source of truth for financial or cooperative records.
-- **Recoverability:** real-time events may be missed during Pub/Sub outages, so the API remains the source for state resynchronization.
-- **Observability:** record instance identity, readiness, Redis publisher/subscriber state, Socket.IO connection health and draining state.
-- **Testability:** architecture decisions must be verifiable with two independent backend instances and a shared Redis service.
+### 4.7 Farmer deductions and ledger
 
-## 7. Acceptance criteria
+- Preserve the existing farmer balance accumulator: `Farmer.currentBalance` / `lastLedgerId`, updated through `ledgerUtils.updateFarmerBalance()`. Ledger entries retain the auditable movement history and are used by the existing reconciliation helper.
+- Every financial writer must update the accumulator atomically with its ledger entry and handle concurrency failures; do not replace the existing balance design.
+- Deduction reason/type, product lines, actor, reference, date and balance delta must be recorded atomically.
+- Feed purchases, deductions, milk credits, reversals, settlements and payments must use one consistent balance update/concurrency strategy.
+- No client may supply authoritative actor identity, final amount, unit price or running balance.
 
-The infrastructure slice is ready for implementation review when all of the following can be demonstrated:
+### 4.8 Settlements and payments
 
-1. HTTP requests are served by both backend instances.
-2. Unhealthy and draining instances stop receiving new requests.
-3. Existing Socket.IO clients connect through the stable public API host and the load balancer correctly preserves WebSocket upgrades.
-4. If polling is enabled, session affinity keeps requests for a session on its owning instance.
-5. A client connected to instance A receives an authorized event emitted by instance B.
-6. A client cannot join another cooperative's room or a privileged admin room by supplying a room name.
-7. Gateway revocation and token rotation are enforced across instances without relying on stale local authorization caches.
-8. API instance count does not multiply SMS sending throughput or worker ownership.
-9. Redis outage produces a visible real-time degraded state while independent API routes remain usable.
-10. Redis recovery restores cross-instance event delivery, and clients can reconcile state missed during the outage.
-11. Graceful instance removal closes sockets and Redis connections in a controlled order without double-closing the HTTP listener.
-12. An ambiguous upstream failure after a committed write does not cause the load balancer to replay the mutation automatically.
-13. Existing POS endpoints and client contracts work through both API instances and the load balancer; the Android app URL and source remain unchanged and no Android build is required.
+The product must distinguish:
 
-## 8. Open decisions and blockers
+- period activity and period net;
+- opening carry-forward balance;
+- closing wallet position;
+- amount payable to farmer for the period or settlement event;
+- amount owed by farmer to cooperative;
+- payment instruction/record;
+- confirmed money actually paid;
+- unpaid/partially paid/paid status.
 
-1. **Socket.IO contract:** verify the existing socket clients, public path, namespace, transport, authentication, expiry and reconnect behaviour.
-2. **Backend event contract:** inventory actual backend publisher call-sites and intended audiences before defining room names; do not infer publishers from client listeners alone.
-3. **Worker ownership:** confirm the single-worker process model and a working worker-only entry point before API replicas are multiplied.
-4. **Load-balancer target:** confirm the existing public API host, upstream instances and trusted proxy chain. Preserve every current route, including POS routes, without changing client configuration.
-5. **Redis topology:** confirm the project-owned Redis resource, server version, internal connectivity, credentials, ACLs and TLS. Use the standard adapter unless evidence requires another mode.
-6. **JWT freshness:** retain the existing eight-hour stateless JWT contract. No refresh-token endpoint or Redis session is introduced. Disconnect sockets at JWT expiry.
-7. **Production secrets:** verify placeholder-style JWT/HMAC/initial-admin values and rotate defaults safely, accounting for existing JWT expiry and re-authentication.
-8. **SMS rate safety:** reconcile the deployed SMS concurrency setting with the worker's in-memory rate limiter; prove the configured provider rate is respected under concurrent jobs.
+Requirements:
+- Generate, review, approve, settle, override/reconcile and close settlement batches.
+- Preserve a frozen farmer identity snapshot and a complete calculation audit trail.
+- Prevent duplicate generation and duplicate ledger movements.
+- Payment recording and payment confirmation must be separate lifecycle steps.
+- A pending payment must not be reported as paid.
+- Concurrent payments must not exceed the payable amount.
+- Monthly payout exports must clearly state their period-only versus carry-forward basis.
 
-## 9. Definition of done
+### 4.9 Dashboard, analytics and monitoring
 
-The architecture documents agree, all existing API clients (including POS) retain their current contracts through the load balancer, Socket.IO authentication and event audiences are verified, two-instance and failure tests pass, gateway authorization remains fresh across instances, exactly one SMS worker owns delivery, the provider rate limit is proven under concurrency, and rollback is rehearsed. The Android app is not modified or rebuilt.
+The product needs a consistent manager and administrator dashboard containing relevant sections for:
+
+- milk collection and trends;
+- farmer participation and performance;
+- porter performance;
+- zone/branch collection;
+- financial/ledger position and settlement status;
+- feed sales, revenue trends and, if the existing budget workflow is enabled, budget-vs-actual;
+- inventory value, stock movement and stock risk;
+- POS operational monitoring, including device status, heartbeat/last-seen, sync health, selected-period collection summaries and operational exceptions;
+- administrator-facing order/transaction volume, status and exception monitoring based on existing records;
+- tasks, exceptions and operational alerts;
+- data freshness and explicit degraded/unavailable states.
+
+POS monitoring is an established administrator capability. Do not hide it behind a newly invented `posDevices` feature flag. Preserve existing cooperative configuration and actual device enrolment state. A device with no heartbeat or transaction evidence must not be reported as healthy merely because no failure has been observed.
+
+Every KPI must define: formula, source, transaction statuses, date semantics/timezone, denominator, existing configuration dependency, and whether it is actual or forecast. Dashboard, POS monitoring, operational monitoring, reports and exports must use the same definitions.
+
+### 4.10 Reports and exports
+
+Required report families to validate and maintain:
+
+- operational monthly report;
+- financial/ledger movement report;
+- farmer statement and account history;
+- settlement summary and individual farmer statement;
+- actual payment register/reconciliation;
+- feed revenue by product/payment method and feed budget-vs-actual if budgets are enabled;
+- inventory movement/stock valuation report;
+- administrator-facing POS/device transaction and performance reports;
+- administrator-facing order/transaction summaries and exception reports, based on the current persisted records;
+- CSV, Excel, PDF and bank payment exports where those formats already exist in the product.
+
+A report must state its period, timezone, status filters, data source and calculation basis. POS/admin reports are not permission to change Android client payloads or client-facing endpoints. Exports must have tests for numbers, details, column names, formulas/formatting and sensitive fields.
+
+### 4.11 Notifications and external integrations (optional)
+
+Preserve the existing SMS and gateway configuration and delivery behaviour. A cooperative that has not enabled them must not need credentials or provider connectivity for core milk, finance or inventory operations.
+
+When enabled:
+- send only committed business-event outbox records;
+- retain explicit queued/processing/sent/failed/unknown/expired states;
+- use cooperative-scoped idempotency;
+- apply permissions, quotas and provider rate limiting;
+- protect gateway tokens and delivery metadata;
+- avoid blind retry when provider outcome is unknown.
+
+## 5. Cross-cutting invariants
+
+1. **Tenant boundary:** every read/write is scoped to `cooperativeId` unless explicitly platform-level.
+2. **Identity:** role, actor ID, cooperative ID and device ID come from authenticated context, not request body.
+3. **Money:** no balance mutation without a corresponding ledger record in the same database transaction.
+4. **Atomicity:** business transaction, ledger movement, stock movement and outbox intent commit or roll back together where applicable.
+5. **Idempotency:** replaying the same command for the same cooperative cannot create another financial or stock movement.
+6. **Status semantics:** pending/failed/unknown are not completed/successful/paid.
+7. **Date semantics:** Nairobi business date, UTC event timestamps, and half-open period intervals are consistent.
+8. **Optionality:** disabled modules do not create failures, mandatory setup work or negative health scores.
+9. **Audit:** sensitive configuration, financial adjustments, approvals, overrides and payment decisions retain actor and reason.
+10. **Truthful analytics:** zero, unavailable, not configured and degraded are different states.
+11. **POS compatibility:** Android-consumed API paths and wire contracts remain stable; the administrator POS interface is a separate in-scope surface.
+12. **Consumer-aware routing:** classify existing POS routes by their actual callers before changing them; never infer the client from a route prefix.
+
+## 6. Non-functional requirements
+
+- Cooperative isolation and least-privilege route access.
+- Atomic financial and inventory operations with concurrency tests.
+- Bounded analytics queries, pagination and index-backed filters.
+- Explicit API version/response shape for dashboard and reports.
+- Observability for request errors, slow queries, queue age, worker status and scheduled jobs.
+- Graceful shutdown of HTTP, workers, schedulers and database connections.
+- Deterministic test fixtures for Nairobi day/month boundaries, corrections, replay, concurrent stock deductions, settlement generation and payment confirmation.
+- No credential values in logs or repository source.
+- The API must be deployable as multiple identical backend instances behind the project-owned load balancer while retaining one stable public API host and all existing client contracts.
+- The project load balancer changes internal upstream selection only. It must not require Android client URL, route, method, authentication or payload changes.
+- Redis is used for cross-instance Socket.IO Pub/Sub only in this phase. MongoDB remains authoritative for business records and durable jobs; do not add generic Redis caching, Redis sessions, distributed worker locks or financial state.
+- API replicas must not start additional SMS workers or multiply the configured provider send rate. Worker ownership is explicit and independent of API replica count.
+- Liveness, API readiness and realtime readiness are distinct. Graceful draining stops new traffic before sockets and in-flight work are closed.
+- A load balancer must not automatically replay POST, PUT, PATCH or DELETE after an ambiguous upstream failure.
+
+## 7. Release priorities
+
+### P0 — data trust, security and compatibility
+
+Tenant isolation, route/action permission matrix, public role escalation, financial ledger consistency, settlement schema parity, payment lifecycle, atomic/idempotent stock and feed operations, accurate dashboard failure semantics, and protection of the established Android POS API contract.
+
+### P1 — management capability and operational completeness
+
+Repair existing Settings/operating details, administrator POS monitoring and order visibility, device listing/detail/lifecycle, dashboard metrics, current stock and price paths, feed-budget persistence, feed revenue charts, monitoring/report contracts, task workflows, settlement/payment administration and SMS/gateway reliability.
+
+### P2 — scale and refinements
+
+Multi-instance readiness, project load-balancer integration, Socket.IO cross-instance delivery, worker/runtime separation, bounded analytics/materialised summaries after measurement, advanced forecasting and anomaly detection, runtime observability, expanded export templates and performance tuning.
+
+## 8. Investigation constraints
+
+- Existing Settings/Operating Details fields are fixed; trace and repair their current read/write path.
+- Feed budgets are an existing workflow; locate the current persistence/API contract before any schema change.
+- Use the existing cash-sale record and accounting/report paths; do not add a separate cashbook.
+- Keep current product prices as the established pricing behaviour and preserve historical sale price snapshots.
+- POS is an existing module with two distinct surfaces: preserve the Android client's existing workflows and API contract; improve the administrator web POS monitoring, device management, order visibility, reporting and related APIs.
+- Map every POS-related route to its actual caller before editing it. Admin-side route work is in scope; Android-consumed route paths and wire contracts are protected.
+- Preserve the existing farmer balance accumulator and verify consistency, concurrency and reconciliation.
+
+## 9. Explicit product boundary
+
+Version 2 is the complete Dairy Hub cooperative platform improvement, not a load-balancer-only release. The administrator web experience, including its POS monitoring/device/order areas, remains in scope. The Android POS client and the existing API interface it consumes remain compatibility-protected. Infrastructure changes may route the same public API traffic to multiple identical backend instances, but they do not redefine the Android integration.
+
+The detailed source-level findings are recorded in `AUDIT-v2.md`. The target design, implementation sequence and verification strategy are in `architecture.md`.

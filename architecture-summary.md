@@ -1,84 +1,55 @@
-# Architecture Summary: Dairy Hub safe scale-out
+# Dairy Cooperative Platform — Version 2 Architecture Summary
 
-**Status:** Draft proposal  
-**Read this first:** This is the compact context file. The complete requirements, architecture, operational audit, migration procedure and test matrix are linked below.
+**Backend:** `jolla3/backened`  
+**Source baseline:** `main` at `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**Status:** Integrated product and backend architecture plan. This is not a claim that implementation or production verification is complete.
 
-- [PRD.md](./PRD.md): users, goals, scope, preservation requirements and acceptance criteria.
-- [architecture.md](./architecture.md): target load-balancer/Redis design and principal technical decisions.
-- [backend-impact-register.md](./backend-impact-register.md): exact existing auth, gateway-cache, socket, Redis and worker behaviours that must not be forgotten.
-- [scale-out-migration-runbook.md](./scale-out-migration-runbook.md): staged implementation, live cutover, monitoring and rollback.
-- [scale-out-test-matrix.md](./scale-out-test-matrix.md): regression and failure tests.
+## Read this first
 
-## Goal
+- [PRD.md](./PRD.md): complete Version 2 product scope, actors, outcomes and acceptance criteria.
+- [architecture.md](./architecture.md): backend domains, data contracts, security, POS surface boundary, scale-out topology, worker ownership and implementation sequence.
+- [AUDIT-v2.md](./AUDIT-v2.md): source-backed backend findings and remediation evidence.
+- [backend-impact-register.md](./backend-impact-register.md): detailed scale-out-specific source findings.
+- [scale-out-migration-runbook.md](./scale-out-migration-runbook.md): controlled infrastructure rollout, monitoring and rollback.
+- [scale-out-test-matrix.md](./scale-out-test-matrix.md): multi-instance, compatibility and failure verification.
 
-Run all existing backend API traffic, including browser/portal and Android POS requests, across multiple instances of the same backend application. Preserve the current public API host, POS endpoints, auth and payload contracts; no Android client change or rebuild is required.
+## Product and stack
 
-## Deployment model
+Dairy Hub is a multi-tenant dairy cooperative operations and accounting platform. Keep the existing Node.js, Express 5, Mongoose/MongoDB modular monolith, JWT/bcrypt authentication, Socket.IO, Joi validation, Mongo-backed SMS jobs, scheduled workers and CSV/Excel/PDF exporters. The main problem is inconsistent domain behaviour and incomplete contracts, not a need for microservices.
 
-One backend application/release runs on multiple independently running API instances. The project load balancer routes the existing public API host to those instances. This is not a separate browser API service and does not split POS from portal/web endpoints. The load balancer is not Render's managed load balancing.
+Version 2 covers cooperative settings, users, farmers, porters, zones, milk collection and corrections, POS and device operations, feed and feed budgets, inventory, farmer ledger/deductions, settlements, payments, dashboards, analytics, order monitoring, operational tasks, reports, exports, SMS/gateway and multi-instance runtime readiness.
 
-## Target topology
+## POS boundary: two separate surfaces
 
-    Existing public API host (web/portal + Android POS)
-                       |
-             Project load balancer
-                 /       \
-              API A     API B
-          same backend application
-                 \       /
-          Project-owned Redis
-           Socket.IO Pub/Sub only
+**Android POS client — protected:** preserve the current client source, configured API host, endpoint paths, methods, authentication, request/response contracts, status/error semantics, sync behaviour and workflows such as sign-in, farmer search and milk collection. No Android rebuild or new client requirement.
 
-       One explicitly owned SMS worker
-       Existing durable store remains authoritative
+**Administrator web POS — in scope:** improve the browser POS monitoring experience, device listing/detail/approval/revocation and health visibility, order/transaction monitoring, administrator reports, dashboards and the admin APIs/screens that support them. The browser `/pos` page is not the Android client. Trace actual route consumers; do not infer route ownership from `/api/pos`.
 
-## Android POS compatibility
+## Non-negotiable engineering rules
 
-- Keep the existing Android POS client unchanged: no source edits, API URL change, endpoint migration or app rebuild.
-- Its existing API requests are routed through the same project load balancer to the same backend application instances.
-- Preserve all existing POS paths, methods, authentication and payloads; cover representative POS workflows in the two-instance regression tests.
-- Dairy Hub web's /pos page is POS monitoring and remains part of the browser application; it is distinct from the Android POS client.
+1. Every tenant-owned query and mutation is cooperative-scoped.
+2. Preserve the farmer balance accumulator (`Farmer.currentBalance` / `lastLedgerId`) and `ledgerUtils.updateFarmerBalance()`; make all writers atomic and concurrency-safe.
+3. Money, ledger, stock and outbox writes commit or roll back together where applicable.
+4. Idempotency is cooperative-scoped. Pending, failed and UNKNOWN are not completed, paid or safe to retry.
+5. Use `Africa/Nairobi` business periods, UTC event timestamps and half-open time intervals.
+6. Dashboard, admin POS monitoring, operational monitoring, reports and exports share canonical metrics.
+7. Existing Settings, feed-budget persistence, cash-sale records and current product-price behaviour are preserved; trace and repair existing paths rather than inventing replacements.
+8. The Android POS contract is protected. Administrator POS functions remain in scope.
+9. MongoDB is the durable source of truth. Redis is used only for Socket.IO Pub/Sub in this phase.
+10. API replica count does not multiply SMS worker count or provider send rate.
+11. Liveness, API readiness and realtime readiness are distinct; mutating HTTP requests are not replayed after ambiguous upstream failures.
 
-## Non-negotiable preservation rules
+## Scale-out target
 
-- Redis is used only for Socket.IO Pub/Sub in v1; no generic shared cache, Redis session, distributed worker lock or global rate limiter.
-- No financial/cooperative records move into Redis.
-- Existing eight-hour stateless user JWT behaviour is not silently changed.
-- Gateway tokens remain separate from user JWTs.
-- Gateway revoke/rotate must take effect across all API instances.
-- Never migrate the current raw-token-keyed gateway cache into Redis.
-- UNKNOWN SMS outcomes remain UNKNOWN until safely reconciled; do not auto-retry uncertain provider outcomes.
-- Preserve conditional SMS job claims, idempotency and provider rate-limit rules.
-- API replica count must not multiply SMS worker count or global send rate.
-- Socket events are notifications; durable API data is the source of truth.
-- Redis outage must be visible as realtime degradation. Pub/Sub messages missed during outage are not replayed. API availability is independent when ordinary routes do not require Redis.
-- No mixed old in-memory/new Redis-adapter socket pool may be declared cluster healthy.
-- Do not use FLUSHDB or change durable business records during rollback.
+One stable public API host routes to multiple identical backend API instances through the project load balancer. Socket.IO cross-instance delivery uses project-owned Redis Pub/Sub. The existing Mongo-backed SMS queue has one explicitly owned worker process independent of API replica count. The Android client sees the same host and API contract as before.
 
-## Verified blockers
+## Implementation order
 
-- Socket.IO uses the in-memory adapter and accepts arbitrary client-selected room names.
-- No handshake JWT auth is present in the inspected Socket.IO module.
-- Gateway document and successful-token caches are process-local, with five-minute TTL.
-- Device revoke/token rotation invalidates only the current process's positive token cache.
-- Redis config exists but is not wired into app startup or awaited for readiness.
-- app.js starts the SMS worker and low-credit recovery during API startup.
-- Worker rate limit, credit-block, batch and timer state are local.
-- Worker shutdown does not wait for active batch completion.
-- The declared worker script points to a path absent from the inspected source tree.
-- app shutdown does not explicitly close Socket.IO or Redis clients.
-- No dedicated liveness/API readiness/realtime health contract was found.
+1. Complete the route-to-consumer and persistence trace, especially Android POS versus administrator POS.
+2. Start the backend coding pass with SMS/gateway and worker reliability.
+3. Repair tenant security, core operations/ledger, feed/inventory, settlements/payments.
+4. Complete admin POS/device/order management, dashboard/analytics, tasks, reports and exports.
+5. Finish scale-out, lifecycle and performance work.
+6. Run a dedicated Version 2 verification/debug pass. Do not claim unexecuted tests or production readiness.
 
-## Open blockers
-
-- Verified browser Socket.IO consumer and backend event publisher/audience inventory.
-- Redis server version and adapter compatibility; start with the standard adapter unless evidence requires otherwise.
-- Explicit realtime behaviour while Redis is unavailable.
-- A tested single-owner SMS worker entry point.
-- Browser socket JWT expiry behavior and verified event audience/room rules. Keep the existing eight-hour stateless token; no refresh-token flow or Redis session.
-
-## Release gate
-
-Follow the migration runbook and test matrix. No production cutover until two independent API processes pass the tests, gateway authorization is safe across nodes, exactly one SMS worker owns delivery, Redis failure/recovery is observable, and rollback is rehearsed.
-
-**Scope boundary:** Render currently hosts the existing backend. Its managed routing is not the project load balancer. The exact placement of the project load balancer and API instances remains a deployment choice. This documentation-only update does not change application code or production infrastructure.
+**Scope rule:** this is the complete Version 2 plan. It is not reduced to load balancing, Redis or SMS, and it does not require changing or rebuilding the Android POS client.
