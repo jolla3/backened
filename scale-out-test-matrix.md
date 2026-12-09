@@ -13,8 +13,9 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | BASE-02 | Existing user JWT | Use valid, expired and invalid user tokens | Existing eight-hour expiry and signature validation are preserved |
 | BASE-03 | Gateway auth baseline | Authenticate valid/invalid gateway token with X-Gateway-Id | Existing intended gateway auth contract is recorded |
 | BASE-04 | Worker safety baseline | Run worker against queued, failed, low-credit and UNKNOWN jobs | Existing classification and no-duplicate rules are preserved |
-| BASE-05 | POS API compatibility | Exercise existing portal/POS login, logout and milk-collection API workflows through the load balancer against A and B | Existing endpoints, auth, payloads and responses are unchanged; Android client URL/source/build is untouched |
-| BASE-06 | Existing Socket.IO consumer contract | Inspect verified existing Socket.IO client(s) and exercise namespace/transport/event contract | Existing client contract is documented; no client-specific route or transport change is introduced |
+| BASE-05 | Android POS API compatibility | Replay captured existing Android-facing login/session, farmer-search, milk-collection and sync requests against A, B and through the load balancer. Use the existing paths, methods, auth, headers and payloads; compare response envelopes, status/error semantics and idempotency behaviour. Do not edit or build the Android app. | The Android-visible API contract and workflows are unchanged. Internal upstream selection may vary; no new client requirement is introduced. |
+| BASE-06 | Administrator POS surface | Exercise the browser administrator POS monitoring page and its actual admin APIs for summaries/charts, device list/detail/lifecycle and order/transaction visibility. Verify the actual route-to-consumer map and role/cooperative authorization. | Admin-side POS functionality remains in scope and may use corrected/extended admin APIs. It is not confused with Android endpoints, and admin reads cannot cross cooperative boundaries. |
+| BASE-07 | Existing Socket.IO consumer contract | Inspect verified existing Socket.IO client(s) and exercise namespace/transport/event contract | Existing client contract is documented; no client-specific route or transport change is introduced |
 | BASE-08 | Package worker command | Execute declared worker command in isolated environment | Entry point exists, starts only worker role and shuts down correctly |
 
 ## B. Load balancer and transport
@@ -35,8 +36,8 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | LB-12 | Forged forwarded header | Attempt direct or untrusted forwarded-header spoofing | Untrusted client cannot choose trusted source IP/protocol |
 | LB-13 | Drain | Mark A draining while B stays healthy | LB stops assigning new work to A |
 | LB-14 | Long-lived socket drain | Only if sockets are verified to traverse this LB: drain A with connected clients | Client reconnection/state resync follows documented server disconnect policy |
-| LB-15 | Public endpoint preservation | Compare the existing public API hostname, TLS, base path and endpoint paths before and after the LB change | No URL, endpoint, auth or payload change is visible to web, portal or installed Android POS clients |
-| LB-16 | Single API contract | Review route/host rules before and after the LB change and send existing web/portal/POS requests | One stable public API host serves all existing clients; the LB routes internally to A/B without splitting client APIs |
+| LB-15 | Android public endpoint preservation | Compare the Android-configured API hostname, TLS, base URL and every Android-consumed route before and after the LB change | No Android-visible URL, path, method, auth, header, payload, response or status/error change |
+| LB-16 | Shared backend entrypoint | Review host/route rules and send verified Android and browser-admin requests through the stable public API host | One stable public API host routes to A/B. Admin browser APIs may evolve with the browser release; Android routes and contracts remain protected. No separate Android API service is introduced |
 | LB-17 | Ambiguous mutation response | API A commits a write but the response is dropped before the client receives it | The LB does not replay the POST/PUT/PATCH/DELETE to API B; existing application idempotency behavior remains unchanged |
 
 ## C. Socket authentication, rooms and event contracts
@@ -161,7 +162,8 @@ The release owner records each test ID as PASS/FAIL/BLOCKED with test commit, en
 Production approval requires:
 
 - all security, gateway, worker, Redis and lifecycle tests passing
-- Android POS client source, configured API URL and installed build remain untouched; existing POS API flows pass through the load balancer unchanged and no Android build is required
+- Android POS client source, configured API URL and installed build remain untouched; captured Android API flows pass through the load balancer unchanged and no Android build is required
+- administrator POS monitoring, device management and order/transaction views are tested separately as browser/admin functionality
 - verified browser socket consumers and publisher audiences are covered
 - no duplicate SMS or stale gateway authorization
 - no cross-cooperative event leakage
