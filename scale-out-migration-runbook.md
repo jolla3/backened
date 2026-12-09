@@ -11,26 +11,28 @@
 - Do not make a half-upgraded Socket.IO pool appear healthy.
 - Do not use FLUSHDB, delete unknown Redis keys or clear unrelated data.
 - Do not log tokens, secret values, Redis URLs or sensitive event payloads.
-- Do not expand this migration into Android POS source, build or endpoint work; POS remains outside scope.
+- Do not edit or rebuild the Android POS client or change its configured API URL. Preserve its existing endpoint contracts while routing its API traffic through the same backend load balancer.
 - Every stage has a test gate. A failed gate stops progression.
 
-## 2. Gate 0: freeze the general API baseline and scope
+## 2. Gate 0: freeze the existing API baseline and scope
 
 Before implementation:
 
 1. Record the backend baseline commit and locked dependency versions.
-2. Record the existing browser API origin and the intended general HTTP ingress; do not change the browser-visible URL or API contract.
-3. Verify the browser Socket.IO origin, path, namespace, transport, JWT handshake and reconnect behavior from the actual deployed configuration where available.
-4. Inventory the six browser dashboard event subscriptions and every backend publisher/call site, including each event's intended audience.
-5. Record current API error rate, request latency, connected browser sockets, SMS sending rate, worker activity and queued/processing/UNKNOWN SMS counts.
-6. Record current gateway revoke/rotate behaviour and test it on the single-instance baseline.
-7. Confirm Redis server version, connectivity, credentials, ACLs and TLS requirements.
+2. Record the current public API host used by web/portal and Android POS clients; the load balancer must preserve that host and all route contracts.
+3. Verify the existing Socket.IO client origin, path, namespace, transport, JWT handshake and reconnect behaviour from deployed configuration where available.
+4. Inventory actual backend Socket.IO publisher call-sites and event audiences. Do not assume client subscriptions prove a backend publisher exists.
+5. Record API errors/latency, connected sockets, SMS rate, worker activity and queued/processing/UNKNOWN SMS counts.
+6. Record gateway revoke/rotate behaviour and test it on the single-instance baseline.
+7. Confirm the project-owned Redis resource, server version, internal connectivity, credentials, ACLs and TLS requirements.
 8. Confirm every API instance uses the same JWT verification secret/settings and synchronized clocks.
-9. Confirm the load balancer's trusted proxy chain and current host/path handling for the selected general/browser ingress.
+9. Confirm the project load balancer's trusted proxy chain, public host/path preservation and upstream selection.
+10. Verify all production JWT/HMAC/initial-admin secrets are non-default; plan secret rotation without logging or publishing their values.
+11. Test the configured SMS concurrency/rate-limit combination under concurrent batch execution.
 
-**POS boundary:** do not inspect, build, reconfigure or migrate the Android POS. Its existing API endpoints and traffic handling are outside this rollout and must remain unchanged. No Android/npm build is a gate.
+**POS compatibility:** do not edit or rebuild the Android POS client. Its current configured API host, endpoint paths, authentication and payloads remain unchanged; representative POS API workflows must pass through the load balancer to both backend instances.
 
-**Gate:** the general/browser API baseline, browser socket contract, backend publisher inventory, gateway revoke/rotate behavior, worker metrics and Redis connectivity assumptions are recorded. The POS is untouched and excluded from this implementation plan.
+**Gate:** all existing client API contracts (including POS), Socket.IO consumers/publishers, gateway revoke/rotate behaviour, worker metrics, production secret policy and project Redis connectivity assumptions are recorded.
 
 ## 3. Gate 1: separate API and worker lifecycle
 
@@ -120,18 +122,18 @@ Perform this before exposing multiple API instances to gateway traffic.
 
 ## 8. Gate 6: HTTP load balancer preparation
 
-- Configure the load balancer only for the selected general/browser traffic pool.
-- Preserve the existing browser-visible public API origin, TLS identity, port, path mapping, methods, headers, authentication, request/response shapes and status/error semantics.
-- Change only internal upstream selection and health-based target membership for that general/browser ingress.
-- Do not inspect, reconfigure, redirect or migrate the Android POS. Its current API and traffic handling remain outside this change.
+- Configure the project load balancer in front of the existing public API host and route all existing API traffic to multiple instances of the same backend application.
+- Preserve the current public host, TLS identity, port, path mapping, methods, headers, authentication, request/response shapes and status/error semantics for web/portal and Android POS clients.
+- Change only internal upstream selection and health-based target membership; do not create a separate browser-only API service.
+- Do not modify Android source, configured API URL or installed build. POS endpoints remain in the same backend API and must pass compatibility tests through both instances.
 - Configure health checks and draining so new HTTP requests stop going to unhealthy/draining instances.
 - Configure trusted forwarded headers and Express proxy trust only for the actual known proxy chain.
 - Select the balancing algorithm from the observed workload of this HTTP pool.
-- Apply WebSocket upgrade, heartbeat timeout and polling-affinity settings only if the actual socket route is verified to traverse this same pool. Otherwise leave its existing route alone.
+- Preserve Socket.IO on the same public API host; configure WebSocket upgrade and heartbeat handling. If an existing socket client uses polling, configure session affinity for that session.
 - Do not add required client headers, cookies, endpoint changes or transport requirements.
 - Disable automatic replay of POST, PUT, PATCH and DELETE requests after ambiguous upstream failures. Preserve current idempotency keys and test a committed write whose response is dropped.
 
-**Gate:** two-instance general/browser HTTP distribution, endpoint compatibility, no-mutation-replay behavior, target health/draining and trusted-proxy tests pass. The Android POS has not been changed or brought into the new pool.
+**Gate:** two-instance API distribution for all existing clients, including representative POS workflows, endpoint compatibility, no-mutation-replay behaviour, target health/draining, WebSocket upgrade and trusted-proxy tests pass. The Android app's source, URL and installed build remain unchanged.
 
 ## 9. Gate 7: controlled live cutover
 
@@ -195,4 +197,4 @@ Rollback procedure:
 
 ## 12. Final release gate
 
-Do not declare the migration complete until all applicable rows in scale-out-test-matrix.md pass, the browser socket consumers and event audiences are verified, the worker role is singular, mutation replay is disabled, rollback has been rehearsed, and monitoring shows stable behaviour. The Android POS is outside this release gate and must remain untouched. No release is justified by a successful health check alone.
+Do not declare the migration complete until all applicable rows in scale-out-test-matrix.md pass, existing Socket.IO consumers and event audiences are verified, the worker role is singular, gateway authorization is fresh across instances, mutation replay is disabled, the configured provider rate is respected under concurrency, all existing API workflows (including POS) pass through the balancer, rollback is rehearsed, and monitoring shows stable behaviour. No Android client change or rebuild is required.

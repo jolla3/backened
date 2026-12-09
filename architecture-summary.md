@@ -11,31 +11,33 @@
 
 ## Goal
 
-Run the selected general/browser API traffic across multiple backend instances while preserving business rules, authorization and SMS delivery safety. The Android POS and its existing API/traffic handling are out of scope and remain untouched; no POS source inspection or Android build is required.
+Run all existing backend API traffic, including browser/portal and Android POS requests, across multiple instances of the same backend application. Preserve the current public API host, POS endpoints, auth and payload contracts; no Android client change or rebuild is required.
+
+## Deployment model
+
+One backend application/release runs on multiple independently running API instances. The project load balancer routes the existing public API host to those instances. This is not a separate browser API service and does not split POS from portal/web endpoints. The load balancer is not Render's managed load balancing.
 
 ## Target topology
 
-    Existing general/browser API origin
-                   |
-          HTTP load balancer
-             /         \
-          API A       API B
-             \         /
-         Shared Redis
-      Socket.IO Pub/Sub only
+    Existing public API host (web/portal + Android POS)
+                       |
+             Project load balancer
+                 /       \
+              API A     API B
+          same backend application
+                 \       /
+          Project-owned Redis
+           Socket.IO Pub/Sub only
 
-    Android POS API/traffic handling
-       unchanged; outside this rollout
+       One explicitly owned SMS worker
+       Existing durable store remains authoritative
 
-    One explicitly owned SMS worker
-    Existing durable store remains authoritative
+## Android POS compatibility
 
-## Android POS boundary
-
-- Android POS is out of scope. Do not inspect or modify its source, build, API endpoints, authentication or current traffic handling.
-- Do not run an Android/npm build. No POS update, endpoint migration or client rollout is required.
-- Keep the existing POS API and ingress behavior as deployed. The new load balancer serves only the selected general/browser traffic.
-- Dairy Hub web's `/pos` page is POS monitoring and remains part of the browser application; it is not the Android POS client.
+- Keep the existing Android POS client unchanged: no source edits, API URL change, endpoint migration or app rebuild.
+- Its existing API requests are routed through the same project load balancer to the same backend application instances.
+- Preserve all existing POS paths, methods, authentication and payloads; cover representative POS workflows in the two-instance regression tests.
+- Dairy Hub web's /pos page is POS monitoring and remains part of the browser application; it is distinct from the Android POS client.
 
 ## Non-negotiable preservation rules
 
@@ -79,4 +81,4 @@ Run the selected general/browser API traffic across multiple backend instances w
 
 Follow the migration runbook and test matrix. No production cutover until two independent API processes pass the tests, gateway authorization is safe across nodes, exactly one SMS worker owns delivery, Redis failure/recovery is observable, and rollback is rehearsed.
 
-**Scope boundary:** Render and MongoDB infrastructure are excluded. This documentation-only update does not change application code or production infrastructure.
+**Scope boundary:** Render currently hosts the existing backend. Its managed routing is not the project load balancer. The exact placement of the project load balancer and API instances remains a deployment choice. This documentation-only update does not change application code or production infrastructure.

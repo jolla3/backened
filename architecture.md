@@ -3,13 +3,13 @@
 **Status:** Draft proposal; no application code changed  
 **Backend repository:** jolla3/backened  
 **Audited revision:** b30735995d3d6f68eb11ef6d6529474969de097d  
-**POS boundary:** Android POS is explicitly out of scope; no POS source/build inspection, endpoint change, client rebuild or traffic-path migration is required
+**Client compatibility:** all existing API clients, including Android POS, use the same backend API contract through the load balancer; no Android source, configured URL or build change is required
 
 ## 1. Purpose and boundaries
 
 This document defines the provider-neutral architecture required for the existing Dairy Hub backend to run as multiple cooperating API instances.
 
-The scope is limited to load balancing for selected general/browser traffic, conditional Redis Pub/Sub integration for the verified browser Socket.IO client, socket authentication and room authorization, gateway authorization freshness, health/reconnection/graceful draining, SMS worker separation, and two-instance verification. POS-specific client/API/traffic handling, generic shared caching, distributed locks and provider-specific hosting changes are excluded.
+The scope covers load balancing for the existing backend API used by browser/portal and Android POS clients, Redis Pub/Sub for cross-instance Socket.IO delivery, socket authentication and room authorization, gateway authorization freshness, health/reconnection/graceful draining, SMS worker separation, and two-instance verification. Existing POS endpoints are included in the API regression boundary but must not be changed. Generic shared caching, distributed locks and provider-specific hosting assumptions are excluded.
 
 Hosting-provider selection and MongoDB infrastructure are deliberately outside this design. The existing durable data store and domain models remain unchanged.
 
@@ -66,45 +66,43 @@ The backend repository was inspected at the audited revision stated above.
 
 ## 4. Target topology
 
-The new load balancer serves only the selected general/browser ingress. It preserves that ingress's existing public API contract and sends requests to healthy API instances. The Android POS and its existing endpoints/traffic handling remain outside this migration; do not add its route to the new pool or change any POS route/configuration.
+    Existing public API host (browser/portal + Android POS)
+                         |
+                Project load balancer
+                   /         \
+                API A       API B
+            same backend release/routes
+                   \         /
+              Project-owned Redis
+             Socket.IO Pub/Sub only
 
-    Existing general/browser API origin
-                |
-       General HTTP load balancer
-              /       \
-          API A       API B
-              \       /
-          Shared Redis
-       Socket.IO Pub/Sub only
+        One explicitly owned SMS worker process
+        Existing durable store remains authoritative
 
-    Existing Android POS API/traffic handling (unchanged, out of scope)
-
-    One explicitly owned SMS worker, separate from API replicas
-    Existing durable store remains authoritative
+The project load balancer is a separate component in front of multiple instances of the same backend application. It is not Render's managed load balancing and does not require separate browser and POS API services. Keep one public API host and one API contract. Existing POS HTTP endpoints are part of the same backend API and are routed to the same healthy instance pool.
 
 Redis does not replace durable business records. The existing data store remains authoritative for cooperative entities, transactions, ledger entries, settlements, gateway state and queued SMS jobs.
 
-**Compatibility rule:** preserve the existing browser-visible API origin, paths, methods, headers, authentication, request/response shapes and status/error semantics. The POS API and traffic handling are not changed or migrated by this work.
+**Compatibility rule:** preserve the existing public API host, paths, methods, headers, authentication, request/response shapes and status/error semantics for every client, including Android POS. The load balancer changes internal upstream selection only.
 
 ## 5. HTTP load balancer contract
 
-### 5.1 General/browser ingress and endpoint preservation
+### 5.1 Existing API ingress and endpoint preservation
 
-- Apply the new load balancer only to the selected general/browser ingress.
-- Preserve the existing browser-visible hostname/base URL, TLS identity, port, path mapping, methods, headers, authentication, request/response shapes and status/error semantics.
-- Change only internal upstream selection and health-based target membership for this pool.
-- The Android POS and its existing API/traffic handling are out of scope and must remain untouched. Do not redirect, reconfigure, re-point or add POS traffic to this new pool.
-- If the existing ingress arrangement cannot isolate the selected general/browser traffic without altering the POS path, stop and revise the ingress plan rather than changing POS.
-- Stop sending new requests to an instance as soon as it is marked draining or unhealthy.
+- Place the project load balancer in front of the existing public API host and route all existing API traffic to healthy instances of the same backend application.
+- Preserve the current public hostname/base URL and TLS identity so installed clients, including Android POS, require no URL change or rebuild.
+- Preserve every route, path, method, header, authentication rule, request/response shape and status/error semantic. Do not create separate browser-only and POS API services.
+- Change only internal upstream selection and health-based target membership.
+- Stop sending new requests to an instance as soon as it is marked draining or unhealthy. Maintain existing POS workflows through both instances.
 
-### 5.2 Browser Socket.IO routing
+### 5.2 Socket.IO routing
 
-The backend attaches Socket.IO to its HTTP server, but the deployed browser origin/path and whether polling traverses the selected HTTP pool must be verified. Preserve the browser client's existing socket path, namespace, transports, authentication and events.
+Socket.IO is attached to the same HTTP server as the existing API. Preserve its current public path and transport contract behind the load balancer.
 
-- If the verified browser socket route traverses this load balancer, support WebSocket upgrades.
-- If that browser client uses HTTP long-polling through the same pool, session affinity is required; the Redis adapter does not remove it.
-- Apply heartbeat-compatible idle timeouts and polling affinity only to the verified browser socket route.
-- Do not make Android POS socket/client compatibility a requirement of this work.
+- Support WebSocket upgrades through the load balancer.
+- If any existing Socket.IO client uses HTTP long-polling, session affinity is required; the Redis adapter does not remove it.
+- Set heartbeat-compatible idle timeouts and verify reconnect behaviour.
+- Do not assume Android POS uses Socket.IO; verify actual consumers before defining client-specific socket requirements. POS HTTP endpoints remain included in ordinary API routing.
 
 ### 5.3 Forwarded headers
 
@@ -114,19 +112,19 @@ Configure Express proxy trust against the actual known proxy topology. Avoid app
 
 Do not configure the load balancer to automatically replay POST, PUT, PATCH or DELETE requests after an ambiguous upstream failure. A backend may have committed a write before the response was lost. Preserve existing application idempotency keys and transaction semantics; do not add mandatory client headers or change payloads. Verify this with a test that commits a write on API A, drops the response, and proves the load balancer does not replay that mutation to API B.
 
-## 6. Android POS boundary (out of scope)
+## 6. Android POS compatibility (preserved contract)
 
-The Android POS is not part of this scale-out change. Do not inspect or modify its source, endpoint configuration, authentication, request/response contract, installed build, update mechanism or existing traffic handling. Do not run an Android/npm build. No POS endpoint or route change is planned.
+Android POS is an existing client of this backend. Its current configured API host, routes, authentication, request/response payloads and behaviour must remain unchanged. The project load balancer transparently routes these same requests to healthy instances of the same backend application.
 
-The existing POS API routes continue to behave as they do today. The new load-balancer configuration is limited to the selected general/browser ingress and must not alter the existing POS ingress or route handling. This is a scope exclusion, not a POS migration task or release gate. If the proposed ingress change would affect the existing POS path, stop and revise the ingress plan rather than changing POS.
+Do not modify Android source, update the configured API URL, change endpoint contracts or require an Android/npm build. Include existing POS endpoints in backend regression tests through the load balancer. This is not a separate POS service or a POS client migration.
 
-The browser application's `/pos` page is POS monitoring and remains part of the browser application; it is not the Android POS client.
+The browser application's /pos page is POS monitoring and remains part of the browser application; it is distinct from the Android POS client.
 
 ## 7. Redis integration
 
 ### 7.1 Redis responsibility in v1
 
-Redis is introduced only for Socket.IO cross-instance Pub/Sub, and only after the browser Socket.IO consumer and event publishers are verified. Redis is not a generic shared cache, session store, business-data store, worker lock service or global rate limiter in this phase.
+Redis is introduced only for Socket.IO cross-instance Pub/Sub after existing Socket.IO consumers and backend event publishers are verified. Use a project-owned Redis resource and its internal authenticated connection URL; do not point multi-instance clients at localhost. Redis is not a generic shared cache, session store, business-data store, worker lock service or global rate limiter in this phase.
 
 Do not move canonical farmer, ledger, payment, settlement, inventory, transaction, gateway or SMS-job data into Redis. Do not introduce Redis Streams, Cluster, Sentinel or sharded Pub/Sub without a separately demonstrated requirement.
 
@@ -163,6 +161,8 @@ The current cooperative-user JWT is stateless and expires after eight hours. Kee
 
 The Socket.IO handshake must verify the existing user JWT signature and expiry using the same configuration as HTTP authentication. Reject missing, invalid or expired tokens before delivering protected events. Record the token expiry from `exp` and disconnect the socket when that expiry is reached; a connected socket must not outlive its authorization token. After expiry, the browser must use the existing login flow rather than attempting an undocumented token refresh.
 
+Production deployment review also found placeholder-style JWT/HMAC and initial-administrator configuration values. Verify each value without exposing it in logs or documentation. Replace defaults with high-entropy managed secrets before production scale-out. JWT signing-secret rotation invalidates existing tokens; plan the cutover and re-authentication window explicitly rather than changing the value casually.
+
 The existing HTTP middleware is stateless and does not provide immediate user-role/session revocation on every request. Do not claim that socket handshake verification creates immediate revocation. Any policy requiring immediate account/role revocation is a separate authentication change, not a hidden Redis feature.
 
 The Developer Portal uses its separate `X-Developer-Key` HTTP mechanism. No developer-key Socket.IO authentication or developer room is added because the audited browser source does not show a developer socket subscription.
@@ -179,11 +179,13 @@ Before enabling Redis fan-out, inventory the browser's six subscribed event name
 
 ## 9. Worker ownership
 
-The current app.js starts the SMS worker as part of API startup. Each additional API instance would therefore create another worker instance.
+The current app.js starts the SMS worker and low-credit recovery as part of API startup. Each additional API instance would therefore create another worker instance and duplicate process-local rate-limit/credit state.
 
 The worker has process-local rate-limit tokens, credit-block state, cooldown state, active-job tracking and timers. The database's conditional job claim prevents simultaneous claims of the same queued row, but it does not enforce a global provider rate limit or shared credit-block state.
 
-**Proposed policy:** API instances do not start SMS workers. Run exactly one designated worker process (desired replica count one) for this phase, with an operational alert if more than one becomes active. Do not add a Redis lease, shared rate limiter or distributed credit-block state. If active-active worker availability is required later, design it as a separate requirement.
+**Proposed policy:** API instances do not start SMS workers or perform worker-owned low-credit recovery. Run exactly one designated worker process (desired replica count one) separately from API replicas, with an operational alert if more than one becomes active. Do not add a Redis lease or distributed credit-block state. If active-active worker availability is required later, design it as a separate requirement.
+
+The inspected Render configuration sets SMS_CONCURRENCY to 50; workers/smsWorker.js reads this variable for its p-limit concurrency. Its _waitForRateLimit() uses a process-local token bucket but is called concurrently by batch tasks. Multiple tasks can calculate the same wait and then send together, so this is not a concurrency-safe guarantee of the configured per-second provider rate. Serialize rate-limit admission or use a tested concurrency-safe limiter, and add a test proving provider sends never exceed the configured rate under concurrent batch processing.
 
 The package script currently references src/workers/smsWorkerProcess.js, while the inspected repository tree exposes workers/smsWorker.js and no matching src/workers/smsWorkerProcess.js. Treat the standalone worker entry point as unverified; do not rely on that script without correcting and testing it.
 
@@ -228,7 +230,7 @@ The implementation must explicitly close Socket.IO and Redis resources. Closing 
 |---|---|---|
 | API distribution | Two backend instances behind the test load balancer | Requests reach both instances |
 | Unhealthy removal | Fail one instance's readiness | Load balancer stops routing new work to it |
-| WebSocket upgrade | Only if a verified socket route traverses this load balancer: connect through it | Existing upgrade succeeds and remains open; otherwise leave the separate socket route unchanged |
+| WebSocket upgrade | Connect existing Socket.IO clients through the stable API host and project load balancer | Existing upgrade succeeds and remains open |
 | Polling affinity | Only if a verified consumer uses polling through this load balancer: issue repeated requests for one session | Every request reaches the originating instance |
 | Cross-node room broadcast | Client A connects to server A; event emitted on B | Authorized client A receives the event |
 | Room authorization | User attempts to join another cooperative/admin room | Server rejects or ignores unauthorized request |
@@ -242,7 +244,7 @@ The implementation must explicitly close Socket.IO and Redis resources. Closing 
 
 | Decision | Current proposal | Status |
 |---|---|---|
-| Load balancer | External Layer 7 HTTP balancer for the selected general/browser ingress only | Proposed |
+| Load balancer | Project-managed Layer 7 balancer in front of multiple instances of the same backend application; all existing API clients use the same stable host | Proposed |
 | Sticky sessions | Required only when a verified polling consumer traverses a particular LB pool | Conditional requirement |
 | Socket.IO adapter | Official Redis adapter if multiple Socket.IO instances serve verified consumers | Conditional proposal |
 | Redis client | Existing ioredis package with publisher/subscriber connections only | Proposed |
@@ -251,7 +253,7 @@ The implementation must explicitly close Socket.IO and Redis resources. Closing 
 | Redis Streams | Not needed unless durable event replay is proven necessary | Deferred |
 | Browser Socket.IO route | Verify deployed origin/path/transport before load-balancer configuration | Open |
 | Generic shared cache / Redis locks | Not required in v1 | Out of scope |
-| Android POS | Existing API and traffic handling unchanged; no source/build work | Out of scope |
+| Android POS | Existing API host, routes and payload contracts preserved through the balancer; no client source/build change | Compatibility requirement |
 | Provider/product selection | Not part of this architecture decision | Out of scope |
 
 ## 13. External references

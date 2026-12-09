@@ -3,7 +3,7 @@
 **Purpose:** Preserve the small but important details in the existing Dairy Hub backend that can be affected by adding a load balancer and Redis.  
 **Repository:** jolla3/backened  
 **Audited revision:** b30735995d3d6f68eb11ef6d6529474969de097d (4 December 2026)  
-**Status:** Source-backed review; implementation and final deployed browser socket-consumer/event contract still pending. Android POS source/build inspection is outside this project.
+**Status:** Source-backed review; implementation and final existing Socket.IO consumer/event contract still pending. Android client source/build remains untouched; its backend API endpoints are included in this project's compatibility requirements.
 
 This register supplements PRD.md and architecture.md. It is deliberately focused on existing runtime behaviour and risks, not every unrelated CRUD endpoint.
 
@@ -114,16 +114,16 @@ A client can request membership in any room name, including admin. Redis adapter
 - Keep event payloads free of tokens, secrets and cross-cooperative data.
 - Treat CORS/origin validation separately from authentication.
 
-## 5. Android POS boundary (out of scope)
+## 5. Android POS compatibility (preserved contract)
 
-The Android POS client, its existing endpoints and its current traffic handling are explicitly outside this work. No POS repository/source inspection, endpoint inventory, build, configuration change, API contract change or route migration is required. Do not make POS operation dependent on the new general/browser load-balancer pool. The browser application's POS monitoring screen remains part of the web frontend and is not the Android POS client.
+The Android POS client is not being modified or rebuilt. Its existing API host, endpoint paths, authentication, request/response contracts and workflows must remain unchanged. The same POS HTTP requests are included in the load-balanced backend API and can reach any healthy instance of the same backend application. No separate POS API service is required.
 
-The release change set must not alter POS-related client configuration or existing POS ingress/route handling. If the selected general ingress cannot be changed without touching that existing POS handling, stop and revise the ingress scope.
+The backend route definitions remain the source for POS API compatibility tests. Do not inspect or edit Android client source, change its configured API URL or introduce new required headers, cookies or payload fields. The browser application's POS monitoring screen remains distinct from the Android POS client.
 
 ## 6. Load balancer details that affect existing code
 
-- Route only the selected general/browser traffic assigned to this HTTP load balancer. Existing Android POS API/traffic handling remains unchanged and is not part of this pool or cutover.
-- Preserve the current Socket.IO route separately unless source/runtime evidence confirms it traverses this HTTP load balancer; if it does, preserve its path and upgrade behaviour.
+- Route all existing API traffic for the current public API host through the project load balancer to multiple instances of the same backend application, including existing POS endpoints.
+- Preserve the current Socket.IO path and WebSocket upgrade through the same public host; use polling affinity if any existing client uses polling.
 - Keep the load balancer idle timeout above the configured Socket.IO heartbeat window plus a margin.
 - If a verified socket consumer uses polling through this same pool, sticky sessions are required. The Redis adapter does not remove affinity requirements.
 - Cookie affinity needs verification against the actual browser origin, SameSite/Secure behaviour and credential configuration. IP affinity is less reliable behind NAT/shared egress.
@@ -244,8 +244,21 @@ Rollback should route realtime traffic to one known-good compatible backend gene
 
 A credential-shaped value was found in commented legacy SMS configuration. Its validity and whether it was ever active were not established. No value is reproduced here. Treat it as potentially exposed: verify with the provider, remove it from source/history as appropriate, and rotate it if valid. This is adjacent hygiene, not a Redis design requirement, but should be resolved independently before a production infrastructure release.
 
-## 12. Scope and audit limitations
+## 12. Realtime publisher audit note
 
-The source inspection confirms the behaviours above. The complete event-emitter call-site inventory and deployed browser socket-consumer inventory remain open. Do not infer that an emitter helper is unused merely because its call sites were not yet verified. Before implementation, search the entire checked-out backend and the browser client for socket creation, emits, joins, rooms, namespaces and event names.
+The reviewed backend contains websocket/index.js with a global emitToAdmin(event, data) helper, but an active caller was not confirmed in the controller/service/analytics modules reviewed. The socket connection handler currently accepts arbitrary client-supplied room names and has no handshake JWT verification. Complete the existing client/publisher inventory before choosing room names or asserting that any frontend event is currently published.
 
-Render and MongoDB infrastructure are out of scope. No app code or infrastructure is changed by this register.
+## 13. Render deployment observations (read-only)
+
+- Existing service: dairyCooperative, repository jolla3/backened, branch main, running commit b30735995d3d6f68eb11ef6d6529474969de097d at the time of review.
+- Current Render start command is node app.js; configured instance count is one; no health-check path is configured.
+- Render is hosting the current backend. Its managed routing is not the project load balancer described here. The project load balancer fronts multiple instances of the same backend application and preserves one public API contract.
+- A Render Key Value resource exists in Oregon. The backend's configured REDIS_URL currently points to localhost and config/redis.js is not wired into Socket.IO startup. Verify that the existing Key Value resource is project-owned and use its internal authenticated URL if so; otherwise provision a dedicated resource. Never use localhost as the shared cross-instance endpoint.
+- The live service currently exposes SMS_CONCURRENCY=50, which workers/smsWorker.js reads for its concurrent batch limit. Its current token-bucket wait helper is not safe under concurrent calls and needs a tested correction before relying on the provider rate limit.
+- Production environment review found placeholder-style JWT/HMAC and initial-admin values. Values are intentionally not reproduced here. Verify each configuration and rotate defaults safely; coordinate JWT secret rotation with existing token expiry.
+
+## 14. Scope and audit limitations
+
+The source inspection confirms the behaviours above. websocket/index.js defines and exports emitToAdmin, but an active publisher call-site was not confirmed in the controller/service/analytics modules reviewed. The current room join remains client-selected and unauthenticated. Complete the existing Socket.IO consumer and backend publisher inventory before defining protected rooms or claiming current events are delivered. Do not invent event names or audiences.
+
+No application code or live infrastructure was changed by this register.

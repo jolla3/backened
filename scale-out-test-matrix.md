@@ -13,8 +13,8 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | BASE-02 | Existing user JWT | Use valid, expired and invalid user tokens | Existing eight-hour expiry and signature validation are preserved |
 | BASE-03 | Gateway auth baseline | Authenticate valid/invalid gateway token with X-Gateway-Id | Existing intended gateway auth contract is recorded |
 | BASE-04 | Worker safety baseline | Run worker against queued, failed, low-credit and UNKNOWN jobs | Existing classification and no-duplicate rules are preserved |
-| BASE-05 | POS scope guard | Review the proposed change set and ingress scope | No Android POS source/build, endpoint configuration or existing traffic handling is changed; no Android build is required |
-| BASE-06 | Browser socket consumer contract | Inspect the verified browser Socket.IO client and exercise its namespace/transport/event contract | Browser consumer and server event contract are documented; Android POS is out of scope |
+| BASE-05 | POS API compatibility | Exercise existing portal/POS login, logout and milk-collection API workflows through the load balancer against A and B | Existing endpoints, auth, payloads and responses are unchanged; Android client URL/source/build is untouched |
+| BASE-06 | Existing Socket.IO consumer contract | Inspect verified existing Socket.IO client(s) and exercise namespace/transport/event contract | Existing client contract is documented; no client-specific route or transport change is introduced |
 | BASE-08 | Package worker command | Execute declared worker command in isolated environment | Entry point exists, starts only worker role and shuts down correctly |
 
 ## B. Load balancer and transport
@@ -35,8 +35,8 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | LB-12 | Forged forwarded header | Attempt direct or untrusted forwarded-header spoofing | Untrusted client cannot choose trusted source IP/protocol |
 | LB-13 | Drain | Mark A draining while B stays healthy | LB stops assigning new work to A |
 | LB-14 | Long-lived socket drain | Only if sockets are verified to traverse this LB: drain A with connected clients | Client reconnection/state resync follows documented server disconnect policy |
-| LB-15 | Public endpoint preservation | Compare the configured browser-facing public hostname, TLS, base path and endpoint paths before and after the LB change | No URL/endpoint redirect or path change is visible to existing clients |
-| LB-16 | Assigned ingress scope | Review route/host rules before and after the general HTTP LB change | Only the approved general/browser ingress is changed; POS handling remains outside the change set |
+| LB-15 | Public endpoint preservation | Compare the existing public API hostname, TLS, base path and endpoint paths before and after the LB change | No URL, endpoint, auth or payload change is visible to web, portal or installed Android POS clients |
+| LB-16 | Single API contract | Review route/host rules before and after the LB change and send existing web/portal/POS requests | One stable public API host serves all existing clients; the LB routes internally to A/B without splitting client APIs |
 | LB-17 | Ambiguous mutation response | API A commits a write but the response is dropped before the client receives it | The LB does not replay the POST/PUT/PATCH/DELETE to API B; existing application idempotency behavior remains unchanged |
 
 ## C. Socket authentication, rooms and event contracts
@@ -120,6 +120,8 @@ Tests must use real separate processes. Do not simulate two instances by requiri
 | SMS-17 | Recovery scheduler | Ensure disabled jobRecovery cron stays disabled unless explicit owner is configured | No accidental cron per API replica |
 | SMS-18 | Startup recovery scope | Start multiple API processes | API processes do not each perform SMS low-credit recovery |
 
+| SMS-19 | Concurrent provider rate limit | Run a full worker batch at configured concurrency while measuring provider send start times | Configured per-second provider rate is never exceeded; concurrent tasks cannot share the same token wait and burst sends |
+
 ## G. API lifecycle, health and shutdown
 
 | ID | Scenario | Procedure | Expected result |
@@ -159,7 +161,7 @@ The release owner records each test ID as PASS/FAIL/BLOCKED with test commit, en
 Production approval requires:
 
 - all security, gateway, worker, Redis and lifecycle tests passing
-- Android POS source, build, endpoint and traffic handling remain untouched; no Android build is required
+- Android POS client source, configured API URL and installed build remain untouched; existing POS API flows pass through the load balancer unchanged and no Android build is required
 - verified browser socket consumers and publisher audiences are covered
 - no duplicate SMS or stale gateway authorization
 - no cross-cooperative event leakage
