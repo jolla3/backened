@@ -41,7 +41,7 @@ Version 2 covers cooperative settings, users, farmers, porters, zones, milk coll
 
 ## Scale-out target
 
-One stable public API host routes to multiple identical backend API instances through the project load balancer. Socket.IO cross-instance delivery uses project-owned Redis Pub/Sub. The existing Mongo-backed SMS queue has one explicitly owned worker process independent of API replica count. The Android client sees the same host and API contract as before.
+One stable public API host routes to multiple identical backend API instances through the project load balancer. Socket.IO cross-instance delivery uses project-owned Redis Pub/Sub. The existing Mongo-backed SMS queue has one explicitly owned worker process independent of API replica count. The Android client sees the same host and API contract as before; administrator/browser APIs may evolve with coordinated frontend changes.
 
 ## Implementation order
 

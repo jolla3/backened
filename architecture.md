@@ -440,7 +440,7 @@ The load balancer is a separate project component in front of the backend instan
 
 ### 12.2 Load-balancer contract
 
-- Preserve the public host, TLS, paths, methods, headers, authentication, payloads, response bodies, status codes and error semantics for every existing client, including the Android POS client.
+- Preserve one public host and TLS identity. For Android/device-facing routes, preserve existing paths, methods, headers, authentication, payloads, response bodies, status codes and error semantics. Administrator/browser APIs may be corrected or extended as part of Version 2 with coordinated frontend changes; the load balancer itself must not introduce or require those API changes.
 - Do not split Android POS and browser/admin traffic into new client-specific API services.
 - Route only to healthy, non-draining instances running the same compatible application release.
 - Preserve WebSocket upgrades. Use session affinity only if a verified existing Socket.IO client uses HTTP polling through the load balancer.

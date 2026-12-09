@@ -238,7 +238,7 @@ When enabled:
 - Graceful shutdown of HTTP, workers, schedulers and database connections.
 - Deterministic test fixtures for Nairobi day/month boundaries, corrections, replay, concurrent stock deductions, settlement generation and payment confirmation.
 - No credential values in logs or repository source.
-- The API must be deployable as multiple identical backend instances behind the project-owned load balancer while retaining one stable public API host and all existing client contracts.
+- The API must be deployable as multiple identical backend instances behind the project-owned load balancer while retaining one stable public API host. Existing Android POS contracts remain unchanged. Administrator/browser APIs may be corrected or extended as part of Version 2, with coordinated frontend changes and the required role and cooperative protections.
 - The project load balancer changes internal upstream selection only. It must not require Android client URL, route, method, authentication or payload changes.
 - Redis is used for cross-instance Socket.IO Pub/Sub only in this phase. MongoDB remains authoritative for business records and durable jobs; do not add generic Redis caching, Redis sessions, distributed worker locks or financial state.
 - API replicas must not start additional SMS workers or multiply the configured provider send rate. Worker ownership is explicit and independent of API replica count.
