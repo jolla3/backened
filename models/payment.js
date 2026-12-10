@@ -60,7 +60,13 @@ const paymentSchema = new mongoose.Schema(
 );
 
 paymentSchema.index({ cooperativeId: 1, settlementId: 1, createdAt: -1 });
-paymentSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
+paymentSchema.index(
+  { cooperativeId: 1, idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: 'string', $gt: '' } },
+  }
+);
 
 module.exports =
   mongoose.models.Payment || mongoose.model('Payment', paymentSchema);

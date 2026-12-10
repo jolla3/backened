@@ -5,6 +5,7 @@ const ledgerSchema = new mongoose.Schema({
     farmerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Farmer', required: true, index: true },
     transactionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction', index: true },
     settlementId: { type: mongoose.Schema.Types.ObjectId, ref: 'Settlement', index: true },
+    batchId: { type: mongoose.Schema.Types.ObjectId, ref: 'SettlementBatch', index: true },
     type: {
         type: String,
         enum: [
@@ -33,12 +34,22 @@ const ledgerSchema = new mongoose.Schema({
     },
     description: { type: String },
     reference: { type: String },
+    // Retry-safe key for generated movements (settlements, overrides). Older
+    // entries simply omit it; uniqueness is scoped per cooperative.
+    idempotencyKey: { type: String },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     metadata: { type: mongoose.Schema.Types.Mixed },
     timestamp: { type: Date, default: Date.now, index: true },
 }, { timestamps: true });
 
 ledgerSchema.index({ cooperativeId: 1, farmerId: 1, timestamp: -1 });
+ledgerSchema.index(
+    { cooperativeId: 1, idempotencyKey: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { idempotencyKey: { $type: 'string', $gt: '' } },
+    }
+);
 
 const Ledger = mongoose.models.Ledger || mongoose.model('Ledger', ledgerSchema);
 module.exports = Ledger;

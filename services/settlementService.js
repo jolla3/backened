@@ -1020,15 +1020,29 @@ const closeBatch = async (batchId, userId, cooperativeId, ip = null) => {
 };
 
 // ─── Payment ─────────────────────────────────────────────────
+const PAYMENT_METHODS = ['CASH', 'BANK', 'MPESA', 'CHEQUE', 'INTERNAL_TRANSFER', 'OTHER'];
+
+const getSettlementPayable = (settlement) =>
+  round2(
+    settlement.amountPayable ??
+      settlement.payableToFarmer ??
+      settlement.totalPayable ??
+      0
+  );
+
 const recordPayment = async (
   settlementId,
-  { amount, method, reference, externalReference },
+  { amount, method, reference, externalReference, notes },
   userId,
   cooperativeId,
   ip = null,
   idempotencyKey = null
 ) => {
   const coopId = requireCooperativeId(cooperativeId);
+
+  if (!PAYMENT_METHODS.includes(method)) {
+    throw new Error(`Payment method must be one of: ${PAYMENT_METHODS.join(', ')}`);
+  }
 
   const settlement = await Settlement.findOne({
     _id: settlementId,
@@ -1040,9 +1054,7 @@ const recordPayment = async (
     throw new Error(`Settlement is ${settlement.status}; cannot record payment before SETTLED`);
   }
 
-  const payable = round2(
-    settlement.amountPayable ?? settlement.payableToFarmer ?? settlement.totalPayable ?? 0
-  );
+  const payable = getSettlementPayable(settlement);
   if (payable <= 0) {
     throw new Error('No amount payable to farmer; cannot record payment');
   }
@@ -1050,11 +1062,20 @@ const recordPayment = async (
     throw new Error('Payment amount must be a positive number');
   }
 
-  const alreadyPaid = round2(settlement.amountPaid || 0);
   const newAmount = money(amount);
-  if (round2(alreadyPaid + newAmount) > payable + 0.01) {
+
+  // A confirmed/pending payment may already exist for this idempotency key.
+  if (idempotencyKey) {
+    const existing = await Payment.findOne({ cooperativeId: coopId, idempotencyKey });
+    if (existing) {
+      return { success: true, payment: existing, settlement, idempotentReplay: true };
+    }
+  }
+
+  const paidConfirmed = round2(settlement.amountPaid || 0);
+  if (round2(paidConfirmed + newAmount) > payable + 0.01) {
     throw new Error(
-      `Payment would exceed amountPayable (already paid ${alreadyPaid} of ${payable})`
+      `Payment would exceed amountPayable (already paid ${paidConfirmed} of ${payable})`
     );
   }
 
@@ -1069,6 +1090,7 @@ const recordPayment = async (
       method,
       reference: reference || settlement.settlementNumber,
       externalReference,
+      notes,
       status: 'PENDING',
       createdBy: userId,
       idempotencyKey: idempotencyKey || undefined,
@@ -1076,20 +1098,13 @@ const recordPayment = async (
   } catch (err) {
     if (err.code === 11000 && idempotencyKey) {
       payment = await Payment.findOne({ cooperativeId: coopId, idempotencyKey });
-      if (payment) return { success: true, payment, idempotentReplay: true };
+      if (payment) return { success: true, payment, settlement, idempotentReplay: true };
     }
     throw err;
   }
 
-  const totalPaidNow = round2(alreadyPaid + newAmount);
-  settlement.amountPaid = totalPaidNow;
-  settlement.paymentStatus = amountsMatch(totalPaidNow, payable)
-    ? 'PAID'
-    : totalPaidNow > 0
-      ? 'PARTIALLY_PAID'
-      : 'UNPAID';
-  await settlement.save();
-
+  // The settlement is NOT updated here. amountPaid represents confirmed cash
+  // only and is updated atomically by confirmPayment().
   await createAuditLog(
     userId,
     'PAYMENT_RECORDED',
@@ -1098,7 +1113,7 @@ const recordPayment = async (
       settlementId: settlement._id,
       cooperativeId: coopId,
       amount: newAmount,
-      totalPaidNow,
+      method,
       amountPayable: payable,
     },
     ip,
@@ -1110,33 +1125,91 @@ const recordPayment = async (
 
 const confirmPayment = async (paymentId, userId, externalReference, cooperativeId, ip = null) => {
   const coopId = requireCooperativeId(cooperativeId);
-  const payment = await Payment.findOne({ _id: paymentId, cooperativeId: coopId });
-  if (!payment) throw new Error('Payment not found');
-  if (payment.status !== 'PENDING') {
-    throw new Error(`Payment is ${payment.status}, cannot confirm`);
-  }
+  const session = await mongoose.startSession();
+  session.startTransaction(TX_OPTS);
 
-  payment.status = 'CONFIRMED';
-  payment.confirmedBy = userId;
-  payment.confirmedAt = new Date();
-  if (externalReference) payment.externalReference = externalReference;
-  await payment.save();
+  try {
+    // Atomic status transition prevents double confirmation.
+    const payment = await Payment.findOneAndUpdate(
+      { _id: paymentId, cooperativeId: coopId, status: 'PENDING' },
+      {
+        $set: {
+          status: 'CONFIRMED',
+          confirmedBy: userId,
+          confirmedAt: new Date(),
+          ...(externalReference ? { externalReference } : {}),
+        },
+      },
+      { new: true, session }
+    );
 
-  await createAuditLog(
-    userId,
-    'PAYMENT_CONFIRMED',
-    {
-      paymentId: payment._id,
-      settlementId: payment.settlementId,
+    if (!payment) {
+      const existing = await Payment.findOne({ _id: paymentId, cooperativeId: coopId }).session(session);
+      await session.abortTransaction();
+      session.endSession();
+      if (!existing) throw new Error('Payment not found');
+      if (existing.status === 'CONFIRMED') {
+        return { success: true, payment: existing, idempotentReplay: true };
+      }
+      throw new Error(`Payment is ${existing.status}, cannot confirm`);
+    }
+
+    const settlement = await Settlement.findOne({
+      _id: payment.settlementId,
       cooperativeId: coopId,
-      amount: payment.amount,
-      externalReference,
-    },
-    ip,
-    null
-  );
+    }).session(session);
+    if (!settlement) throw new Error('Settlement not found');
 
-  return { success: true, payment };
+    const payable = getSettlementPayable(settlement);
+    const currentPaid = round2(settlement.amountPaid || 0);
+    const newPaid = round2(currentPaid + payment.amount);
+
+    if (newPaid > payable + 0.01) {
+      throw new Error(
+        `Payment would exceed amountPayable (already paid ${currentPaid} of ${payable})`
+      );
+    }
+
+    const paymentStatus = amountsMatch(newPaid, payable)
+      ? 'PAID'
+      : newPaid > 0
+        ? 'PARTIALLY_PAID'
+        : 'UNPAID';
+
+    // Optimistic guard: the settlement must still have the amountPaid we read.
+    const updatedSettlement = await Settlement.findOneAndUpdate(
+      { _id: settlement._id, cooperativeId: coopId, amountPaid: settlement.amountPaid || 0 },
+      { $set: { amountPaid: newPaid, paymentStatus } },
+      { new: true, session }
+    );
+    if (!updatedSettlement) {
+      throw new Error('Settlement payment total changed concurrently; retry confirmation');
+    }
+
+    await session.commitTransaction();
+    session.endSession();
+
+    await createAuditLog(
+      userId,
+      'PAYMENT_CONFIRMED',
+      {
+        paymentId: payment._id,
+        settlementId: payment.settlementId,
+        cooperativeId: coopId,
+        amount: payment.amount,
+        totalPaid: newPaid,
+        externalReference,
+      },
+      ip,
+      null
+    );
+
+    return { success: true, payment, settlement: updatedSettlement };
+  } catch (error) {
+    if (session.inTransaction()) await session.abortTransaction();
+    session.endSession();
+    throw error;
+  }
 };
 
 // ─── Reads ───────────────────────────────────────────────────
