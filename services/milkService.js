@@ -165,8 +165,10 @@ const addManualMilkEntry = async ({
       `manual:${cooperativeId}:${farmerId}:${collectionDate}:${collectionShift}`;
 
     // ── 8. Duplicate check ──────────────────────────────────
-    const existing = await Transaction.findOne({ idempotency_key: idempotencyKey })
-      .session(session);
+    const existing = await Transaction.findOne({
+      idempotency_key: idempotencyKey,
+      cooperativeId: cooperative._id,
+    }).session(session);
     if (existing) {
       const error = new Error(
         `Milk already recorded for ${farmer.name} on ${collectionDate} (${collectionShift})`

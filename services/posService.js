@@ -76,7 +76,7 @@ const DATE_UTILS = {
 class POSAnalytics {
   constructor({ cooperativeId = null } = {}) {
     this.cooperativeId = cooperativeId;
-    this.baseMatch = { type: 'milk' };
+    this.baseMatch = { type: 'milk', status: 'completed' };
     if (this.cooperativeId) {
       try {
         this.baseMatch.cooperativeId = new mongoose.Types.ObjectId(this.cooperativeId);
@@ -89,7 +89,10 @@ class POSAnalytics {
 
   // ─── 1. PORTER PERFORMANCE ────────────────────────────
   async getPorterPerformance(porterId, period = 'today') {
-    const porter = await Porter.findById(porterId).lean();
+    const porter = await Porter.findOne({
+      _id: porterId,
+      ...(this.baseMatch.cooperativeId ? { cooperativeId: this.baseMatch.cooperativeId } : {}),
+    }).lean();
     if (!porter) throw new Error('Porter not found');
 
     const { start, end } = DATE_UTILS.getDateRange(period);
@@ -126,7 +129,7 @@ class POSAnalytics {
       { $match: match },
       {
         $group: {
-          _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
           litres: { $sum: '$litres' },
           count: { $sum: 1 },
         },
@@ -220,7 +223,7 @@ class POSAnalytics {
       { $match: match },
       {
         $group: {
-          _id: { $hour: { date: '$timestamp_server', timezone: 'UTC' } },
+          _id: { $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
           litres: { $sum: '$litres' },
           count: { $sum: 1 },
         },
@@ -255,7 +258,7 @@ class POSAnalytics {
       farmerCode: t.farmer_id?.farmer_code || '',
       porterName: t.porter_id?.name || 'Direct',
       litres: t.litres,
-      amount: t.payout || (t.litres * (t.rate || 55)),
+      amount: t.payout || 0,
       status: t.status || 'recorded',
       timestamp: t.timestamp_server,
       createdAt: t.createdAt || t.timestamp_server,
@@ -290,11 +293,11 @@ class POSAnalytics {
 
   // ─── 3. FARMER HISTORY ──────────────────────────────────
   async getFarmerHistory(farmerCode, limit = 50, offset = 0, cooperativeId = null) {
-    const farmer = await Farmer.findOne({ farmer_code: farmerCode }).lean();
+    const farmerFilter = { farmer_code: farmerCode };
+    if (this.baseMatch.cooperativeId) farmerFilter.cooperativeId = this.baseMatch.cooperativeId;
+    else if (cooperativeId) farmerFilter.cooperativeId = cooperativeId;
+    const farmer = await Farmer.findOne(farmerFilter).lean();
     if (!farmer) throw new Error('Farmer not found');
-    if (cooperativeId && farmer.cooperativeId.toString() !== cooperativeId.toString()) {
-      throw new Error('Farmer does not belong to this cooperative');
-    }
 
     const lastLedger = await Ledger.findOne({
       cooperativeId: farmer.cooperativeId,
@@ -358,8 +361,8 @@ class POSAnalytics {
       {
         $group: {
           _id: {
-            year: { $year: '$timestamp_server' },
-            month: { $month: '$timestamp_server' },
+            year: { $year: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
+            month: { $month: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
           },
           litres: { $sum: '$litres' },
           count: { $sum: 1 },
@@ -367,6 +370,12 @@ class POSAnalytics {
       },
       { $sort: { '_id.year': 1, '_id.month': 1 } },
     ]);
+
+    const [volume] = await Transaction.aggregate([
+      { $match: match },
+      { $group: { _id: null, totalLitres: { $sum: '$litres' } } },
+    ]);
+    const transactionCount = await Transaction.countDocuments(match);
 
     return {
       farmer: {
@@ -377,8 +386,8 @@ class POSAnalytics {
         balance: currentBalance,
       },
       summary: {
-        totalLitres: await Transaction.countDocuments(match),
-        transactionCount: await Transaction.countDocuments(match),
+        totalLitres: volume?.totalLitres || 0,
+        transactionCount,
         firstTransaction: await Transaction.findOne(match).sort({ timestamp_server: 1 }).select('timestamp_server'),
         lastTransaction: await Transaction.findOne(match).sort({ timestamp_server: -1 }).select('timestamp_server'),
         milkIncome: summary.milkIncome,
@@ -398,7 +407,10 @@ class POSAnalytics {
 
   // ─── 4. FARMERS COLLECTED BY PORTER ──────────────────────
   async getFarmersCollectedByPorter(porterId, startDate, endDate) {
-    const porter = await Porter.findById(porterId).lean();
+    const porter = await Porter.findOne({
+      _id: porterId,
+      ...(this.baseMatch.cooperativeId ? { cooperativeId: this.baseMatch.cooperativeId } : {}),
+    }).lean();
     if (!porter) throw new Error('Porter not found');
 
     const start = startDate ? new Date(startDate) : DATE_UTILS.getStartOfDay(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000));
@@ -493,32 +505,33 @@ class POSAnalytics {
     match.timestamp_server = { $gte: start, $lte: end };
 
     let dateGroup;
+    const tz = { date: '$timestamp_server', timezone: 'Africa/Nairobi' };
     switch (period) {
       case 'hour':
         dateGroup = {
-          year: { $year: '$timestamp_server' },
-          month: { $month: '$timestamp_server' },
-          day: { $dayOfMonth: '$timestamp_server' },
-          hour: { $hour: '$timestamp_server' },
+          year: { $year: tz },
+          month: { $month: tz },
+          day: { $dayOfMonth: tz },
+          hour: { $hour: tz },
         };
         break;
       case 'day':
         dateGroup = {
-          year: { $year: '$timestamp_server' },
-          month: { $month: '$timestamp_server' },
-          day: { $dayOfMonth: '$timestamp_server' },
+          year: { $year: tz },
+          month: { $month: tz },
+          day: { $dayOfMonth: tz },
         };
         break;
       case 'week':
         dateGroup = {
-          year: { $year: '$timestamp_server' },
-          week: { $week: '$timestamp_server' },
+          year: { $isoWeekYear: tz },
+          week: { $isoWeek: tz },
         };
         break;
       case 'month':
         dateGroup = {
-          year: { $year: '$timestamp_server' },
-          month: { $month: '$timestamp_server' },
+          year: { $year: tz },
+          month: { $month: tz },
         };
         break;
       default:
@@ -534,10 +547,10 @@ class POSAnalytics {
         valueField = 1;
         break;
       case 'payout':
-        valueField = '$litres';
+        valueField = '$payout';
         break;
       default:
-        throw new Error('Metric must be litres or transactions');
+        throw new Error('Metric must be litres, transactions or payout');
     }
 
     const pipeline = [
@@ -557,13 +570,19 @@ class POSAnalytics {
       let date;
       const { year, month, day, hour, week } = item._id;
       if (period === 'hour') {
-        date = new Date(year, month - 1, day, hour);
+        date = new Date(Date.UTC(year, month - 1, day, hour));
       } else if (period === 'day') {
-        date = new Date(year, month - 1, day);
+        date = new Date(Date.UTC(year, month - 1, day));
       } else if (period === 'week') {
-        date = new Date(year, 0, 1 + (week - 1) * 7);
+        // ISO week 1 contains 4 January; derive the Monday of that week.
+        const jan4 = new Date(Date.UTC(year, 0, 4));
+        const jan4Day = jan4.getUTCDay() || 7;
+        const week1Monday = new Date(jan4);
+        week1Monday.setUTCDate(jan4.getUTCDate() - jan4Day + 1);
+        date = new Date(week1Monday);
+        date.setUTCDate(week1Monday.getUTCDate() + (week - 1) * 7);
       } else {
-        date = new Date(year, month - 1, 1);
+        date = new Date(Date.UTC(year, month - 1, 1));
       }
       return {
         date: date.toISOString(),
@@ -581,7 +600,7 @@ class POSAnalytics {
       entity,
       id: id || null,
       period,
-      metric: metric === 'payout' ? 'litres' : metric,
+      metric,
       dateRange: { start: start.toISOString(), end: end.toISOString() },
       data: smoothed,
     };
@@ -597,12 +616,15 @@ class POSAnalytics {
       match.timestamp_server = { $gte: start, $lt: end };
     }
 
+    const sortField = sortBy === 'payout' ? 'totalPayout' : 'totalLitres';
+
     const pipeline = [
       { $match: match },
       {
         $group: {
           _id: '$farmer_id',
           totalLitres: { $sum: '$litres' },
+          totalPayout: { $sum: '$payout' },
           transactionCount: { $sum: 1 },
         },
       },
@@ -622,11 +644,12 @@ class POSAnalytics {
             name: '$farmerInfo.name',
           },
           totalLitres: 1,
+          totalPayout: 1,
           transactionCount: 1,
           avgLitres: { $divide: ['$totalLitres', '$transactionCount'] },
         },
       },
-      { $sort: { totalLitres: -1 } },
+      { $sort: { [sortField]: -1 } },
       { $limit: limit },
     ];
 
@@ -745,7 +768,7 @@ const searchFarmersService = async (query, cooperativeId) => {
       { branch_id: regex },
     ],
   })
-    .select('_id farmer_code name phone location branch_id zoneId ')
+    .select('_id farmer_code name phone location branch_id zoneId currentBalance')
     .sort({ name: 1 })
     .limit(20)
     .lean();
@@ -809,8 +832,10 @@ module.exports = {
   },
 
   // ── Legacy ──
-  findFarmerByCode: async (farmerCode) => {
-    const farmer = await Farmer.findOne({ farmer_code: farmerCode }).lean();
+  findFarmerByCode: async (farmerCode, cooperativeId = null) => {
+    const filter = { farmer_code: farmerCode };
+    if (cooperativeId) filter.cooperativeId = cooperativeId;
+    const farmer = await Farmer.findOne(filter).lean();
     if (!farmer) return { error: 'Farmer not found' };
     const lastTx = await Transaction.findOne({ farmer_id: farmer._id, type: 'milk' })
       .sort({ timestamp_server: -1 })
@@ -823,7 +848,7 @@ module.exports = {
         name: farmer.name,
         phone: farmer.phone || null,
         branch: farmer.branch_id || null,
-        balance: parseFloat(farmer.balance || 0),
+        balance: parseFloat(farmer.currentBalance || 0),
         cooperativeId: farmer.cooperativeId,
         lastDelivery: lastTx?.timestamp_server ? lastTx.timestamp_server.toISOString() : null,
       },
@@ -865,4 +890,7 @@ module.exports = {
 
   // ✅ NEW: Search farmers
   searchFarmersService,
+
+  // Analytics class (used by tests and internal callers)
+  POSAnalytics,
 };

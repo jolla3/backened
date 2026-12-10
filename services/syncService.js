@@ -2,263 +2,330 @@ const Transaction = require('../models/transaction');
 const Farmer = require('../models/farmer');
 const Porter = require('../models/porter');
 const Inventory = require('../models/inventory');
-const RateVersion = require('../models/rateVersion');
 const Cooperative = require('../models/cooperative');
 const Ledger = require('../models/ledger');
 const { updateFarmerBalance } = require('../utils/ledgerUtils');
 const { getActiveRateVersion } = require('../services/transactionService');
-const { parseKenyaDate, isValidDateString } = require('../utils/dateUtils');
+const { isValidDateString } = require('../utils/dateUtils');
 const logger = require('../utils/logger');
 
+const ALLOWED_TYPES = ['milk', 'feed'];
+
+const toBool = (value) => value === true || value === 'true';
+
+const deriveIdempotencyKey = (delta, cooperativeId, deviceUuid) => {
+  if (delta.idempotency_key) return String(delta.idempotency_key);
+  const deviceId = delta.device_id || deviceUuid;
+  if (deviceId && delta.device_seq_num != null) {
+    return `sync:${cooperativeId}:${deviceId}:${delta.device_seq_num}`;
+  }
+  return null;
+};
+
 /**
- * Reconcile a batch of offline deltas (milk/feed transactions) with full financial logic.
- * This replicates the same accounting flow as addManualMilkEntry().
+ * Reconcile a batch of offline deltas (milk/feed transactions) with full
+ * financial logic. All writes use the caller-supplied session so a batch is
+ * atomic. Validation conflicts are reported per delta and skipped; unexpected
+ * errors abort the batch.
+ *
+ * @param {Array} batch raw client deltas
+ * @param {ObjectId|string} cooperativeId authenticated tenant
+ * @param {ClientSession} session active Mongo session
+ * @param {{actorId?: string, device?: Object}} context authenticated context
  */
-const reconcileDeltas = async (batch, cooperativeId, session) => {
+const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
   const cooperative = await Cooperative.findById(cooperativeId).session(session);
   if (!cooperative) {
     throw new Error('Cooperative not found');
+  }
+
+  const actorId = context.actorId || null;
+  const deviceUuid = context.device?.uuid || null;
+
+  if (!Array.isArray(batch) || batch.length === 0) {
+    throw new Error('batch must be a non-empty array');
   }
 
   const results = [];
   const conflicts = [];
 
   for (const delta of batch) {
-    try {
-      // ── 1. Idempotency check ──────────────────────────────
-      const existing = await Transaction.findOne({
-        idempotency_key: delta.idempotency_key,
-        cooperativeId,
-      }).session(session);
-
-      if (existing) {
-        results.push({
-          idempotency_key: delta.idempotency_key,
-          status: 'duplicate',
-          data: existing,
-        });
-        continue;
-      }
-
-      // ── 2. Basic validation ──────────────────────────────
-      if ((delta.litres != null && delta.litres < 0) || (delta.quantity != null && delta.quantity < 0)) {
-        conflicts.push({
-          idempotency_key: delta.idempotency_key,
-          reason: 'negative_value',
-        });
-        continue;
-      }
-
-      if (
-        delta.cooperativeId &&
-        delta.cooperativeId.toString() !== cooperative._id.toString()
-      ) {
-        conflicts.push({
-          idempotency_key: delta.idempotency_key,
-          reason: 'cooperative_mismatch',
-        });
-        continue;
-      }
-
-      // ── 3. Determine collection date ──────────────────────
-      // Use delta.collectionDate if available, else fallback to timestamp_local or today.
-      let collectionDate = delta.collectionDate;
-      if (!collectionDate) {
-        if (delta.timestamp_local) {
-          const d = new Date(delta.timestamp_local);
-          collectionDate = d.toISOString().split('T')[0];
-        } else {
-          collectionDate = new Date().toISOString().split('T')[0];
-        }
-      }
-
-      // Validate collection date
-      if (!isValidDateString(collectionDate)) {
-        conflicts.push({
-          idempotency_key: delta.idempotency_key,
-          reason: 'invalid_collection_date',
-        });
-        continue;
-      }
-
-      // ── 4. Resolve rate based on collection date ──────────
-      let rateInfo;
-      try {
-        rateInfo = await getActiveRateVersion(
-          cooperative._id,
-          delta.type || 'milk',
-          collectionDate
-        );
-      } catch (err) {
-        conflicts.push({
-          idempotency_key: delta.idempotency_key,
-          reason: `rate_error: ${err.message}`,
-        });
-        continue;
-      }
-
-      if (!rateInfo || !rateInfo.rate) {
-        conflicts.push({
-          idempotency_key: delta.idempotency_key,
-          reason: 'no_rate_found',
-        });
-        continue;
-      }
-
-      // ── 5. Calculate payout/amount on the server ──────────
-      let amount = 0;
-      const type = delta.type || 'milk';
-
-      if (type === 'milk') {
-        const litres = Number(delta.litres) || 0;
-        amount = litres * rateInfo.rate;
-      } else if (type === 'feed') {
-        const quantity = Number(delta.quantity) || 0;
-        // For feed, you might have a separate price lookup – but here we use the rate as fallback
-        // In a real system, feed items have their own prices from inventory.
-        // We'll assume delta.price is sent, or use rate.
-        amount = quantity * (delta.price || rateInfo.rate);
-      } else {
-        amount = Number(delta.payout) || Number(delta.amount) || 0;
-      }
-
-      // ── 5b. Validate referenced entities before writing anything ──
-      let farmerDoc = null;
-      if (type === 'milk' && delta.farmer_id) {
-        farmerDoc = await Farmer.findOne({
-          _id: delta.farmer_id,
-          cooperativeId: cooperative._id,
-        }).session(session);
-        if (!farmerDoc) {
-          conflicts.push({
-            idempotency_key: delta.idempotency_key,
-            reason: 'farmer_not_found',
-          });
-          continue;
-        }
-      }
-
-      // ── 6. Create Transaction ──────────────────────────────
-      const transactionData = {
-        receipt_num: delta.receipt_num || `SYNC-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        status: 'completed',
-        server_seq_num: delta.server_seq_num || `SYNC-${cooperativeId}-${Date.now()}`,
-        timestamp_local: new Date(delta.timestamp_local || collectionDate),
-        timestamp_server: new Date(),
-        type,
-        litres: delta.litres || 0,
-        quantity: delta.quantity || 0,
-        payout: amount,
-        cost: type === 'feed' ? amount : 0,
-        farmer_id: delta.farmer_id || null,
-        porter_id: delta.porter_id || null,
-        rate_version_id: rateInfo.rate_version_id,
-        cooperativeId: cooperative._id,
-        zoneId: delta.zoneId || null,
-        zone: delta.zone || '',
-        collectionDate,
-        collectionShift: delta.collectionShift || 'AM',
-        createdBy: delta.createdBy || null, // optional
-        entryMethod: 'pos', // or 'sync'
-        idempotency_key: delta.idempotency_key,
-        // Additional fields from client (e.g., device_id, etc.) can be added carefully
-        device_id: delta.device_id || null,
-        device_seq_num: delta.device_seq_num || 0,
-        qr_hash: delta.qr_hash || null,
-        digital_signature: delta.digital_signature || null,
-      };
-
-      const [tx] = await Transaction.create([transactionData], { session });
-
-      // ── 7. Financial processing (milk only, but can extend to feed) ──
-      if (type === 'milk' && delta.farmer_id) {
-        const farmer = farmerDoc;
-        if (!farmer) {
-          conflicts.push({
-            idempotency_key: delta.idempotency_key,
-            reason: 'farmer_not_found',
-          });
-          continue;
-        }
-
-        // ── 7b. Calculate new balance ──────────────────────
-        const previousBalance = farmer.currentBalance || 0;
-        const newBalance = previousBalance + amount;
-
-        // ── 7c. Create Ledger Entry ────────────────────────
-        const [ledgerEntry] = await Ledger.create([{
-          cooperativeId: cooperative._id,
-          farmerId: farmer._id,
-          transactionId: tx._id,
-          type: 'MILK_CREDIT',
-          amount: amount,
-          runningBalance: newBalance,
-          description: `Milk delivery ${tx.receipt_num} (sync)`,
-          reference: tx.receipt_num,
-          createdBy: delta.createdBy || null,
-          metadata: {
-            litres: delta.litres || 0,
-            rate: rateInfo.rate,
-            rate_version_id: rateInfo.rate_version_id,
-            porter_id: delta.porter_id || null,
-            collectionShift: delta.collectionShift || 'AM',
-            collectionDate,
-          },
-          timestamp: new Date(),
-        }], { session });
-
-        // ── 7d. Update Farmer balance ──────────────────────
-        await updateFarmerBalance(farmer._id, newBalance, ledgerEntry._id, session);
-
-        // ── 7e. Update Porter totals ──────────────────────
-        if (delta.porter_id) {
-          await Porter.updateOne(
-            { _id: delta.porter_id, cooperativeId: cooperative._id },
-            {
-              $inc: {
-                'totals.litresCollected': delta.litres || 0,
-                'totals.transactionsCount': 1,
-              }
-            },
-            { session }
-          );
-        }
-      }
-
-      // ── 8. Feed processing (inventory) ────────────────────
-      if (type === 'feed' && delta.product_id) {
-        const quantity = Number(delta.quantity) || 0;
-        // Guarded, cooperative-scoped decrement. Never mutate another tenant's
-        // product and never allow stock to go negative.
-        const updated = await Inventory.findOneAndUpdate(
-          {
-            _id: delta.product_id,
-            cooperativeId: cooperative._id,
-            stock: { $gte: quantity },
-            deleted: { $ne: true },
-          },
-          { $inc: { stock: -quantity } },
-          { new: true, session }
-        );
-        if (!updated) {
-          // Abort the whole batch rather than committing a transaction whose
-          // stock movement failed.
-          throw new Error(`insufficient_stock_or_invalid_product:${delta.idempotency_key}`);
-        }
-      }
-
-      results.push({
-        idempotency_key: delta.idempotency_key,
-        status: 'success',
-        data: tx,
-      });
-
-    } catch (error) {
-      conflicts.push({
-        idempotency_key: delta.idempotency_key,
-        reason: error.message,
-      });
+    // ── 1. Canonical envelope ──────────────────────────────
+    const idempotencyKey = deriveIdempotencyKey(delta, cooperative._id, deviceUuid);
+    if (!idempotencyKey) {
+      conflicts.push({ idempotency_key: null, reason: 'missing_idempotency_key' });
+      continue;
     }
+
+    const type = delta.type || 'milk';
+    if (!ALLOWED_TYPES.includes(type)) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: 'unsupported_type' });
+      continue;
+    }
+
+    const deltaDevice = delta.device_id || deviceUuid;
+    if (deviceUuid && deltaDevice && String(deltaDevice) !== String(deviceUuid)) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: 'device_mismatch' });
+      continue;
+    }
+
+    if (
+      delta.cooperativeId &&
+      delta.cooperativeId.toString() !== cooperative._id.toString()
+    ) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: 'cooperative_mismatch' });
+      continue;
+    }
+
+    // ── 2. Idempotency check (cooperative-scoped) ──────────
+    const existing = await Transaction.findOne({
+      idempotency_key: idempotencyKey,
+      cooperativeId: cooperative._id,
+    }).session(session);
+
+    if (existing) {
+      results.push({
+        idempotency_key: idempotencyKey,
+        status: 'duplicate',
+        data: existing,
+      });
+      continue;
+    }
+
+    // ── 3. Basic validation ──────────────────────────────
+    if ((delta.litres != null && Number(delta.litres) < 0) || (delta.quantity != null && Number(delta.quantity) < 0)) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: 'negative_value' });
+      continue;
+    }
+
+    // ── 4. Determine collection date ──────────────────────
+    let collectionDate = delta.collectionDate;
+    if (!collectionDate) {
+      if (delta.timestamp_local) {
+        const d = new Date(delta.timestamp_local);
+        collectionDate = Number.isNaN(d.getTime())
+          ? null
+          : d.toISOString().split('T')[0];
+      } else {
+        collectionDate = new Date().toISOString().split('T')[0];
+      }
+    }
+
+    if (!collectionDate || !isValidDateString(collectionDate)) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_collection_date' });
+      continue;
+    }
+
+    // ── 5. Resolve authoritative rate ─────────────────────
+    let rateInfo;
+    try {
+      rateInfo = await getActiveRateVersion(cooperative._id, type, collectionDate);
+    } catch (err) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: `rate_error: ${err.message}` });
+      continue;
+    }
+
+    if (!rateInfo || !rateInfo.rate) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: 'no_rate_found' });
+      continue;
+    }
+
+    // ── 6. Validate all referenced entities BEFORE writing ─
+    let farmerDoc = null;
+    if (delta.farmer_id) {
+      farmerDoc = await Farmer.findOne({
+        _id: delta.farmer_id,
+        cooperativeId: cooperative._id,
+      }).session(session);
+      if (!farmerDoc) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'farmer_not_found' });
+        continue;
+      }
+    }
+
+    if (type === 'milk' && !farmerDoc) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: 'farmer_required' });
+      continue;
+    }
+
+    if (delta.porter_id) {
+      const porter = await Porter.findOne({
+        _id: delta.porter_id,
+        cooperativeId: cooperative._id,
+      }).select('_id').session(session);
+      if (!porter) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'porter_not_found' });
+        continue;
+      }
+    }
+
+    let productDoc = null;
+    let quantity = 0;
+    let unitPrice = 0;
+    if (type === 'feed') {
+      if (!delta.product_id) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'product_required' });
+        continue;
+      }
+      quantity = Number(delta.quantity) || 0;
+      if (quantity <= 0) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_quantity' });
+        continue;
+      }
+      productDoc = await Inventory.findOne({
+        _id: delta.product_id,
+        cooperativeId: cooperative._id,
+        deleted: { $ne: true },
+      }).session(session);
+      if (!productDoc) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'product_not_found' });
+        continue;
+      }
+      unitPrice = Number(productDoc.sellingPrice ?? productDoc.price ?? productDoc.unitPrice);
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_product_price' });
+        continue;
+      }
+      if (productDoc.stock < quantity) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'insufficient_stock' });
+        continue;
+      }
+    }
+
+    // ── 7. Authoritative amounts (server-computed) ─────────
+    let amount = 0;
+    let litres = 0;
+    if (type === 'milk') {
+      litres = Number(delta.litres) || 0;
+      if (litres <= 0) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_litres' });
+        continue;
+      }
+      amount = parseFloat((litres * rateInfo.rate).toFixed(2));
+    } else {
+      amount = parseFloat((quantity * unitPrice).toFixed(2));
+    }
+
+    const paymentMethod = delta.paymentMethod === 'cash' ? 'cash' : 'balance';
+    const balanceAdjusted = type === 'feed' && paymentMethod === 'balance' && !!farmerDoc;
+
+    // ── 8. Create the business record ─────────────────────
+    const transactionData = {
+      receipt_num:
+        delta.receipt_num ||
+        `SYNC-${String(cooperative._id).slice(-6)}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      status: 'completed',
+      server_seq_num: delta.server_seq_num || `SYNC-${cooperative._id}-${Date.now()}`,
+      timestamp_local: new Date(delta.timestamp_local || collectionDate),
+      timestamp_server: new Date(),
+      type,
+      litres,
+      quantity,
+      payout: type === 'milk' ? amount : 0,
+      cost: type === 'feed' ? amount : 0,
+      farmer_id: farmerDoc ? farmerDoc._id : null,
+      porter_id: delta.porter_id || null,
+      product_id: type === 'feed' ? productDoc._id : null,
+      category: type === 'feed' ? (delta.category || productDoc.category) : undefined,
+      paymentMethod,
+      balanceAdjusted,
+      rate_version_id: rateInfo.rate_version_id,
+      cooperativeId: cooperative._id,
+      zoneId: delta.zoneId || null,
+      zone: delta.zone || '',
+      collectionDate,
+      collectionShift: delta.collectionShift === 'PM' ? 'PM' : 'AM',
+      createdBy: actorId,
+      entryMethod: 'pos',
+      idempotency_key: idempotencyKey,
+      device_id: deltaDevice || null,
+      device_seq_num: delta.device_seq_num || 0,
+      qr_hash: delta.qr_hash || null,
+      digital_signature: delta.digital_signature || null,
+    };
+
+    const [tx] = await Transaction.create([transactionData], { session });
+
+    // ── 9. Farmer ledger movement ─────────────────────────
+    if (farmerDoc && (type === 'milk' || (type === 'feed' && paymentMethod === 'balance'))) {
+      const previousBalance = farmerDoc.currentBalance || 0;
+      const signedAmount = type === 'milk' ? amount : -amount;
+      const newBalance = parseFloat((previousBalance + signedAmount).toFixed(2));
+
+      if (type === 'feed' && !toBool(cooperative.allowNegativeBalances) && newBalance < 0) {
+        throw new Error(`insufficient_balance:${idempotencyKey}`);
+      }
+
+      const [ledgerEntry] = await Ledger.create([{
+        cooperativeId: cooperative._id,
+        farmerId: farmerDoc._id,
+        transactionId: tx._id,
+        type: type === 'milk' ? 'MILK_CREDIT' : 'FEED_DEBIT',
+        amount: signedAmount,
+        runningBalance: newBalance,
+        description:
+          type === 'milk'
+            ? `Milk delivery ${tx.receipt_num} (sync)`
+            : `Feed purchase ${tx.receipt_num} (sync)`,
+        reference: tx.receipt_num,
+        createdBy: actorId,
+        metadata: {
+          litres: type === 'milk' ? litres : undefined,
+          quantity: type === 'feed' ? quantity : undefined,
+          rate: rateInfo.rate,
+          rate_version_id: rateInfo.rate_version_id,
+          porter_id: delta.porter_id || null,
+          collectionShift: transactionData.collectionShift,
+          collectionDate,
+        },
+        timestamp: new Date(),
+      }], { session });
+
+      await updateFarmerBalance(farmerDoc._id, newBalance, ledgerEntry._id, session);
+      await Transaction.updateOne(
+        { _id: tx._id },
+        { $set: { wallet_balance_before: previousBalance, wallet_balance_after: newBalance } },
+        { session }
+      );
+
+      if (type === 'milk' && delta.porter_id) {
+        await Porter.updateOne(
+          { _id: delta.porter_id, cooperativeId: cooperative._id },
+          {
+            $inc: {
+              'totals.litresCollected': litres,
+              'totals.transactionsCount': 1,
+            },
+          },
+          { session }
+        );
+      }
+    }
+
+    // ── 10. Feed stock movement (guarded, cooperative-scoped) ──
+    if (type === 'feed') {
+      const updated = await Inventory.findOneAndUpdate(
+        {
+          _id: productDoc._id,
+          cooperativeId: cooperative._id,
+          stock: { $gte: quantity },
+          deleted: { $ne: true },
+        },
+        { $inc: { stock: -quantity } },
+        { new: true, session }
+      );
+      if (!updated) {
+        // Abort the whole batch rather than committing a transaction whose
+        // stock movement failed.
+        throw new Error(`insufficient_stock_or_invalid_product:${idempotencyKey}`);
+      }
+    }
+
+    results.push({
+      idempotency_key: idempotencyKey,
+      status: 'success',
+      data: tx,
+    });
   }
 
   logger.info('Reconciliation completed', {

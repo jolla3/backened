@@ -166,7 +166,7 @@ const recordMilkTransaction = async (data) => {
         session.endSession();
 
         const coopDoc = await Cooperative.findById(cooperativeId).lean();
-        const farmerDoc = await Farmer.findById(farmer_id).lean();
+        const farmerDoc = await Farmer.findOne({ _id: farmer_id, cooperativeId }).lean();
 
         const { getCumulativeMilkForMonth } = require('./cumulativeMilkService');
         const monthly = await getCumulativeMilkForMonth(
@@ -262,19 +262,31 @@ const recordMilkTransaction = async (data) => {
     const digitalSignature = qrService.generateHMAC(signatureData);
 
     // ── 7. Farmer (under session) ──────────────────────
-    farmer = await Farmer.findById(farmer_id).session(session);
+    farmer = await Farmer.findOne({ _id: farmer_id, cooperativeId }).session(session);
     if (!farmer) {
       throw new Error('Farmer not found');
+    }
+
+    // Porter must belong to the same cooperative.
+    if (porter_id) {
+      const porter = await Porter.findOne({ _id: porter_id, cooperativeId })
+        .select('_id')
+        .session(session);
+      if (!porter) {
+        throw new Error('Porter not found in this cooperative');
+      }
     }
 
     // ── 8. Zone resolution ─────────────────────────────
     let zoneId = null;
     let zoneName = '';
     if (zone) {
-      const zoneDoc = await Zone.findById(zone).session(session);
+      const zoneDoc = await Zone.findOne({ _id: zone, cooperativeId }).session(session);
       if (zoneDoc) {
         zoneId = zoneDoc._id;
         zoneName = zoneDoc.name;
+      } else if (mongoose.Types.ObjectId.isValid(zone)) {
+        throw new Error('Zone not found in this cooperative');
       } else {
         zoneName = zone;
       }
@@ -365,8 +377,8 @@ const recordMilkTransaction = async (data) => {
 
     // ── 13. Porter totals ──────────────────────────────
     if (porter_id) {
-      await Porter.findByIdAndUpdate(
-        porter_id,
+      await Porter.updateOne(
+        { _id: porter_id, cooperativeId },
         {
           $inc: {
             'totals.litresCollected': litresNum,
@@ -496,17 +508,40 @@ const recordMilkTransaction = async (data) => {
 };
 
 // ── Sync offline ────────────────────────────────────────
-const syncOfflineTransactions = async (transactions, cooperativeId) => {
+// Canonical path: apply the same validation, ledger and inventory rules as the
+// /api/sync/batch endpoint while preserving the /api/pos/sync response shape.
+const syncOfflineTransactions = async (transactions, cooperativeId, context = {}) => {
   if (!cooperativeId) throw new Error('cooperativeId is required for sync');
-  const operations = transactions.map((tx) => ({
-    updateOne: {
-      filter: { idempotency_key: tx.idempotency_key },
-      update: { $setOnInsert: { ...tx, cooperativeId } },
-      upsert: true,
-    },
-  }));
-  const results = await Transaction.bulkWrite(operations, { ordered: false });
-  return { success: true, synced: results.upsertedCount, failed: 0 };
+  if (!Array.isArray(transactions) || transactions.length === 0) {
+    throw new Error('No transactions to sync');
+  }
+
+  const { reconcileDeltas } = require('./syncService');
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
+  try {
+    const result = await reconcileDeltas(transactions, cooperativeId, session, context);
+    await session.commitTransaction();
+
+    const synced = result.results.filter((r) => r.status === 'success').length;
+    const duplicates = result.results.filter((r) => r.status === 'duplicate').length;
+
+    return {
+      success: result.conflicts.length === 0,
+      synced,
+      duplicates,
+      failed: result.conflicts.length,
+      results: result.results,
+      conflicts: result.conflicts,
+    };
+  } catch (error) {
+    if (session.inTransaction()) await session.abortTransaction();
+    logger.error('Offline sync failed', { cooperativeId, error: error.message });
+    throw error;
+  } finally {
+    session.endSession();
+  }
 };
 
 // ── Get farmer history ──────────────────────────────────
