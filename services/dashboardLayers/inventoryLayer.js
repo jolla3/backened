@@ -12,9 +12,10 @@ const getInventory = async (cooperativeId) => {
     // Get all active products (all categories)
     const allProducts = await Inventory.find({ cooperativeId: cooperative._id, stock: { $gt: -1 } }).lean();
 
-    // Low stock: all products with stock <= threshold
+    // Keep the same low-stock definition as services/inventoryService.js:
+    // a threshold must be configured (> 0) before a product can be low.
     const lowStock = allProducts
-      .filter(p => p.stock <= p.threshold)
+      .filter(p => Number(p.threshold) > 0 && p.stock <= p.threshold)
       .map(p => ({
         _id: p._id,
         product: p.name,

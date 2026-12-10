@@ -8,40 +8,90 @@ const getInventoryVelocity = async (cooperativeId) => {
     const cooperative = await Cooperative.findById(cooperativeId);
     if (!cooperative) throw new Error('Cooperative not found');
 
-    const products = await Inventory.find({ 
-      category: 'feed', 
+    const products = await Inventory.find({
+      category: 'Feed',
       cooperativeId: cooperative._id,
-      deleted: { $ne: true }
-    }).sort({ name: 1 });
+      deleted: { $ne: true },
+      stock: { $gte: 0 },
+    }).sort({ name: 1 }).lean();
 
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    const velocity = [];
+    if (products.length === 0) return [];
 
-    for (const product of products) {
-      const last30DaysSales = await Transaction.aggregate([
-        { 
-          $match: { 
-            type: 'feed', 
-            cooperativeId: cooperative._id, 
-            product_id: product._id, 
-            timestamp_server: { $gte: thirtyDaysAgo } 
-          } 
+    const now = Date.now();
+    const thirtyDaysAgo = new Date(now - 30 * 86400000);
+    const sevenDaysAgo = new Date(now - 7 * 86400000);
+    const fourteenDaysAgo = new Date(now - 14 * 86400000);
+
+    // Single aggregation for the whole catalogue instead of one query per product.
+    const sales = await Transaction.aggregate([
+      {
+        $match: {
+          type: 'feed',
+          status: 'completed',
+          cooperativeId: cooperative._id,
+          product_id: { $in: products.map((p) => p._id) },
+          timestamp_server: { $gte: thirtyDaysAgo },
         },
-        { $group: { _id: null, totalQty: { $sum: { $ifNull: ['$quantity', 0] } } } }
-      ]);
+      },
+      {
+        $group: {
+          _id: '$product_id',
+          totalQty30: {
+            $sum: {
+              $cond: [{ $gte: ['$timestamp_server', thirtyDaysAgo] }, { $ifNull: ['$quantity', 0] }, 0],
+            },
+          },
+          currentQty: {
+            $sum: {
+              $cond: [{ $gte: ['$timestamp_server', sevenDaysAgo] }, { $ifNull: ['$quantity', 0] }, 0],
+            },
+          },
+          previousQty: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $gte: ['$timestamp_server', fourteenDaysAgo] },
+                    { $lt: ['$timestamp_server', sevenDaysAgo] },
+                  ],
+                },
+                { $ifNull: ['$quantity', 0] },
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]);
 
-      const avgDailySales = last30DaysSales[0]?.totalQty / 30 || 0;
-      const daysUntilStockout = avgDailySales > 0 ? Math.floor(product.stock / avgDailySales) : Infinity;
-      
+    const byProduct = new Map(sales.map((row) => [String(row._id), row]));
+
+    const velocity = products.map((product) => {
+      const row = byProduct.get(String(product._id)) || {};
+      const totalQty = row.totalQty30 || 0;
+      const avgDailySales = totalQty / 30;
+      const daysUntilStockout =
+        avgDailySales > 0 ? Math.floor(product.stock / avgDailySales) : Infinity;
+
       let urgency = 'LOW';
       if (avgDailySales > 0) {
         if (daysUntilStockout <= 3) urgency = 'CRITICAL';
         else if (daysUntilStockout <= 7) urgency = 'URGENT';
         else if (daysUntilStockout <= 14) urgency = 'MEDIUM';
-        else urgency = 'LOW';
       }
 
-      velocity.push({
+      const previousQty = row.previousQty || 0;
+      const currentQty = row.currentQty || 0;
+      const percentChange =
+        previousQty > 0
+          ? ((currentQty - previousQty) / previousQty) * 100
+          : currentQty > 0
+            ? 100
+            : 0;
+      const trend =
+        percentChange > 5 ? 'UP' : percentChange < -5 ? 'DOWN' : avgDailySales > 0 ? 'STABLE' : 'NONE';
+
+      return {
         _id: product._id,
         product: product.name,
         currentStock: product.stock,
@@ -49,22 +99,23 @@ const getInventoryVelocity = async (cooperativeId) => {
         soldPerWeek: Math.round(avgDailySales * 7),
         avgDailySales: Math.round(avgDailySales),
         daysUntilStockout: daysUntilStockout === Infinity ? 'N/A' : daysUntilStockout,
-        urgency, // ✅ renamed from velocity
-        restockBy: daysUntilStockout <= 14 ? 
-          new Date(Date.now() + daysUntilStockout * 86400000).toISOString().split('T')[0] : 
-          null,
-        trend: avgDailySales > 0 ? 'STABLE' : 'NONE',
-        percentChange: '0%' // placeholder
-      });
-    }
+        urgency,
+        restockBy:
+          daysUntilStockout <= 14 && daysUntilStockout !== Infinity
+            ? new Date(now + daysUntilStockout * 86400000).toISOString().split('T')[0]
+            : null,
+        trend,
+        percentChange: `${percentChange > 0 ? '+' : ''}${percentChange.toFixed(1)}%`,
+      };
+    });
 
     return velocity.sort((a, b) => {
-      const aDays = a.daysUntilStockout === 'N/A' ? Infinity : parseInt(a.daysUntilStockout);
-      const bDays = b.daysUntilStockout === 'N/A' ? Infinity : parseInt(b.daysUntilStockout);
+      const aDays = a.daysUntilStockout === 'N/A' ? Infinity : parseInt(a.daysUntilStockout, 10);
+      const bDays = b.daysUntilStockout === 'N/A' ? Infinity : parseInt(b.daysUntilStockout, 10);
       return aDays - bDays;
     });
   } catch (error) {
-    logger.error('InventoryVelocity failed', { error: error.message, coopId });
+    logger.error('InventoryVelocity failed', { error: error.message, cooperativeId });
     return [];
   }
 };

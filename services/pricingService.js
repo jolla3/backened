@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const RateVersion = require('../models/rateVersion');
 const Inventory = require('../models/inventory');
 const Cooperative = require('../models/cooperative');
+const AuditLog = require('../models/auditLog');
 const logger = require('../utils/logger');
 const { parseKenyaDate, isValidDateString } = require('../utils/dateUtils');
 
@@ -73,7 +74,30 @@ const updateInventoryCategory = async (itemId, updates, adminId, cooperativeId) 
     throw new Error('Item not found or no changes made');
   }
 
-  const updatedItem = await Inventory.findById(itemId).lean();
+  const updatedItem = await Inventory.findOne({
+    _id: itemId,
+    cooperativeId: cooperative._id,
+  }).lean();
+  if (!updatedItem) throw new Error('Item not found');
+
+  try {
+    await AuditLog.create({
+      userId: adminId,
+      action: 'INVENTORY_PRODUCT_UPDATED',
+      metadata: {
+        actorId: adminId,
+        cooperativeId: cooperative._id,
+        itemId,
+        changes: updateFields,
+        newStock: updatedItem.stock,
+        newPrice: updatedItem.price,
+      },
+      timestamp: new Date(),
+    });
+  } catch (error) {
+    logger.warn('Inventory update audit failed', { error: error.message });
+  }
+
   return {
     success: true,
     itemId,
@@ -99,7 +123,13 @@ const getInventoryCategories = async (cooperativeId) => {
   if (!cooperative) throw new Error('Cooperative not found');
 
   return await Inventory.aggregate([
-    { $match: { cooperativeId: cooperative._id } },
+    {
+      $match: {
+        cooperativeId: cooperative._id,
+        deleted: { $ne: true },
+        stock: { $gte: 0 },
+      },
+    },
     {
       $group: {
         _id: '$category',
@@ -134,7 +164,13 @@ const getCurrentPrices = async (cooperativeId) => {
     .lean();
 
   const categories = await Inventory.aggregate([
-    { $match: { cooperativeId: cooperative._id } },
+    {
+      $match: {
+        cooperativeId: cooperative._id,
+        deleted: { $ne: true },
+        stock: { $gte: 0 },
+      },
+    },
     {
       $group: {
         _id: '$category',

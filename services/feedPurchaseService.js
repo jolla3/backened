@@ -20,6 +20,7 @@ const getFeedPurchaseFarmer = async (identifier, cooperativeId) => {
   const farmer = await Farmer.findOne({
     $and: [
       { cooperativeId: coop._id },
+      { isActive: { $ne: false } },
       {
         $or: [
           { farmer_code: identifier },
@@ -43,37 +44,7 @@ const getFeedPurchaseFarmer = async (identifier, cooperativeId) => {
 
   const currentBalance = lastLedger ? lastLedger.runningBalance : farmer.currentBalance;
 
-  const now = new Date();
-  const firstDayOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-
-  const milkPayouts = await Transaction.aggregate([
-    {
-      $match: {
-        farmer_id: farmer._id,
-        cooperativeId: coop._id,
-        type: 'milk',
-        timestamp_server: { $gte: firstDayOfMonth },
-        status: 'completed'
-      }
-    },
-    { $group: { _id: null, totalPayout: { $sum: '$payout' } } }
-  ]);
-
-  const feedPurchases = await Transaction.aggregate([
-    {
-      $match: {
-        farmer_id: farmer._id,
-        cooperativeId: coop._id,
-        type: 'feed',
-        timestamp_server: { $gte: firstDayOfMonth },
-        status: 'completed',
-        paymentMethod: 'balance'
-      }
-    },
-    { $group: { _id: null, totalCost: { $sum: '$cost' } } }
-  ]);
-
-  const milkBalance = (milkPayouts[0]?.totalPayout || 0) - (feedPurchases[0]?.totalCost || 0);
+  const milkBalance = currentBalance;
 
   return {
     id: farmer._id.toString(),
@@ -81,7 +52,7 @@ const getFeedPurchaseFarmer = async (identifier, cooperativeId) => {
     farmerCode: farmer.farmer_code,
     phone: farmer.phone,
     location: farmer.location || '',
-    milkBalance: Math.max(0, milkBalance),
+    milkBalance,
     currentBalance: currentBalance,
     searchIdentifier: identifier
   };
@@ -126,7 +97,9 @@ const purchaseFeed = async (data, session) => {
   }).session(session);
 
   if (existing) {
-    const farmerDoc = await Farmer.findById(farmerId).session(session).lean();
+    const farmerDoc = await Farmer.findOne({ _id: farmerId, cooperativeId })
+      .session(session)
+      .lean();
     const balanceAfter =
       existing.wallet_balance_after != null
         ? existing.wallet_balance_after
@@ -218,11 +191,17 @@ const purchaseFeed = async (data, session) => {
       throw new Error('Product quantity must be a positive integer');
     }
 
-    const product = await Inventory.findById(productId).session(session);
+    const product = await Inventory.findOne({
+      _id: productId,
+      cooperativeId: cooperative._id,
+      deleted: { $ne: true },
+    }).session(session);
     if (!product) throw new Error(`Product not found: ${productId}`);
 
-    if (product.cooperativeId.toString() !== cooperative._id.toString()) {
-      throw new Error(`Product ${product.name} not authorized`);
+    if (category !== product.category) {
+      throw new Error(
+        `Product category mismatch for ${product.name}. Expected ${product.category}.`
+      );
     }
     if (product.stock < quantity) {
       throw new Error(`Insufficient stock: ${product.name} (${product.stock} available)`);
@@ -279,8 +258,20 @@ const purchaseFeed = async (data, session) => {
     const [tx] = await Transaction.create([transactionData], { session });
     transactions.push(tx);
 
-    product.stock -= quantity;
-    await product.save({ session });
+    // Guarded atomic decrement: concurrent purchases cannot oversell.
+    const decremented = await Inventory.findOneAndUpdate(
+      {
+        _id: product._id,
+        cooperativeId: cooperative._id,
+        deleted: { $ne: true },
+        stock: { $gte: quantity },
+      },
+      { $inc: { stock: -quantity }, $set: { updated_by: adminId, updatedAt: new Date() } },
+      { new: true, session }
+    );
+    if (!decremented) {
+      throw new Error(`Insufficient stock: ${product.name}`);
+    }
 
     receiptItems.push({
       productName: product.name,
@@ -309,7 +300,7 @@ const purchaseFeed = async (data, session) => {
   let balanceAfter = currentRunningBalance;
 
   if (paymentMethod === 'balance') {
-    const newRunningBalance = currentRunningBalance - totalCost;
+    const newRunningBalance = parseFloat((currentRunningBalance - totalCost).toFixed(2));
 
     if (!ALLOW_NEGATIVE_BALANCE && newRunningBalance < 0) {
       throw new Error(
@@ -317,51 +308,80 @@ const purchaseFeed = async (data, session) => {
       );
     }
 
-    const [ledgerEntry] = await Ledger.create(
-      [{
+    // One ledger line per transaction line so product-level financial reports
+    // attribute revenue to the correct product rather than the whole basket to
+    // the first line.
+    let running = currentRunningBalance;
+    const ledgerDocs = transactions.map((tx) => {
+      running = parseFloat((running - (tx.cost || 0)).toFixed(2));
+      return {
         cooperativeId: cooperative._id,
         farmerId: farmer._id,
-        transactionId: transactions[0]._id,
+        transactionId: tx._id,
         type: 'FEED_DEBIT',
-        amount: -totalCost,
-        runningBalance: newRunningBalance,
+        amount: -(tx.cost || 0),
+        runningBalance: running,
         description: `Feed purchase - ${purchaseReceiptNum}`,
         reference: purchaseReceiptNum,
         createdBy: adminId,
         metadata: {
-          products: products.map((p) => ({
-            productId: p.productId,
-            quantity: p.quantity,
-          })),
+          productId: tx.product_id ? tx.product_id.toString() : null,
+          quantity: tx.quantity,
           paymentMethod: 'balance',
           clientIdempotencyKey,
           purchaseId: purchaseId.toString(),
         },
         timestamp: new Date(),
-      }],
-      { session }
-    );
+      };
+    });
 
-    await updateFarmerBalance(farmer._id, newRunningBalance, ledgerEntry._id, session);
+    const ledgerEntries = await Ledger.create(ledgerDocs, { session });
+    const lastEntry = ledgerEntries[ledgerEntries.length - 1];
+
+    await updateFarmerBalance(farmer._id, running, lastEntry._id, session);
 
     balanceBefore = currentRunningBalance;
-    balanceAfter = newRunningBalance;
+    balanceAfter = running;
 
-    logger.info('Ledger entry created for feed purchase (balance)', {
+    logger.info('Ledger entries created for feed purchase (balance)', {
       farmerId,
       amount: -totalCost,
-      runningBalance: newRunningBalance,
-      ledgerId: ledgerEntry._id,
+      runningBalance: running,
+      ledgerCount: ledgerEntries.length,
     });
   } else {
-    // Cash: no farmer wallet ledger entry
+    // Cash: record the sale as a ledger movement so cash feed revenue is
+    // visible to the same financial reports as balance-funded sales, without
+    // changing the farmer's wallet balance.
+    const cashEntries = transactions.map((tx) => ({
+      cooperativeId: cooperative._id,
+      farmerId: farmer._id,
+      transactionId: tx._id,
+      type: 'FEED_CASH_SALE',
+      amount: Math.abs(tx.cost || 0),
+      runningBalance: currentRunningBalance,
+      description: `Cash feed sale - ${purchaseReceiptNum}`,
+      reference: purchaseReceiptNum,
+      createdBy: adminId,
+      metadata: {
+        productId: tx.product_id ? tx.product_id.toString() : null,
+        quantity: tx.quantity,
+        paymentMethod: 'cash',
+        clientIdempotencyKey,
+        purchaseId: purchaseId.toString(),
+      },
+      timestamp: new Date(),
+    }));
+    await Ledger.create(cashEntries, { session });
+
     balanceBefore = currentRunningBalance;
     balanceAfter = currentRunningBalance;
 
-    logger.info('Cash feed purchase – no farmer ledger entry', {
+    logger.info('Cash feed sale ledger entries created', {
       farmerId,
       totalCost,
       receiptNum: purchaseReceiptNum,
+      ledgerCount: cashEntries.length,
     });
   }
 
@@ -389,46 +409,24 @@ const purchaseFeed = async (data, session) => {
     walletBalance: balanceAfter,
   });
 
-  // Queue SMS (caller commits session)
-  if (farmer.phone) {
-    try {
-      const primaryTxId = transactions[0]._id.toString();
-
-      const smsResult = await smsService.sendSMS({
+  // SMS is intentionally NOT sent here: the caller commits the Mongo session
+  // afterwards and calls queuePurchaseSms() only once the commit succeeded.
+  const smsContext = farmer.phone
+    ? {
         to: farmer.phone,
         message: receipt.sms,
-        from: process.env.CELCOM_SENDER_ID || 'JOMUGITAGRI',
-        type: 'feed_purchase',
         cooperativeId: cooperative._id,
         farmerId: farmer._id,
-        priority: 70,
-        idempotencyKey: `feed_purchase:${primaryTxId}`,
-        metadata: {
-          transactionIds: transactions.map((t) => t._id.toString()),
-          purchaseId: purchaseId.toString(),
-          receiptNumber: purchaseReceiptNum,
-          totalCost,
-          paymentMethod,
-          clientIdempotencyKey,
-        },
-      });
-
-      if (smsResult.queued) {
-        logger.info('Feed SMS queued', {
-          jobId: smsResult.jobId,
-          phone: farmer.phone,
-          duplicate: !!smsResult.duplicate,
-        });
+        transactionIds: transactions.map((t) => t._id.toString()),
+        purchaseId: purchaseId.toString(),
+        receiptNumber: purchaseReceiptNum,
+        totalCost,
+        paymentMethod,
+        clientIdempotencyKey,
       }
-    } catch (smsError) {
-      logger.error('SMS exception but purchase completed', {
-        phone: farmer.phone,
-        error: smsError.message,
-      });
-    }
-  }
+    : null;
 
-  logger.info('Feed purchase completed', {
+  logger.info('Feed purchase prepared', {
     farmerId,
     farmerName: farmer.name,
     productsCount: products.length,
@@ -458,10 +456,56 @@ const purchaseFeed = async (data, session) => {
       newBalance: balanceAfter,
     },
     receipt,
+    smsContext,
   };
+};
+
+/**
+ * Queue the feed receipt SMS after the purchase transaction has committed.
+ */
+const queuePurchaseSms = async (result) => {
+  const context = result?.smsContext;
+  if (!context) return null;
+
+  try {
+    const smsResult = await smsService.sendSMS({
+      to: context.to,
+      message: context.message,
+      from: process.env.CELCOM_SENDER_ID || 'JOMUGITAGRI',
+      type: 'feed_purchase',
+      cooperativeId: context.cooperativeId,
+      farmerId: context.farmerId,
+      priority: 70,
+      idempotencyKey: `feed_purchase:${context.transactionIds[0]}`,
+      metadata: {
+        transactionIds: context.transactionIds,
+        purchaseId: context.purchaseId,
+        receiptNumber: context.receiptNumber,
+        totalCost: context.totalCost,
+        paymentMethod: context.paymentMethod,
+        clientIdempotencyKey: context.clientIdempotencyKey,
+      },
+    });
+
+    if (smsResult.queued) {
+      logger.info('Feed SMS queued', {
+        jobId: smsResult.jobId,
+        phone: context.to,
+        duplicate: !!smsResult.duplicate,
+      });
+    }
+    return smsResult;
+  } catch (smsError) {
+    logger.error('Feed SMS failed after commit', {
+      phone: context.to,
+      error: smsError.message,
+    });
+    return null;
+  }
 };
 
 module.exports = {
   getFeedPurchaseFarmer,
-  purchaseFeed
+  purchaseFeed,
+  queuePurchaseSms,
 };

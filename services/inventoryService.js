@@ -1,6 +1,20 @@
 const Inventory = require('../models/inventory');
 const Cooperative = require('../models/cooperative');
+const AuditLog = require('../models/auditLog');
 const logger = require('../utils/logger');
+
+const writeInventoryAudit = async (action, actorId, cooperativeId, details) => {
+  try {
+    await AuditLog.create({
+      userId: actorId || null,
+      action,
+      metadata: { actorId: actorId || null, cooperativeId: cooperativeId || null, ...details },
+      timestamp: new Date(),
+    });
+  } catch (error) {
+    logger.warn('Inventory audit write failed', { action, error: error.message });
+  }
+};
 
 const getInventory = async (cooperativeId) => {
   const allInventory = await Inventory.find({ 
@@ -38,7 +52,17 @@ const createProduct = async (data, adminId) => {
     updated_by: adminId
   });
 
-  return await product.save();
+  const saved = await product.save();
+
+  await writeInventoryAudit('INVENTORY_PRODUCT_CREATED', adminId, cooperativeId, {
+    productId: saved._id,
+    name: saved.name,
+    category: saved.category,
+    stock: saved.stock,
+    price: saved.price,
+  });
+
+  return saved;
 };  
 
 const deductStock = async (productId, quantity, adminId, cooperativeId) => {
@@ -69,6 +93,14 @@ const deductStock = async (productId, quantity, adminId, cooperativeId) => {
     quantity,
     newStock: product.stock,
     adminId
+  });
+
+  await writeInventoryAudit('INVENTORY_STOCK_DEDUCTED', adminId, cooperativeId, {
+    productId,
+    name: product.name,
+    quantity,
+    previousStock: product.stock + quantity,
+    newStock: product.stock,
   });
 
   return product;
@@ -102,6 +134,11 @@ const deleteProduct = async (productId, adminId, cooperativeId) => {
     productId,
     productName: product.name,
     adminId
+  });
+
+  await writeInventoryAudit('INVENTORY_PRODUCT_DELETED', adminId, cooperativeId, {
+    productId,
+    name: product.name,
   });
 
   return {
