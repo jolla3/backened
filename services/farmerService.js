@@ -74,29 +74,35 @@ const createFarmer = async (data, cooperativeId) => {
       farmerData[key] = data[key];
     }
   }
-  const farmer = await Farmer.create({
-    ...farmerData,
-    cooperativeId,
-  });
-  logger.info('Farmer created', { farmerCode: farmer.farmer_code, cooperativeId });
-  return toProfile(farmer);
+  if (farmerData.farmer_code != null) {
+    farmerData.farmer_code = String(farmerData.farmer_code).trim();
+  }
+  try {
+    const farmer = await Farmer.create({
+      ...farmerData,
+      cooperativeId,
+    });
+    logger.info('Farmer created', { farmerCode: farmer.farmer_code, cooperativeId });
+    return toProfile(farmer);
+  } catch (error) {
+    if (error.code === 11000) {
+      const dup = new Error('Farmer code already exists in this cooperative');
+      dup.statusCode = 409;
+      throw dup;
+    }
+    throw error;
+  }
 };
 
 const getFarmer = async (farmerId, cooperativeId) => {
-  const farmer = await Farmer.findById(farmerId);
+  const farmer = await Farmer.findOne({ _id: farmerId, cooperativeId });
   if (!farmer) throw new Error('Farmer not found');
-  if (farmer.cooperativeId.toString() !== cooperativeId) {
-    throw new Error('Unauthorized');
-  }
   return toProfile(farmer);
 };
 
 const getFarmerByCode = async (farmerCode, cooperativeId) => {
-  const farmer = await Farmer.findOne({ farmer_code: farmerCode });
+  const farmer = await Farmer.findOne({ farmer_code: farmerCode, cooperativeId });
   if (!farmer) throw new Error('Farmer not found');
-  if (farmer.cooperativeId.toString() !== cooperativeId) {
-    throw new Error('Unauthorized');
-  }
   return toProfile(farmer);
 };
 
@@ -114,11 +120,8 @@ const ALLOWED_UPDATE_FIELDS = [
 ];
 
 const updateFarmer = async (farmerId, data, cooperativeId) => {
-  const farmer = await Farmer.findById(farmerId);
+  const farmer = await Farmer.findOne({ _id: farmerId, cooperativeId });
   if (!farmer) throw new Error('Farmer not found');
-  if (farmer.cooperativeId.toString() !== cooperativeId) {
-    throw new Error('Unauthorized');
-  }
 
   const safe = {};
   for (const key of ALLOWED_UPDATE_FIELDS) {
@@ -134,25 +137,38 @@ const updateFarmer = async (farmerId, data, cooperativeId) => {
   if (safe.bankName != null) {
     safe.bankName = String(safe.bankName).trim();
   }
+  if (safe.farmer_code != null) {
+    safe.farmer_code = String(safe.farmer_code).trim();
+  }
 
-  const updated = await Farmer.findByIdAndUpdate(
-    farmerId,
-    { $set: safe },
-    { new: true, runValidators: true }
-  );
+  let updated;
+  try {
+    updated = await Farmer.findOneAndUpdate(
+      { _id: farmerId, cooperativeId },
+      { $set: safe },
+      { new: true, runValidators: true }
+    );
+  } catch (error) {
+    if (error.code === 11000) {
+      const dup = new Error('Farmer code already exists in this cooperative');
+      dup.statusCode = 409;
+      throw dup;
+    }
+    throw error;
+  }
   logger.info('Farmer updated', { farmerCode: updated.farmer_code, cooperativeId });
   return toProfile(updated);
 };
 
 const deleteFarmer = async (farmerId, cooperativeId) => {
-  const farmer = await Farmer.findById(farmerId);
+  const farmer = await Farmer.findOne({ _id: farmerId, cooperativeId });
   if (!farmer) throw new Error('Farmer not found');
-  if (farmer.cooperativeId.toString() !== cooperativeId) {
-    throw new Error('Unauthorized');
-  }
-  await Farmer.findByIdAndDelete(farmerId);
-  logger.info('Farmer deleted', { farmerId, cooperativeId });
-  return { message: 'Farmer deleted successfully' };
+
+  // Preserve ledger/transaction history: deactivate instead of hard delete.
+  farmer.isActive = false;
+  await farmer.save();
+  logger.info('Farmer deactivated', { farmerId, cooperativeId });
+  return { message: 'Farmer deactivated successfully' };
 };
 
 // ─── List farmers with balances (ONE aggregation) ──────────────
@@ -192,11 +208,8 @@ const getAllFarmers = async (cooperativeId) => {
 const getBalance = async (farmerId, cooperativeId) => {
   if (!farmerId) throw new Error('Farmer ID is required');
 
-  const farmer = await Farmer.findById(farmerId);
+  const farmer = await Farmer.findOne({ _id: farmerId, cooperativeId });
   if (!farmer) throw new Error('Farmer not found');
-  if (farmer.cooperativeId.toString() !== cooperativeId) {
-    throw new Error('Unauthorized');
-  }
 
   const balance = await getBalanceForFarmer(farmerId, cooperativeId);
   let status = 'SETTLED';
@@ -237,11 +250,8 @@ const getFarmerHistory = async (farmerId, cooperativeId, options = {}) => {
     limit = 100,
   } = options;
 
-  const farmer = await Farmer.findById(farmerId);
+  const farmer = await Farmer.findOne({ _id: farmerId, cooperativeId });
   if (!farmer) throw new Error('Farmer not found');
-  if (farmer.cooperativeId.toString() !== cooperativeId) {
-    throw new Error('Unauthorized');
-  }
 
   const raw = await transactionService.getFarmerHistory(farmer.farmer_code, {
     limit,

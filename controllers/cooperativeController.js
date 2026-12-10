@@ -31,7 +31,10 @@ const updateProfile = async (req, res) => {
     if (!cooperativeId) {
       return res.status(400).json({ error: 'Cooperative ID missing from token' });
     }
-    const profile = await cooperativeService.updateProfile(cooperativeId, req.body);
+    const profile = await cooperativeService.updateProfile(cooperativeId, req.body, {
+      id: req.user.id,
+      correlationId: req.correlationId,
+    });
     res.json(profile);
   } catch (error) {
     logger.error('Update cooperative profile failed', { error: error.message });

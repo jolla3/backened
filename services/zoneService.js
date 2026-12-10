@@ -34,6 +34,9 @@ const createZone = async (data, cooperativeId) => {
     logger.info('Zone created', { zoneId: zone._id, cooperativeId, name: zone.name });
     return zone;
   } catch (error) {
+    if (error.code === 11000) {
+      throw new Error('A zone with this name already exists in your cooperative');
+    }
     logger.error('Create zone failed', { error: error.message, cooperativeId });
     throw error;
   }

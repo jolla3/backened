@@ -188,8 +188,9 @@ const purchaseFeed = async (data, session) => {
   const purchaseId = new mongoose.Types.ObjectId();
 
   const ALLOW_NEGATIVE_BALANCE =
-    process.env.ALLOW_FARMER_DEBT === 'true' ||
-    cooperative.allowFarmerDebt === true;
+    cooperative.allowNegativeBalances === true ||
+    cooperative.allowFarmerDebt === true ||
+    process.env.ALLOW_FARMER_DEBT === 'true';
 
   const collectionDate = getKenyaDateString();
   const nairobiHour = Number(

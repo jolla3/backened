@@ -1,5 +1,6 @@
 // services/porterService.js
 const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
 const Porter = require('../models/porter');
 const Transaction = require('../models/transaction');
 const logger = require('../utils/logger');
@@ -47,9 +48,20 @@ const pickPorterFields = (data) => {
   return safe;
 };
 
+const hashPinIfNeeded = async (data) => {
+  const safe = pickPorterFields(data);
+  if (safe.pin !== undefined && safe.pin !== null && safe.pin !== '') {
+    const pin = String(safe.pin);
+    safe.pin = pin.startsWith('$2') ? pin : await bcrypt.hash(pin, 10);
+  } else if (safe.pin === '' || safe.pin === null) {
+    delete safe.pin;
+  }
+  return safe;
+};
+
 // ─── CRUD (unchanged) ──────────────────────────────────────
 const createPorter = async (data, cooperativeId) => {
-  const porterData = pickPorterFields(data);
+  const porterData = await hashPinIfNeeded(data);
   const porter = await Porter.create({ ...porterData, role: 'porter', cooperativeId });
   logger.info('Porter created', { porterId: porter._id, cooperativeId });
   return porter;
@@ -73,9 +85,10 @@ const getAllPorters = async (cooperativeId) => {
 const updatePorter = async (porterId, data, cooperativeId) => {
   const porter = await Porter.findOne({ _id: porterId, cooperativeId });
   if (!porter) throw new Error('Porter not found or does not belong to your cooperative');
+  const safe = await hashPinIfNeeded(data);
   const updatedPorter = await Porter.findByIdAndUpdate(
     porterId,
-    { $set: pickPorterFields(data) },
+    { $set: safe },
     { new: true, runValidators: true }
   );
   logger.info('Porter updated', { porterId, cooperativeId });

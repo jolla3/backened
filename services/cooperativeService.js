@@ -1,18 +1,55 @@
 const Cooperative = require('../models/cooperative');
+const AuditLog = require('../models/auditLog');
 const logger = require('../utils/logger');
 
+const flatten = (coop) => {
+  const c = coop && coop.toObject ? coop.toObject() : (coop || {});
+  return {
+    id: c._id,
+    name: c.name,
+    registrationNumber: c.registrationNumber,
+    // The UI reads flat county/town/phone/email fields. Keep the nested
+    // location/contact objects for backwards compatibility.
+    county: c.county || c.location?.county || '',
+    town: c.location?.address || '',
+    phone: c.contact?.phone || '',
+    email: c.contact?.email || '',
+    manager: c.contact?.manager || '',
+    website: c.website || '',
+    senderName: c.senderName || '',
+    allowNegativeBalances: c.allowNegativeBalances === true,
+    isActive: c.isActive !== false,
+    location: c.location || {},
+    contact: c.contact || {},
+    adminId: c.adminId || null,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+  };
+};
+
 /**
- * Map flat frontend fields to nested schema fields.
+ * Map flat frontend fields to nested schema fields. Empty strings are allowed
+ * so a value can be cleared once set.
  */
 const mapCooperativeUpdate = (data) => {
   const update = {};
-  if (data.name) update.name = data.name;
-  if (data.registrationNumber) update.registrationNumber = data.registrationNumber;
-  if (data.county) update.county = data.county; // top-level county
-  if (data.town) update['location.address'] = data.town; // map town to location.address
-  if (data.phone) update['contact.phone'] = data.phone;
-  if (data.email) update['contact.email'] = data.email;
-  if (data.website) update.website = data.website; // new field
+  const source = data || {};
+
+  if (source.name !== undefined) update.name = source.name;
+  if (source.registrationNumber !== undefined) update.registrationNumber = source.registrationNumber;
+  if (source.county !== undefined) {
+    update.county = source.county;
+    update['location.county'] = source.county;
+  }
+  if (source.town !== undefined) update['location.address'] = source.town;
+  if (source.phone !== undefined) update['contact.phone'] = source.phone;
+  if (source.email !== undefined) update['contact.email'] = source.email;
+  if (source.manager !== undefined) update['contact.manager'] = source.manager;
+  if (source.website !== undefined) update.website = source.website;
+  if (source.senderName !== undefined) update.senderName = source.senderName;
+  if (source.allowNegativeBalances !== undefined) {
+    update.allowNegativeBalances = source.allowNegativeBalances === true;
+  }
   return update;
 };
 
@@ -22,17 +59,20 @@ const mapCooperativeUpdate = (data) => {
 const getProfile = async (cooperativeId) => {
   const coop = await Cooperative.findById(cooperativeId);
   if (!coop) throw new Error('Cooperative not found');
-  return coop;
+  return flatten(coop);
 };
 
 /**
  * Update cooperative profile with proper field mapping.
  */
-const updateProfile = async (cooperativeId, data) => {
+const updateProfile = async (cooperativeId, data, actor = null) => {
   const updates = mapCooperativeUpdate(data);
   if (Object.keys(updates).length === 0) {
     throw new Error('No valid fields to update');
   }
+
+  const before = await Cooperative.findById(cooperativeId).lean();
+  if (!before) throw new Error('Cooperative not found');
 
   const coop = await Cooperative.findByIdAndUpdate(
     cooperativeId,
@@ -40,8 +80,35 @@ const updateProfile = async (cooperativeId, data) => {
     { new: true, runValidators: true }
   );
   if (!coop) throw new Error('Cooperative not found');
-  logger.info('Cooperative profile updated', { cooperativeId, updates });
-  return coop;
+
+  try {
+    await AuditLog.create({
+      userId: actor?.id || null,
+      action: 'COOPERATIVE_SETTINGS_UPDATED',
+      metadata: {
+        actorId: actor?.id || null,
+        cooperativeId,
+        correlationId: actor?.correlationId || null,
+        before: {
+          name: before.name,
+          registrationNumber: before.registrationNumber,
+          county: before.county,
+          location: before.location,
+          contact: before.contact,
+          website: before.website,
+          senderName: before.senderName,
+          allowNegativeBalances: before.allowNegativeBalances,
+        },
+        after: updates,
+      },
+      timestamp: new Date(),
+    });
+  } catch (error) {
+    logger.warn('Cooperative settings audit failed', { error: error.message });
+  }
+
+  logger.info('Cooperative profile updated', { cooperativeId });
+  return flatten(coop);
 };
 
 module.exports = {

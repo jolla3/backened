@@ -33,6 +33,7 @@ const getDailyTotal = async (cooperativeId, date = null) => {
   const result = await Transaction.aggregate([
     { $match: {
       type: 'milk',
+      status: 'completed',
       cooperativeId: cooperative._id,
       collectionDate: targetDate
     }},
@@ -65,6 +66,7 @@ const getMonthlySummary = async (year, month, cooperativeId) => {
   const result = await Transaction.aggregate([
     { $match: {
       type: 'milk',
+      status: 'completed',
       cooperativeId: cooperative._id,
       collectionDate: { $gte: startDate, $lte: endDate }
     }},

@@ -101,12 +101,19 @@ const login = async (email, password) => {
 };
 
 // Porter PIN Login
+const PORTER_MAX_FAILED_ATTEMPTS = 5;
+const PORTER_LOCK_MS = 15 * 60_000;
+
 const porterLogin = async (phone, pin) => {
   // PIN is selected explicitly because the schema marks it select:false.
   const porter = await Porter.findOne({ phone }).select('+pin');
 
   if (!porter || !porter.pin) {
     throw new Error('Invalid credentials');
+  }
+
+  if (porter.lockUntil && porter.lockUntil.getTime() > Date.now()) {
+    throw new Error('Account temporarily locked. Please try again later.');
   }
 
   // Support hashed PINs (bcrypt) while remaining compatible with legacy
@@ -116,6 +123,12 @@ const porterLogin = async (phone, pin) => {
     : porter.pin === String(pin);
 
   if (!pinMatches) {
+    porter.failedLoginAttempts = (porter.failedLoginAttempts || 0) + 1;
+    if (porter.failedLoginAttempts >= PORTER_MAX_FAILED_ATTEMPTS) {
+      porter.lockUntil = new Date(Date.now() + PORTER_LOCK_MS);
+      porter.failedLoginAttempts = 0;
+    }
+    await porter.save();
     throw new Error('Invalid credentials');
   }
 
@@ -130,6 +143,8 @@ const porterLogin = async (phone, pin) => {
   await assertCooperativeUsable(porter.cooperativeId);
 
   porter.lastLogin = new Date();
+  porter.failedLoginAttempts = 0;
+  porter.lockUntil = null;
   await porter.save();
 
   const token = generateJWT(

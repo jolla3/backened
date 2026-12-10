@@ -10,12 +10,14 @@ const porterSchema = new mongoose.Schema({
   phone: {
     type: String,
     trim: true,
-    unique: true  // ✅ This creates the unique index
+    // Global uniqueness is required by the existing phone+PIN login contract,
+    // which does not receive a cooperative identifier.
+    unique: true
   },
   pin: {
     type: String,
     trim: true,
-    unique: true,
+    // PINs are stored hashed and are not globally unique.
     select: false
   },
   branch_id: {
@@ -61,6 +63,14 @@ const porterSchema = new mongoose.Schema({
   tokenVersion: {
     type: Number,
     default: 0
+  },
+  failedLoginAttempts: {
+    type: Number,
+    default: 0
+  },
+  lockUntil: {
+    type: Date,
+    default: null
   },
   deletedAt: {
     type: Date,

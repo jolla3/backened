@@ -63,7 +63,12 @@ const farmerSchema = new mongoose.Schema({
 });
 
 farmerSchema.index({ cooperativeId: 1, currentBalance: 1 });
-farmerSchema.index({ cooperativeId: 1, farmer_code: 1 });
+// Farmer codes must be unique within a cooperative. Sparse/partial so farmers
+// without a code do not collide with each other.
+farmerSchema.index(
+  { cooperativeId: 1, farmer_code: 1 },
+  { unique: true, partialFilterExpression: { farmer_code: { $type: 'string', $gt: '' } } }
+);
 
 // ✅ Guard against OverwriteModelError
 const Farmer = mongoose.models.Farmer || mongoose.model('Farmer', farmerSchema);
