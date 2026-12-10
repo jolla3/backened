@@ -49,6 +49,7 @@ class SmsWorker {
 
     this._pollTimer = null;
     this._balanceTimer = null;
+    this._pollPromise = null;
     this._shuttingDown = false;
   }
 
@@ -60,7 +61,10 @@ class SmsWorker {
 
     // Main poll loop
     this._pollTimer = setInterval(() => {
-      this._pollLoop().catch(err => logger.error('Poll loop error', { error: err.message }));
+      if (this._pollPromise || this._shuttingDown) return;
+      this._pollPromise = this._pollLoop()
+        .catch(err => logger.error('Poll loop error', { error: err.message }))
+        .finally(() => { this._pollPromise = null; });
     }, this.config.pollInterval);
 
     // Balance check loop (informational only, does not unblock)
@@ -69,7 +73,9 @@ class SmsWorker {
     }, this.config.balanceCheckIntervalMs);
 
     // Immediately run a poll
-    this._pollLoop().catch(err => logger.error('Initial poll error', { error: err.message }));
+    this._pollPromise = this._pollLoop()
+      .catch(err => logger.error('Initial poll error', { error: err.message }))
+      .finally(() => { this._pollPromise = null; });
   }
 
   async stop() {
@@ -78,6 +84,18 @@ class SmsWorker {
     if (this._balanceTimer) clearInterval(this._balanceTimer);
     this._pollTimer = null;
     this._balanceTimer = null;
+
+    // Wait for the current poll/batch so in-flight provider calls and
+    // accounting writes finish before the process exits.
+    if (this._pollPromise) {
+      logger.info('SMS Worker draining in-flight batch');
+      await this._pollPromise;
+    }
+    if (this._activeJobs.size > 0) {
+      logger.warn('SMS Worker stopped with jobs still marked active', {
+        activeJobs: this._activeJobs.size,
+      });
+    }
     logger.info('SMS Worker stopped');
   }
 
@@ -198,8 +216,14 @@ class SmsWorker {
         return { success: false, reason: 'invalid_phone' };
       }
 
-      // 2. Rate limit wait
+      // 2. Rate limit wait (local spacing) and a distributed slot so multiple
+      //    app/worker replicas cannot multiply the provider send rate.
       await this._waitForRateLimit();
+      const gotSlot = await smsService.acquireSendSlot(this.config.rateLimitPerSecond);
+      if (!gotSlot) {
+        await smsService.deferJob(jobId, 1000, 'Send rate limit busy – deferred');
+        return { success: false, reason: 'rate_limited' };
+      }
 
       // 3. Send via provider
       const result = await this.provider.send(phone, job.message, job.idempotencyKey);

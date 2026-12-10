@@ -9,7 +9,6 @@ const logger = require('../utils/logger');
 
 const generateSecret = () => crypto.randomBytes(32).toString('hex');
 const hashSecret = (secret) => crypto.createHash('sha256').update(secret).digest('hex');
-const SECRET_TTL = 15 * 60 * 1000; // 15 minutes
 
 // ─── Token cache ────────────────────────────────────────────
 const tokenCache = new Map();
@@ -56,7 +55,6 @@ const ensureGatewayForDevice = async (device, audit = {}) => {
     deviceId: device._id,
     gatewayId: device.uuid,
     secretToken: hashedToken,
-    plainSecret: secretToken,
     secretIssuedAt: new Date(),
     secretVersion: 1,
     secretRetrievedAt: null,
@@ -80,13 +78,20 @@ const ensureGatewayForDevice = async (device, audit = {}) => {
 const revokeGatewayForDevice = async (deviceId) => {
   const gateway = await SmsGateway.findOne({ deviceId });
   if (gateway) {
+    // Never requeue a claimed job: provider acceptance is unknown. Mark it
+    // unknown so an operator reconciles instead of duplicating the message.
     await OutboundSms.updateMany(
       { gatewayId: gateway._id, status: 'processing' },
-      { status: 'queued', gatewayId: null, updatedAt: new Date() }
+      {
+        $set: {
+          status: 'unknown',
+          error: 'Gateway revoked while job was in flight – reconcile with provider',
+          updatedAt: new Date(),
+        },
+      }
     );
     gateway.status = 'revoked';
     gateway.secretToken = null;
-    gateway.plainSecret = null;
     gateway.provisionState = 'revoked';
     gateway.updatedAt = new Date();
     await gateway.save();
@@ -97,10 +102,11 @@ const revokeGatewayForDevice = async (deviceId) => {
 };
 
 // ─── Token rotation (two‑phase, atomic) ────────────────────
-const rotateToken = async (gatewayId, audit = {}) => {
+const rotateToken = async (gatewayId, audit = {}, cooperativeId = null) => {
   const newSecret = generateSecret();
   const hashed = hashSecret(newSecret);
-  const existing = await SmsGateway.findOne({ gatewayId });
+  const scope = cooperativeId ? { cooperativeId } : {};
+  const existing = await SmsGateway.findOne({ gatewayId, ...scope });
   if (!existing) throw new Error('Gateway not found');
   if (existing.status === 'revoked') throw new Error('Gateway is revoked');
 
@@ -108,13 +114,13 @@ const rotateToken = async (gatewayId, audit = {}) => {
   const gateway = await SmsGateway.findOneAndUpdate(
     {
       gatewayId,
+      ...scope,
       status: { $ne: 'revoked' },
       secretVersion: existing.secretVersion,
     },
     {
       $set: {
         stagedSecretToken: hashed,
-        stagedPlainSecret: newSecret,
         stagedSecretIssuedAt: new Date(),
         stagedSecretVersion: stagedVersion,
         lastRotatedBy: audit.userId,
@@ -132,8 +138,9 @@ const rotateToken = async (gatewayId, audit = {}) => {
   return { secretToken: newSecret, version: gateway.stagedSecretVersion };
 };
 
-const confirmRotation = async (gatewayId, expectedVersion) => {
-  const gateway = await SmsGateway.findOne({ gatewayId });
+const confirmRotation = async (gatewayId, expectedVersion, cooperativeId = null) => {
+  const scope = cooperativeId ? { cooperativeId } : {};
+  const gateway = await SmsGateway.findOne({ gatewayId, ...scope });
   if (!gateway) throw new Error('Gateway not found');
   if (!gateway.stagedSecretToken) throw new Error('No staged token to confirm');
 
@@ -146,20 +153,19 @@ const confirmRotation = async (gatewayId, expectedVersion) => {
   const updated = await SmsGateway.findOneAndUpdate(
     {
       gatewayId,
+      ...scope,
       stagedSecretToken: gateway.stagedSecretToken,
       stagedSecretVersion: gateway.stagedSecretVersion,
     },
     {
       $set: {
         secretToken: gateway.stagedSecretToken,
-        plainSecret: gateway.stagedPlainSecret,
         secretIssuedAt: gateway.stagedSecretIssuedAt,
         secretVersion: gateway.stagedSecretVersion,
         updatedAt: new Date(),
       },
       $unset: {
         stagedSecretToken: '',
-        stagedPlainSecret: '',
         stagedSecretIssuedAt: '',
         stagedSecretVersion: '',
       },
@@ -209,66 +215,46 @@ const prepareProvision = async (deviceId, cooperativeId) => {
     };
   }
 
-  // If we have a plain secret, ensure provisionState is 'secret_issued' and return it
-  if (gateway.plainSecret && !gateway.secretRetrievedAt) {
-    if (gateway.provisionState !== 'secret_issued') {
-      logger.info('Fixing provisionState to secret_issued for existing gateway', {
-        gatewayId: gateway.gatewayId,
-        oldState: gateway.provisionState,
-      });
-      const updated = await SmsGateway.findOneAndUpdate(
-        { _id: gateway._id, provisionState: { $ne: 'confirmed' } },
-        { $set: { provisionState: 'secret_issued', updatedAt: new Date() } },
-        { returnDocument: 'after' }
-      );
-      gateway = updated || gateway;
-    }
-    return {
-      approved: device.approved,
-      revoked: device.revoked,
-      provisioned: false,
-      secret: gateway.plainSecret,
-      gatewayId: gateway.gatewayId,
-      version: gateway.secretVersion || 1,
-    };
-  }
-
-  // Check expiration or missing secret
-  const now = Date.now();
-  const isExpired =
-    !!gateway.secretIssuedAt &&
-    now - gateway.secretIssuedAt.getTime() > SECRET_TTL &&
-    gateway.provisionState !== 'confirmed';
-  const needsFreshSecret = !gateway.plainSecret && gateway.provisionState !== 'confirmed';
-
-  if (isExpired || needsFreshSecret) {
+  // Only hashes are stored, so an unclaimed secret is reissued once here. The
+  // value exists only in this response; a second prepare before confirm
+  // replaces it, which is safe because confirm requires the current token.
+  if (!gateway.secretRetrievedAt) {
     const secret = generateSecret();
     const hashed = hashSecret(secret);
     const updated = await SmsGateway.findOneAndUpdate(
       {
         _id: gateway._id,
-        secretIssuedAt: gateway.secretIssuedAt,
         provisionState: { $ne: 'confirmed' },
+        secretRetrievedAt: null,
       },
       {
         $set: {
           secretToken: hashed,
-          plainSecret: secret,
           secretIssuedAt: new Date(),
-          secretRetrievedAt: null,
           provisionState: 'secret_issued',
           updatedAt: new Date(),
         },
       },
       { returnDocument: 'after' }
     );
-    gateway = updated || (await SmsGateway.findOne({ _id: gateway._id }));
-    if (gateway.plainSecret && !gateway.secretRetrievedAt) {
+
+    gateway = updated || (await SmsGateway.findById(gateway._id));
+    if (updated) {
       return {
         approved: device.approved,
         revoked: device.revoked,
         provisioned: false,
-        secret: gateway.plainSecret,
+        secret,
+        gatewayId: updated.gatewayId,
+        version: updated.secretVersion || 1,
+      };
+    }
+    if (gateway?.provisionState === 'confirmed') {
+      return {
+        approved: device.approved,
+        revoked: device.revoked,
+        provisioned: true,
+        secret: null,
         gatewayId: gateway.gatewayId,
         version: gateway.secretVersion || 1,
       };
@@ -276,7 +262,7 @@ const prepareProvision = async (deviceId, cooperativeId) => {
   }
 
   // Secret already retrieved but not confirmed
-  if (gateway.secretRetrievedAt && gateway.provisionState === 'secret_issued') {
+  if (gateway?.secretRetrievedAt && gateway.provisionState === 'secret_issued') {
     return {
       approved: device.approved,
       revoked: device.revoked,
@@ -294,12 +280,11 @@ const prepareProvision = async (deviceId, cooperativeId) => {
     revoked: device.revoked,
     provisioned: false,
     secret: null,
-    gatewayId: gateway.gatewayId,
+    gatewayId: gateway?.gatewayId || null,
   };
 };
 
 // ─── Phase 2: Confirm – client has stored the secret ──────
-// ✅ FIXED: accepts gateway object (already loaded by provisionAuth)
 // Idempotent and handles concurrent requests gracefully.
 const confirmProvision = async (gateway) => {
   if (!gateway) throw new Error('Gateway not provided');
@@ -323,21 +308,17 @@ const confirmProvision = async (gateway) => {
   if (gateway.provisionState !== 'secret_issued') {
     throw new Error('No secret issued to confirm');
   }
-  if (!gateway.plainSecret) {
-    throw new Error('Secret already consumed');
-  }
 
-  // Atomic update
+  // Atomic update; requires that the issued secret has not already been
+  // consumed by a concurrent confirmation.
   const updated = await SmsGateway.findOneAndUpdate(
     {
       _id: gateway._id,
-      plainSecret: gateway.plainSecret,
       secretRetrievedAt: null,
       provisionState: 'secret_issued',
     },
     {
       $set: {
-        plainSecret: null,
         secretRetrievedAt: new Date(),
         provisionState: 'confirmed',
         status: 'offline',
@@ -362,12 +343,8 @@ const confirmProvision = async (gateway) => {
     return { success: true, provisioned: true };
   }
 
-  // If still not confirmed, throw appropriate error
   if (fresh.provisionState !== 'secret_issued') {
     throw new Error('No secret issued to confirm (state: ' + fresh.provisionState + ')');
-  }
-  if (!fresh.plainSecret) {
-    throw new Error('Secret already consumed without confirmation');
   }
 
   throw new Error('Provision confirmation failed – unexpected state');
@@ -517,12 +494,16 @@ const tryClaimPoll = async (gatewayId) => {
 // ─── Job operations ────────────────────────────────────────
 const claimJobs = async (gatewayId, limit = 10) => smsService.claimJobs(gatewayId, limit);
 const markJobSent = async (jobId, gatewayId, providerResponse) => smsService.markSent(jobId, gatewayId, providerResponse);
-const markJobFailed = async (jobId, gatewayId, error, providerResponse) => smsService.markFailed(jobId, gatewayId, error, providerResponse);
-const retryFailedJob = async (jobId) => smsService.retryFailedJob(jobId);
+const markJobFailed = async (jobId, gatewayId, error, meta = {}) =>
+  smsService.markFailed(jobId, gatewayId, error, meta);
+const retryFailedJob = async (jobId, cooperativeId = null) =>
+  smsService.retryFailedJob(jobId, cooperativeId);
 
 // ─── Status & admin ────────────────────────────────────────
-const getGatewayStatus = async (gatewayId) => {
-  const gateway = await SmsGateway.findOne({ gatewayId });
+const getGatewayStatus = async (gatewayId, cooperativeId = null) => {
+  const filter = { gatewayId };
+  if (cooperativeId) filter.cooperativeId = cooperativeId;
+  const gateway = await SmsGateway.findOne(filter);
   if (!gateway) throw new Error('Gateway not found');
   return gateway;
 };

@@ -18,6 +18,7 @@ const flatten = (coop) => {
     website: c.website || '',
     senderName: c.senderName || '',
     allowNegativeBalances: c.allowNegativeBalances === true,
+    smsEnabled: c.smsEnabled === true,
     isActive: c.isActive !== false,
     location: c.location || {},
     contact: c.contact || {},
@@ -49,6 +50,9 @@ const mapCooperativeUpdate = (data) => {
   if (source.senderName !== undefined) update.senderName = source.senderName;
   if (source.allowNegativeBalances !== undefined) {
     update.allowNegativeBalances = source.allowNegativeBalances === true;
+  }
+  if (source.smsEnabled !== undefined) {
+    update.smsEnabled = source.smsEnabled === true;
   }
   return update;
 };
@@ -98,6 +102,7 @@ const updateProfile = async (cooperativeId, data, actor = null) => {
           website: before.website,
           senderName: before.senderName,
           allowNegativeBalances: before.allowNegativeBalances,
+          smsEnabled: before.smsEnabled,
         },
         after: updates,
       },

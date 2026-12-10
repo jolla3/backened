@@ -2,12 +2,16 @@ const mongoose = require('mongoose');
 const crypto = require('crypto');
 const OutboundSms = require('../models/OutboundSms');
 const SmsGateway = require('../models/SmsGateway');
+const Cooperative = require('../models/cooperative');
+const Counter = require('../models/counter');
 const smsConfig = require('../config/smsConfig');
 const { normalizePhone } = require('../utils/phoneUtils');
 const logger = require('../utils/logger');
 const SMS_PRIORITY = require('../constants/smsPriorities');
 
 const PROCESSING_TIMEOUT_MINUTES = 5;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function generateFallbackIdempotencyKey() {
   return `fallback_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
@@ -35,12 +39,22 @@ const queueSMS = async ({
   if (!to || !message) throw new Error('Phone number and message are required');
   if (!cooperativeId) throw new Error('cooperativeId is required');
 
+  const cooperative = await Cooperative.findById(cooperativeId)
+    .select('smsEnabled name')
+    .lean();
+  if (!cooperative) throw new Error('Cooperative not found');
+  if (cooperative.smsEnabled !== true) {
+    const disabled = new Error('SMS is disabled for this cooperative');
+    disabled.code = 'SMS_DISABLED';
+    throw disabled;
+  }
+
   if (!idempotencyKey) {
     idempotencyKey = generateFallbackIdempotencyKey();
   }
 
   try {
-    const existing = await OutboundSms.findOne({ idempotencyKey });
+    const existing = await OutboundSms.findOne({ cooperativeId, idempotencyKey });
     if (existing) {
       logger.info('Duplicate SMS prevented', { idempotencyKey, jobId: existing._id });
       return { jobId: existing._id, queued: true, duplicate: true };
@@ -73,7 +87,7 @@ const queueSMS = async ({
     return { jobId: job._id, queued: true, duplicate: false };
   } catch (error) {
     if (error.code === 11000) {
-      const existing = await OutboundSms.findOne({ idempotencyKey });
+      const existing = await OutboundSms.findOne({ cooperativeId, idempotencyKey });
       if (existing) {
         logger.info('Duplicate SMS prevented (race condition)', { idempotencyKey });
         return { jobId: existing._id, queued: true, duplicate: true };
@@ -440,6 +454,108 @@ const recoverLowCreditJobs = async () => {
   return result.modifiedCount;
 };
 
+// ─── Admin retry (definitive failures only) ─────────────────
+const retryFailedJob = async (jobId, cooperativeId = null) => {
+  const filter = {
+    _id: jobId,
+    status: 'failed',
+    // Never replay a job that may have reached the provider.
+    $or: [
+      { providerMessageId: null },
+      { providerMessageId: { $exists: false } },
+    ],
+  };
+  if (cooperativeId) filter.cooperativeId = cooperativeId;
+
+  const job = await OutboundSms.findOneAndUpdate(
+    filter,
+    {
+      $set: {
+        status: 'queued',
+        retryCount: 0,
+        nextRetryAt: null,
+        processingStartedAt: null,
+        error: null,
+        errorCode: null,
+        failedAt: null,
+        updatedAt: new Date(),
+      },
+      $unset: { providerResponse: '' },
+    },
+    { returnDocument: 'after' }
+  );
+
+  if (!job) {
+    const existing = await OutboundSms.findOne({
+      _id: jobId,
+      ...(cooperativeId ? { cooperativeId } : {}),
+    }).lean();
+    if (!existing) throw new Error('SMS job not found');
+    if (existing.status === 'unknown') {
+      throw new Error('SMS outcome is unknown; reconcile with the provider instead of retrying');
+    }
+    throw new Error(`SMS job is ${existing.status}; only definitive failures can be retried`);
+  }
+
+  logger.info('SMS job retried by admin', { jobId, cooperativeId });
+  return job;
+};
+
+// ─── Defer without failure accounting ───────────────────────
+// Used when the worker could not acquire a send slot or otherwise must wait
+// before contacting the provider. The job was never sent, so this does not
+// consume a retry.
+const deferJob = async (jobId, delayMs = 1000, reason = 'Deferred') => {
+  return OutboundSms.findOneAndUpdate(
+    { _id: jobId, status: 'processing' },
+    {
+      $set: {
+        status: 'queued',
+        processingStartedAt: null,
+        nextRetryAt: new Date(Date.now() + Math.max(0, delayMs)),
+        error: reason,
+        updatedAt: new Date(),
+      },
+    },
+    { returnDocument: 'after' }
+  );
+};
+
+// ─── Distributed provider send-rate slot ────────────────────
+// Multiple app replicas or worker processes share the provider account, so a
+// process-local token bucket is not enough. Each send consumes one slot from a
+// per-second counter document; the TTL index removes old windows automatically.
+const acquireSendSlot = async (limitPerSecond = smsConfig.rateLimitPerSecond || 1) => {
+  const limit = Math.max(1, parseInt(limitPerSecond, 10) || 1);
+  const maxWaitMs = 5000;
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < maxWaitMs) {
+    const second = Math.floor(Date.now() / 1000);
+    const bucketId = `sms_rate:${second}`;
+    let counter;
+    try {
+      counter = await Counter.findOneAndUpdate(
+        { _id: bucketId },
+        {
+          $inc: { sequence: 1 },
+          $setOnInsert: { expiresAt: new Date(second * 1000 + 120000) },
+        },
+        { upsert: true, new: true }
+      );
+    } catch (error) {
+      if (error.code === 11000) continue; // concurrent upsert; next loop sees the doc
+      throw error;
+    }
+
+    if (counter.sequence <= limit) return true;
+    await sleep(1000 - (Date.now() % 1000) + 10);
+  }
+
+  logger.warn('SMS send slot not acquired before timeout', { limit });
+  return false;
+};
+
 // ─── Get job status ─────────────────────────────────────────
 const getJobStatus = async (jobId) => {
   const job = await OutboundSms.findById(jobId).select(
@@ -540,6 +656,9 @@ module.exports = {
   markUnknown,
   markFailed,
   recoverStuckJobs,
+  retryFailedJob,
+  acquireSendSlot,
+  deferJob,
   getJobStatus,
   sendSMS,
   sendMonthlyMilkSummary,

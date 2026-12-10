@@ -1,16 +1,18 @@
 const express = require('express');
 const router = express.Router();
 const gatewayController = require('../controllers/gatewayController');
-const { authMiddleware } = require('../middlewares/authMiddleware');
+const { authMiddleware, roleCheck } = require('../middlewares/authMiddleware');
 const { gatewayAuth, provisionAuth } = require('../middlewares/gatewayAuth');
 
-router.post('/:gatewayId/rotate-token', authMiddleware, gatewayController.rotateToken);
-router.post('/:gatewayId/confirm-rotation', authMiddleware, gatewayController.confirmRotation);
+const ADMIN_ONLY = ['SUPER_ADMIN', 'ADMIN'];
+
+router.post('/:gatewayId/rotate-token', authMiddleware, roleCheck(...ADMIN_ONLY), gatewayController.rotateToken);
+router.post('/:gatewayId/confirm-rotation', authMiddleware, roleCheck(...ADMIN_ONLY), gatewayController.confirmRotation);
 router.get('/provision', authMiddleware, gatewayController.getProvisionData);
 
 router.post('/provision/confirm', provisionAuth, gatewayController.confirmProvision);
 
-router.post('/admin/retry/:jobId', authMiddleware, gatewayController.retryFailedJob);
+router.post('/admin/retry/:jobId', authMiddleware, roleCheck(...ADMIN_ONLY), gatewayController.retryFailedJob);
 
 router.post('/heartbeat', gatewayAuth, gatewayController.heartbeat);
 router.get('/jobs', gatewayAuth, gatewayController.claimJobs);
