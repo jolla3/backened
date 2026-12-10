@@ -6,6 +6,8 @@ const Porter = require('../models/porter');
 const Cooperative = require('../models/cooperative');
 const logger = require('../utils/logger');
 
+const normalizeRole = (role) => String(role || '').trim().toUpperCase();
+
 const hashPassword = async (password) => {
   const salt = await bcrypt.genSalt(12);
   return await bcrypt.hash(password, salt);
@@ -15,13 +17,14 @@ const comparePassword = async (password, hashedPassword) => {
   return await bcrypt.compare(password, hashedPassword);
 };
 
-const generateJWT = (userId, role, email, cooperativeId, adminId = null) => {
+const generateJWT = (userId, role, email, cooperativeId, adminId = null, tokenVersion = 0) => {
   const payload = {
     id: userId,
     role,
     email,
     cooperativeId,
-    adminId: role === 'admin' ? adminId : null
+    adminId: role === 'admin' ? adminId : null,
+    tv: Number(tokenVersion) || 0
   };
 
   return jwt.sign(payload, config.JWT_SECRET, { expiresIn: '8h' });
@@ -35,10 +38,24 @@ const verifyJWT = (token) => {
   }
 };
 
-// Email/Password Login (Handle existing users without cooperativeId)
+const assertCooperativeUsable = async (cooperativeId) => {
+  if (!cooperativeId) {
+    throw new Error('Account is not associated with a cooperative');
+  }
+  const cooperative = await Cooperative.findById(cooperativeId).select('isActive');
+  if (!cooperative) {
+    throw new Error('Cooperative not found');
+  }
+  if (cooperative.isActive === false) {
+    throw new Error('Cooperative is deactivated');
+  }
+  return cooperative;
+};
+
+// Email/Password Login
 const login = async (email, password) => {
   const user = await User.findOne({ email }).select('+password');
-  
+
   if (!user) {
     throw new Error('Invalid credentials');
   }
@@ -48,29 +65,27 @@ const login = async (email, password) => {
   }
 
   const isValidPassword = await comparePassword(password, user.password);
-  
+
   if (!isValidPassword) {
     throw new Error('Invalid credentials');
   }
 
+  // Never infer a tenant. A user without an explicit cooperative association
+  // must be fixed by an administrator rather than silently attached to the
+  // first cooperative in the database.
+  await assertCooperativeUsable(user.cooperativeId);
+
   user.lastLogin = new Date();
   await user.save();
 
-  // Handle existing users without cooperativeId
-  let cooperativeId = user.cooperativeId;
-  if (!cooperativeId) {
-    const defaultCoop = await Cooperative.findOne();
-    if (defaultCoop) {
-      cooperativeId = defaultCoop._id;
-      user.cooperativeId = cooperativeId;
-      await user.save();
-      logger.info('User assigned default cooperative', { userId: user._id, cooperativeId });
-    } else {
-      throw new Error('No cooperative found in system');
-    }
-  }
-
-  const token = generateJWT(user._id, user.role, user.email, cooperativeId, user._id);
+  const token = generateJWT(
+    user._id,
+    user.role,
+    user.email,
+    user.cooperativeId,
+    user._id,
+    user.tokenVersion
+  );
 
   return {
     token,
@@ -79,7 +94,7 @@ const login = async (email, password) => {
       email: user.email,
       role: user.role,
       name: user.name,
-      cooperativeId: cooperativeId,
+      cooperativeId: user.cooperativeId,
       adminId: user._id
     }
   };
@@ -87,9 +102,20 @@ const login = async (email, password) => {
 
 // Porter PIN Login
 const porterLogin = async (phone, pin) => {
-  const porter = await Porter.findOne({ phone, pin }).select('+pin');
-  
-  if (!porter) {
+  // PIN is selected explicitly because the schema marks it select:false.
+  const porter = await Porter.findOne({ phone }).select('+pin');
+
+  if (!porter || !porter.pin) {
+    throw new Error('Invalid credentials');
+  }
+
+  // Support hashed PINs (bcrypt) while remaining compatible with legacy
+  // plaintext PIN values until they are migrated.
+  const pinMatches = porter.pin.startsWith('$2')
+    ? await bcrypt.compare(String(pin), porter.pin)
+    : porter.pin === String(pin);
+
+  if (!pinMatches) {
     throw new Error('Invalid credentials');
   }
 
@@ -101,16 +127,19 @@ const porterLogin = async (phone, pin) => {
     throw new Error('Porter not assigned to any cooperative');
   }
 
-  const cooperative = await Cooperative.findById(porter.cooperativeId);
-  if (!cooperative) {
-    throw new Error('Cooperative not found');
-  }
+  await assertCooperativeUsable(porter.cooperativeId);
 
-  if (!cooperative.isActive) {
-    throw new Error('Cooperative is deactivated');
-  }
+  porter.lastLogin = new Date();
+  await porter.save();
 
-  const token = generateJWT(porter._id, porter.role, porter.phone, porter.cooperativeId);
+  const token = generateJWT(
+    porter._id,
+    porter.role,
+    porter.phone,
+    porter.cooperativeId,
+    null,
+    porter.tokenVersion
+  );
 
   return {
     token,
@@ -125,33 +154,54 @@ const porterLogin = async (phone, pin) => {
 };
 
 // Register User with Cooperative Scoping
+//
+// Public registration is intentionally limited to bootstrapping the FIRST
+// administrator of a cooperative during onboarding. It must never accept a
+// caller-selected privileged role, and it must not allow joining an existing
+// cooperative. Additional users are created by an authenticated administrator
+// through the user-management endpoints.
 const register = async (email, password, name, role, cooperativeId) => {
-  const cooperative = await Cooperative.findById(cooperativeId);
-  if (!cooperative) {
-    throw new Error('Cooperative not found');
-  }
+  await assertCooperativeUsable(cooperativeId);
 
-  if (!cooperative.isActive) {
-    throw new Error('Cooperative is deactivated');
+  const requestedRole = normalizeRole(role || 'ADMIN');
+  if (requestedRole !== 'ADMIN') {
+    throw new Error('Public registration may only create the initial cooperative administrator');
   }
 
   const existingUser = await User.findOne({ email });
-  
+
   if (existingUser) {
     throw new Error('Email already registered');
   }
 
+  const existingUsers = await User.countDocuments({ cooperativeId, isActive: true });
+  if (existingUsers > 0) {
+    throw new Error('This cooperative already has users. Ask an administrator to create your account.');
+  }
+
   const hashedPassword = await hashPassword(password);
-  
+
   const user = await User.create({
-    email,
+    email: email.toLowerCase().trim(),
     password: hashedPassword,
     name,
-    role,
+    role: 'ADMIN',
     cooperativeId
   });
 
-  const token = generateJWT(user._id, user.role, user.email, user.cooperativeId, user._id);
+  logger.info('Initial cooperative administrator registered', {
+    userId: user._id,
+    cooperativeId
+  });
+
+  const token = generateJWT(
+    user._id,
+    user.role,
+    user.email,
+    user.cooperativeId,
+    user._id,
+    user.tokenVersion
+  );
 
   return {
     token,
@@ -169,7 +219,7 @@ const register = async (email, password, name, role, cooperativeId) => {
 // Get Cooperative by Admin ID
 const getCooperativeByAdmin = async (adminId) => {
   const cooperative = await Cooperative.findOne({ adminId }).lean();
-  
+
   if (!cooperative) {
     throw new Error('Cooperative not found for this admin');
   }
@@ -185,5 +235,6 @@ module.exports = {
   login,
   porterLogin,
   register,
-  getCooperativeByAdmin
+  getCooperativeByAdmin,
+  normalizeRole
 };

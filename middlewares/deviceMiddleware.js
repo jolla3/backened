@@ -16,15 +16,20 @@ module.exports = async (req, res, next) => {
   const token = authHeader.split(' ')[1];
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (!decoded.cooperativeId) {
+      return res.status(403).json({ error: 'Token is not associated with a cooperative' });
+    }
     req.user = decoded; // contains cooperativeId
 
-    const device = await Device.findOne({ uuid: deviceId });
+    // Bind the physical device to the token's cooperative so a valid device
+    // UUID from another tenant cannot satisfy device authentication.
+    const device = await Device.findOne({ uuid: deviceId, cooperativeId: decoded.cooperativeId });
     if (!device) return res.status(404).json({ error: 'Device not registered' });
     if (device.revoked) return res.status(403).json({ error: 'Device revoked' });
     if (!device.approved) return res.status(403).json({ error: 'Device not approved' });
 
     req.device = device;
-    req.branch_id = device.branch;
+    req.branch_id = device.branch_id || null;
     next();
   } catch (err) {
     if (err.name === 'JsonWebTokenError') return res.status(401).json({ error: 'Invalid token' });

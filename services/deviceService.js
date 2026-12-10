@@ -22,7 +22,16 @@ const registerDevice = async (deviceData) => {
 
   const deviceUuid = deviceId || `DEV-${Date.now()}`;
 
-  let device = await Device.findOne({ uuid: deviceUuid });
+  // Device identity is scoped to the cooperative. A UUID owned by another
+  // cooperative must never be re-used or mutated by this tenant.
+  let device = await Device.findOne({ uuid: deviceUuid, cooperativeId });
+
+  if (!device) {
+    const otherTenant = await Device.findOne({ uuid: deviceUuid }).select('_id cooperativeId').lean();
+    if (otherTenant) {
+      throw new Error('Device is registered to another cooperative');
+    }
+  }
 
   if (device) {
     device.last_seen = new Date();

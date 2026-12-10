@@ -33,24 +33,26 @@ router.use('/users', userRoutes);
 
 // Protected routes
 
-router.use('/farmers', authMiddleware, farmerRoutes);
+const BACK_OFFICE = ['SUPER_ADMIN', 'ADMIN', 'MANAGER', 'ACCOUNTANT'];
+
+router.use('/farmers', authMiddleware, roleCheck(...BACK_OFFICE), farmerRoutes);
 router.use('/porters', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN'), porterRoutes);
-router.use('/milk', authMiddleware, milkRoutes);
-router.use('/inventory', authMiddleware, inventoryRoutes);
-router.use('/deductions', authMiddleware, deductionRoutes);
+router.use('/milk', authMiddleware, roleCheck(...BACK_OFFICE), milkRoutes);
+router.use('/inventory', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN','MANAGER'), inventoryRoutes);
+router.use('/deductions', authMiddleware, roleCheck(...BACK_OFFICE), deductionRoutes);
 router.use('/pricing', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN'), pricingRoutes);
-router.use('/feed', authMiddleware, feedPurchaseRoutes);
+router.use('/feed', authMiddleware, roleCheck(...BACK_OFFICE), feedPurchaseRoutes);
 router.use('/sync', syncRoutes);
 router.use('/qr', qrRoutes);
-router.use('/zones', zoneRoutes);
+router.use('/zones', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN','MANAGER'), zoneRoutes);
 
 router.use('/gateway', gatewayRoutes);
 // app.use('/api/monitoring', monitoringRoutes);
-router.use('/monitoring', monitoring);
+router.use('/monitoring', authMiddleware, roleCheck(...BACK_OFFICE), monitoring);
 router.use('/settlements', settlementRoutes);
 router.use('/pos', posRoutes);
 router.use('/reports', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN'), reportRoutes);
-router.use('/notifications', authMiddleware, notificationRoutes);
+router.use('/notifications', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN','MANAGER'), notificationRoutes);
 router.use('/devices', authMiddleware, deviceRoutes);
 router.use('/dashboard', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN'), dashboardRoutes);
 

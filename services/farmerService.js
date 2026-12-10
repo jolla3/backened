@@ -54,8 +54,26 @@ const getBalanceForFarmer = async (farmerId, cooperativeId) => {
 
 // ─── CRUD Operations ─────────────────────────────────────────────
 
+const FARMER_WRITABLE_FIELDS = [
+  'farmer_code',
+  'name',
+  'phone',
+  'branch_id',
+  'location',
+  'isActive',
+  'zoneId',
+  'zoneName',
+  'bankName',
+  'accountNumber',
+];
+
 const createFarmer = async (data, cooperativeId) => {
-  const { cooperativeId: _, ...farmerData } = data;
+  const farmerData = {};
+  for (const key of FARMER_WRITABLE_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(data || {}, key)) {
+      farmerData[key] = data[key];
+    }
+  }
   const farmer = await Farmer.create({
     ...farmerData,
     cooperativeId,

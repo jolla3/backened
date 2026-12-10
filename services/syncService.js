@@ -28,6 +28,7 @@ const reconcileDeltas = async (batch, cooperativeId, session) => {
       // ── 1. Idempotency check ──────────────────────────────
       const existing = await Transaction.findOne({
         idempotency_key: delta.idempotency_key,
+        cooperativeId,
       }).session(session);
 
       if (existing) {
@@ -121,6 +122,22 @@ const reconcileDeltas = async (batch, cooperativeId, session) => {
         amount = Number(delta.payout) || Number(delta.amount) || 0;
       }
 
+      // ── 5b. Validate referenced entities before writing anything ──
+      let farmerDoc = null;
+      if (type === 'milk' && delta.farmer_id) {
+        farmerDoc = await Farmer.findOne({
+          _id: delta.farmer_id,
+          cooperativeId: cooperative._id,
+        }).session(session);
+        if (!farmerDoc) {
+          conflicts.push({
+            idempotency_key: delta.idempotency_key,
+            reason: 'farmer_not_found',
+          });
+          continue;
+        }
+      }
+
       // ── 6. Create Transaction ──────────────────────────────
       const transactionData = {
         receipt_num: delta.receipt_num || `SYNC-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -155,14 +172,12 @@ const reconcileDeltas = async (batch, cooperativeId, session) => {
 
       // ── 7. Financial processing (milk only, but can extend to feed) ──
       if (type === 'milk' && delta.farmer_id) {
-        // ── 7a. Get farmer ──────────────────────────────────
-        const farmer = await Farmer.findById(delta.farmer_id).session(session);
+        const farmer = farmerDoc;
         if (!farmer) {
           conflicts.push({
             idempotency_key: delta.idempotency_key,
             reason: 'farmer_not_found',
           });
-          // We still have a transaction, but we'll roll back later
           continue;
         }
 
@@ -197,8 +212,8 @@ const reconcileDeltas = async (batch, cooperativeId, session) => {
 
         // ── 7e. Update Porter totals ──────────────────────
         if (delta.porter_id) {
-          await Porter.findByIdAndUpdate(
-            delta.porter_id,
+          await Porter.updateOne(
+            { _id: delta.porter_id, cooperativeId: cooperative._id },
             {
               $inc: {
                 'totals.litresCollected': delta.litres || 0,
@@ -212,13 +227,24 @@ const reconcileDeltas = async (batch, cooperativeId, session) => {
 
       // ── 8. Feed processing (inventory) ────────────────────
       if (type === 'feed' && delta.product_id) {
-        const product = await Inventory.findById(delta.product_id).session(session);
-        if (product) {
-          product.stock = (product.stock || 0) - (Number(delta.quantity) || 0);
-          await product.save({ session });
+        const quantity = Number(delta.quantity) || 0;
+        // Guarded, cooperative-scoped decrement. Never mutate another tenant's
+        // product and never allow stock to go negative.
+        const updated = await Inventory.findOneAndUpdate(
+          {
+            _id: delta.product_id,
+            cooperativeId: cooperative._id,
+            stock: { $gte: quantity },
+            deleted: { $ne: true },
+          },
+          { $inc: { stock: -quantity } },
+          { new: true, session }
+        );
+        if (!updated) {
+          // Abort the whole batch rather than committing a transaction whose
+          // stock movement failed.
+          throw new Error(`insufficient_stock_or_invalid_product:${delta.idempotency_key}`);
         }
-        // For feed, you might also want a ledger entry (FEED_DEBIT) if it's on balance.
-        // We'll leave that for future enhancement.
       }
 
       results.push({

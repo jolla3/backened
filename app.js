@@ -21,7 +21,19 @@ const server = http.createServer(app);
 
 initWebSocket(server);
 
-app.use(cors());
+app.use(cors({
+  origin(origin, callback) {
+    // Allow non-browser clients (Android gateway/POS, curl, server-to-server)
+    if (!origin) return callback(null, true);
+    if (config.CORS_ORIGINS.includes(origin)) return callback(null, true);
+    return callback(new Error('Origin not allowed by CORS'));
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-device-id', 'x-gateway-id', 'x-developer-key', 'x-request-id'],
+  credentials: false,
+  maxAge: 600
+}));
+app.set('trust proxy', 1);
 app.use(helmet());
 app.use(compression());
 app.use(express.json({ limit: '1mb' }));

@@ -10,7 +10,16 @@ const developerAuth = (req, res, next) => {
     return res.status(500).json({ error: 'Server misconfiguration' });
   }
 
-  if (!apiKey || !crypto.timingSafeEqual(Buffer.from(apiKey), Buffer.from(expected))) {
+  if (!apiKey || typeof apiKey !== 'string') {
+    return res.status(401).json({ error: 'Invalid or missing developer API key' });
+  }
+
+  const provided = Buffer.from(apiKey);
+  const wanted = Buffer.from(expected);
+
+  // timingSafeEqual throws when buffer lengths differ, so compare lengths first
+  // and return the same 401 for a wrong-length key instead of a 500.
+  if (provided.length !== wanted.length || !crypto.timingSafeEqual(provided, wanted)) {
     return res.status(401).json({ error: 'Invalid or missing developer API key' });
   }
 

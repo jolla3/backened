@@ -41,85 +41,74 @@ const createProduct = async (data, adminId) => {
   return await product.save();
 };  
 
-const deductStock = async (productId, quantity, adminId) => {
-  const session = await Inventory.startSession();
-  session.startTransaction();
-  
-  try {
-    const product = await Inventory.findById(productId).session(session);
-    if (!product) throw new Error('Product not found');
-    
-    if (product.stock < quantity) {
-      throw new Error(`Insufficient stock: ${product.stock} available`);
-    }
+const deductStock = async (productId, quantity, adminId, cooperativeId) => {
+  if (!cooperativeId) throw new Error('Cooperative ID required');
 
-    product.stock -= quantity;
-    product.updated_by = adminId;
-    product.updatedAt = new Date();
-    
-    await product.save({ session });
-    await session.commitTransaction();
-    
-    logger.info('Stock deducted', {
-      productId,
-      productName: product.name,
-      quantity,
-      newStock: product.stock,
-      adminId
-    });
-    
-    return product;
-  } catch (error) {
-    await session.abortTransaction();
-    logger.error('Deduct stock service failed', { error: error.message });
-    throw error;
-  } finally {
-    session.endSession();
+  // Cooperative-scoped, atomic conditional decrement.
+  const product = await Inventory.findOneAndUpdate(
+    {
+      _id: productId,
+      cooperativeId,
+      deleted: { $ne: true },
+      stock: { $gte: quantity },
+    },
+    {
+      $inc: { stock: -quantity },
+      $set: { updated_by: adminId, updatedAt: new Date() },
+    },
+    { new: true }
+  );
+
+  if (!product) {
+    throw new Error('Product not found or insufficient stock');
   }
+
+  logger.info('Stock deducted', {
+    productId,
+    productName: product.name,
+    quantity,
+    newStock: product.stock,
+    adminId
+  });
+
+  return product;
 };
 
 // ✅ NEW: Soft delete - set stock to -1 (deleted flag)
-const deleteProduct = async (productId, adminId) => {
-  const session = await Inventory.startSession();
-  session.startTransaction();
-  
-  try {
-    const product = await Inventory.findById(productId).session(session);
-    if (!product) throw new Error('Product not found');
-    
-    if (product.stock > 0) {
-      throw new Error('Cannot delete product with stock > 0. Deduct stock first.');
-    }
+const deleteProduct = async (productId, adminId, cooperativeId) => {
+  if (!cooperativeId) throw new Error('Cooperative ID required');
 
-    // ✅ SOFT DELETE: Set stock to -1 (deleted flag)
-    product.stock = -1;
-    product.deleted = true;
-    product.deletedAt = new Date();
-    product.deleted_by = adminId;
-    product.updated_by = adminId;
-    product.updatedAt = new Date();
-    
-    await product.save({ session });
-    await session.commitTransaction();
-    
-    logger.info('Product soft deleted', {
-      productId,
-      productName: product.name,
-      adminId
-    });
-    
-    return { 
-      success: true, 
-      message: 'Product deleted successfully',
-      productId 
-    };
-  } catch (error) {
-    await session.abortTransaction();
-    logger.error('Delete product service failed', { error: error.message });
-    throw error;
-  } finally {
-    session.endSession();
+  const product = await Inventory.findOne({
+    _id: productId,
+    cooperativeId,
+    deleted: { $ne: true },
+  });
+  if (!product) throw new Error('Product not found');
+
+  if (product.stock > 0) {
+    throw new Error('Cannot delete product with stock > 0. Deduct stock first.');
   }
+
+  product.stock = -1;
+  product.deleted = true;
+  product.deletedAt = new Date();
+  product.deleted_by = adminId;
+  product.updated_by = adminId;
+  product.updatedAt = new Date();
+
+  await product.save();
+
+  logger.info('Product soft deleted', {
+    productId,
+    productName: product.name,
+    adminId
+  });
+
+  return {
+    success: true,
+    message: 'Product deleted successfully',
+    productId
+  };
 };
 
 module.exports = { getInventory, createProduct, deductStock, deleteProduct };

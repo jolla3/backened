@@ -26,10 +26,31 @@ const getPeriodDays = (period) => {
   return 30; // monthly approximate
 };
 
+const PORTER_WRITABLE_FIELDS = [
+  'name',
+  'phone',
+  'pin',
+  'branch_id',
+  'location',
+  'zones',
+  'isActive',
+  'assigned_device_id',
+];
+
+const pickPorterFields = (data) => {
+  const safe = {};
+  for (const key of PORTER_WRITABLE_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(data || {}, key)) {
+      safe[key] = data[key];
+    }
+  }
+  return safe;
+};
+
 // ─── CRUD (unchanged) ──────────────────────────────────────
 const createPorter = async (data, cooperativeId) => {
-  const { cooperativeId: _, ...porterData } = data;
-  const porter = await Porter.create({ ...porterData, cooperativeId });
+  const porterData = pickPorterFields(data);
+  const porter = await Porter.create({ ...porterData, role: 'porter', cooperativeId });
   logger.info('Porter created', { porterId: porter._id, cooperativeId });
   return porter;
 };
@@ -50,14 +71,11 @@ const getAllPorters = async (cooperativeId) => {
 };
 
 const updatePorter = async (porterId, data, cooperativeId) => {
-  const porter = await Porter.findById(porterId);
-  if (!porter) throw new Error('Porter not found');
-  if (porter.cooperativeId.toString() !== cooperativeId) {
-    throw new Error('Unauthorized: Cannot modify porters from other cooperatives');
-  }
+  const porter = await Porter.findOne({ _id: porterId, cooperativeId });
+  if (!porter) throw new Error('Porter not found or does not belong to your cooperative');
   const updatedPorter = await Porter.findByIdAndUpdate(
     porterId,
-    { $set: data },
+    { $set: pickPorterFields(data) },
     { new: true, runValidators: true }
   );
   logger.info('Porter updated', { porterId, cooperativeId });
@@ -65,14 +83,15 @@ const updatePorter = async (porterId, data, cooperativeId) => {
 };
 
 const deletePorter = async (porterId, cooperativeId) => {
-  const porter = await Porter.findById(porterId);
-  if (!porter) throw new Error('Porter not found');
-  if (porter.cooperativeId.toString() !== cooperativeId) {
-    throw new Error('Unauthorized: Cannot delete porters from other cooperatives');
-  }
-  await Porter.findByIdAndDelete(porterId);
-  logger.info('Porter deleted', { porterId, cooperativeId });
-  return { message: 'Porter deleted successfully' };
+  const porter = await Porter.findOne({ _id: porterId, cooperativeId });
+  if (!porter) throw new Error('Porter not found or does not belong to your cooperative');
+  // Preserve historical references: deactivate instead of hard delete.
+  porter.isActive = false;
+  porter.deletedAt = new Date();
+  porter.tokenVersion = (porter.tokenVersion || 0) + 1;
+  await porter.save();
+  logger.info('Porter deactivated', { porterId, cooperativeId });
+  return { message: 'Porter deactivated successfully' };
 };
 
 // ─── PERFORMANCE: Legacy (kept for backward compatibility) ──

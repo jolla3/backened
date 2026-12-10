@@ -1,34 +1,40 @@
-    const express = require('express');
-    const router = express.Router();
-    const posController = require('../controllers/posController');
-    const deviceMiddleware = require('../middlewares/deviceMiddleware');
-    const { authMiddleware } = require('../middlewares/authMiddleware');
+const express = require('express');
+const router = express.Router();
+const posController = require('../controllers/posController');
+const deviceMiddleware = require('../middlewares/deviceMiddleware');
+const { authMiddleware } = require('../middlewares/authMiddleware');
+const rateLimit = require('../middlewares/rateLimit');
 
-    // Farmer  Lookup (no auth needed for lookup)
-    // routes/posRoutes.js (add this route)
-    router.get('/search', authMiddleware, posController.searchFarmers);
-    // Milk Transaction Recording (Requires Device Auth)
-    router.post('/milk', deviceMiddleware, posController.recordMilkTransaction);
+// Farmer Lookup (browser/Android POS read path). Tenant isolation comes from the
+// authenticated cooperative; read-only analytics remain available to porters.
+router.get('/search', authMiddleware, posController.searchFarmers);
 
-    // Transaction Verification (Public - for QR scanning)
-    router.get('/verify/:receiptNum', posController.verifyTransaction);
+// Milk Transaction Recording (Requires Device Auth)
+router.post('/milk', deviceMiddleware, posController.recordMilkTransaction);
 
-    // Porter Performance
-    router.get('/porter/:porter_id/performance', posController.getPorterPerformance);
+// Transaction Verification (Public - for QR scanning, intentionally limited payload)
+router.get(
+  '/verify/:receiptNum',
+  rateLimit({ windowMs: 60_000, max: 60, keyPrefix: 'receipt-verify' }),
+  posController.verifyTransaction
+);
 
-    // Daily Summary
-    router.get('/summary', posController.getDailySummary);
+// Porter Performance
+router.get('/porter/:porter_id/performance', authMiddleware, posController.getPorterPerformance);
 
-    // Sync Offline Transactions (Requires Device Auth)
-    router.post('/sync', deviceMiddleware, posController.syncOfflineTransactions);
+// Daily Summary
+router.get('/summary', authMiddleware, posController.getDailySummary);
 
-    // Farmer History (✅ now uses deviceMiddleware to get req.user.cooperativeId)
-    router.get('/farmer/:farmer_code/history', deviceMiddleware, posController.getFarmerHistory);
+// Sync Offline Transactions (Requires Device Auth)
+router.post('/sync', deviceMiddleware, posController.syncOfflineTransactions);
 
-    router.get('/porters/:porter_id/farmers', posController.getFarmersCollectedByPorter);
-    router.get('/chart-data', posController.getPerformanceChartData);
-    router.get('/top-farmers', authMiddleware, posController.getTopFarmers);
-    router.get('/zone-performance', authMiddleware, posController.getZonePerformance);
-    router.get('/porter-ranking', authMiddleware, posController.getPorterRanking);
+// Farmer History (device-authenticated)
+router.get('/farmer/:farmer_code/history', deviceMiddleware, posController.getFarmerHistory);
 
-    module.exports = router;
+router.get('/porters/:porter_id/farmers', authMiddleware, posController.getFarmersCollectedByPorter);
+router.get('/chart-data', authMiddleware, posController.getPerformanceChartData);
+router.get('/top-farmers', authMiddleware, posController.getTopFarmers);
+router.get('/zone-performance', authMiddleware, posController.getZonePerformance);
+router.get('/porter-ranking', authMiddleware, posController.getPorterRanking);
+
+module.exports = router;

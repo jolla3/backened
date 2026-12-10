@@ -57,7 +57,12 @@ const deductStock = async (req, res) => {
       return res.status(400).json({ error: 'Valid quantity greater than 0 is required' });
     }
 
-    const product = await inventoryService.deductStock(productId, Number(quantity), adminId);
+    const product = await inventoryService.deductStock(
+      productId,
+      Number(quantity),
+      adminId,
+      req.user.cooperativeId
+    );
     res.json(product);
   } catch (error) {
     logger.error('Deduct stock failed', { 
@@ -75,7 +80,11 @@ const deleteProduct = async (req, res) => {
     const adminId = req.user.id;
     const productId = req.params.id;
 
-    const result = await inventoryService.deleteProduct(productId, adminId);
+    const result = await inventoryService.deleteProduct(
+      productId,
+      adminId,
+      req.user.cooperativeId
+    );
     res.json(result);
   } catch (error) {
     logger.error('Delete product failed', { 

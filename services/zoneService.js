@@ -2,13 +2,33 @@
 const Zone = require('../models/zone');
 const logger = require('../utils/logger');
 
+const ZONE_WRITABLE_FIELDS = [
+  'name',
+  'description',
+  'location',
+  'assignedPorters',
+  'expectedDailyLitres',
+  'expectedFarmers',
+  'isActive',
+];
+
+const pickZoneFields = (data) => {
+  const safe = {};
+  for (const key of ZONE_WRITABLE_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(data || {}, key)) {
+      safe[key] = data[key];
+    }
+  }
+  return safe;
+};
+
 /**
  * Create a new zone
  */
 const createZone = async (data, cooperativeId) => {
   try {
     const zone = await Zone.create({
-      ...data,
+      ...pickZoneFields(data),
       cooperativeId,
     });
     logger.info('Zone created', { zoneId: zone._id, cooperativeId, name: zone.name });
@@ -55,7 +75,7 @@ const updateZone = async (zoneId, data, cooperativeId) => {
   try {
     const zone = await Zone.findOneAndUpdate(
       { _id: zoneId, cooperativeId },
-      { $set: data },
+      { $set: pickZoneFields(data) },
       { new: true, runValidators: true }
     );
     if (!zone) throw new Error('Zone not found');
