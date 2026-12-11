@@ -38,10 +38,16 @@ const getDashboardKPIs = async (cooperativeId, range, zoneFilter = null, session
         averages: [
           {
             $group: {
+              _id: '$farmer_id',
+              litres: { $sum: '$litres' },
+              payout: { $sum: '$payout' },
+            },
+          },
+          {
+            $group: {
               _id: null,
               avgLitresPerFarmer: { $avg: '$litres' },
               avgPayoutPerFarmer: { $avg: '$payout' },
-              avgLitresPerTransaction: { $avg: '$litres' },
             },
           },
         ],
@@ -96,7 +102,18 @@ const getDashboardKPIs = async (cooperativeId, range, zoneFilter = null, session
           {
             $group: {
               _id: {
-                session: { $cond: [{ $lt: [{ $hour: '$timestamp_server' }, 12] }, 'morning', 'afternoon'] },
+                session: {
+                  $cond: [
+                    {
+                      $lt: [
+                        { $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
+                        12,
+                      ],
+                    },
+                    'morning',
+                    'afternoon',
+                  ],
+                },
               },
               litres: { $sum: '$litres' },
               farmers: { $addToSet: '$farmer_id' },
@@ -115,10 +132,22 @@ const getDashboardKPIs = async (cooperativeId, range, zoneFilter = null, session
         lateDeliveries: [
           {
             $match: {
-              $or: [
-                { $and: [{ $lt: [{ $hour: '$timestamp_server' }, 12] }, { $gt: [{ $hour: '$timestamp_server' }, 10] }] },
-                { $and: [{ $gte: [{ $hour: '$timestamp_server' }, 12] }, { $gt: [{ $hour: '$timestamp_server' }, 16] }] },
-              ],
+              $expr: {
+                $or: [
+                  {
+                    $and: [
+                      { $lt: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] },
+                      { $gt: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 10] },
+                    ],
+                  },
+                  {
+                    $and: [
+                      { $gte: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] },
+                      { $gt: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 16] },
+                    ],
+                  },
+                ],
+              },
             },
           },
           { $count: 'lateCount' },
@@ -131,7 +160,7 @@ const getDashboardKPIs = async (cooperativeId, range, zoneFilter = null, session
   const data = result[0] || {};
 
   const summary = data.summary?.[0] || { totalLitres: 0, totalPayout: 0, transactionCount: 0, farmerCount: 0, porterCount: 0, zoneCount: 0 };
-  const averages = data.averages?.[0] || { avgLitresPerFarmer: 0, avgPayoutPerFarmer: 0, avgLitresPerTransaction: 0 };
+  const averages = data.averages?.[0] || { avgLitresPerFarmer: 0, avgPayoutPerFarmer: 0 };
   const lateDeliveries = data.lateDeliveries?.[0] || { lateCount: 0 };
 
   // Farmer participation (total vs active)
@@ -154,7 +183,10 @@ const getDashboardKPIs = async (cooperativeId, range, zoneFilter = null, session
     averages: {
       avgLitresPerFarmer: Math.round(averages.avgLitresPerFarmer || 0),
       avgPayoutPerFarmer: Math.round(averages.avgPayoutPerFarmer || 0),
-      avgLitresPerTransaction: Math.round(averages.avgLitresPerTransaction || 0),
+      avgLitresPerTransaction:
+        summary.transactionCount > 0
+          ? Math.round((summary.totalLitres || 0) / summary.transactionCount)
+          : 0,
     },
     participation: {
       totalFarmers,

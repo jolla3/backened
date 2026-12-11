@@ -43,6 +43,8 @@ const ledgerSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 ledgerSchema.index({ cooperativeId: 1, farmerId: 1, timestamp: -1 });
+ledgerSchema.index({ cooperativeId: 1, timestamp: -1 });
+ledgerSchema.index({ cooperativeId: 1, type: 1, timestamp: -1 });
 ledgerSchema.index(
     { cooperativeId: 1, idempotencyKey: 1 },
     {

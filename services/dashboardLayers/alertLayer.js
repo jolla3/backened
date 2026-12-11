@@ -18,54 +18,75 @@ const getAlerts = async (cooperativeId) => {  // ✅ FIXED
 
     const alerts = [];
 
-    // 1. Production Drop Alert
-    if (summary.milkChange < -20) {
+    // 1. Production Drop Alert (summary nests the change under milk.change)
+    const milkChange = summary?.milk?.change;
+    if (typeof milkChange === 'number' && milkChange < -20) {
       alerts.push({
         type: 'production_drop',
         severity: 'warning',
-        message: `Milk collection dropped ${Math.abs(summary.milkChange).toFixed(1)}% today`
+        message: `Milk collection dropped ${Math.abs(milkChange).toFixed(1)}% today`
       });
     }
 
-    // 2. Low Stock Alert
+    // 2. Low Stock Alert (stock -1 marks a deleted product)
     const lowStock = await Inventory.aggregate([
-      { $match: { cooperativeId: cooperative._id, $expr: { $lte: ['$stock', '$threshold'] } } },
+      {
+        $match: {
+          cooperativeId: cooperative._id,
+          stock: { $gte: 0 },
+          $expr: { $lte: ['$stock', '$threshold'] },
+        },
+      },
       { $count: 'count' }
     ]);
     if (lowStock[0]?.count > 0) {
-      alerts.push({ 
-        type: 'stock_risk', 
-        severity: 'high', 
-        message: `${lowStock[0].count} products below threshold` 
+      alerts.push({
+        type: 'stock_risk',
+        severity: 'high',
+        message: `${lowStock[0].count} products below threshold`
       });
     }
 
     // 3. Device Offline (only approved devices)
-    const devices = await Device.find({ 
-      approved: true, 
-      revoked: false, 
-      cooperativeId: cooperative._id 
+    const devices = await Device.find({
+      approved: true,
+      revoked: false,
+      cooperativeId: cooperative._id
     });
     for (const device of devices) {
-      const lastTx = await Transaction.findOne({ 
-        device_id: device.uuid 
-      }).sort({ timestamp_server: -1 });
-      if (lastTx) {
-        const hours = (Date.now() - new Date(lastTx.timestamp_server)) / 36e5;
-        if (hours > 24) {
-          alerts.push({ 
-            type: 'device_offline', 
-            severity: 'high', 
-            message: `Device ${device.uuid.slice(-8)} inactive for ${Math.round(hours)}h` 
-          });
-        }
+      const lastTx = await Transaction.findOne({
+        device_id: device.uuid,
+        cooperativeId: cooperative._id,
+      }).sort({ timestamp_server: -1 }).lean();
+      const lastSeen = lastTx?.timestamp_server || device.last_seen;
+      if (!lastSeen) {
+        alerts.push({
+          type: 'device_offline',
+          severity: 'high',
+          message: `Device ${device.uuid.slice(-8)} has never reported`,
+        });
+        continue;
+      }
+      const hours = (Date.now() - new Date(lastSeen)) / 36e5;
+      if (hours > 24) {
+        alerts.push({
+          type: 'device_offline',
+          severity: 'high',
+          message: `Device ${device.uuid.slice(-8)} inactive for ${Math.round(hours)}h`
+        });
       }
     }
 
     // 4. Farmer Inactivity (top 5)
     const inactiveFarmers = await Transaction.aggregate([
-      { $match: { type: 'milk', cooperativeId: cooperative._id } },
-      { 
+      {
+        $match: {
+          type: 'milk',
+          status: 'completed',
+          cooperativeId: cooperative._id,
+        },
+      },
+      {
         $lookup: {
           from: 'farmers',
           localField: 'farmer_id',
@@ -74,7 +95,7 @@ const getAlerts = async (cooperativeId) => {  // ✅ FIXED
         }
       },
       { $unwind: { path: '$farmer', preserveNullAndEmptyArrays: true } },
-      { 
+      {
         $group: {
           _id: '$farmer._id',
           farmerName: { $first: '$farmer.name' },
@@ -88,33 +109,33 @@ const getAlerts = async (cooperativeId) => {  // ✅ FIXED
 
     inactiveFarmers.forEach(farmer => {
       const days = (Date.now() - new Date(farmer.lastDelivery)) / 86400000;
-      alerts.push({ 
-        type: 'farmer_inactivity', 
-        severity: days > 14 ? 'critical' : 'high', 
-        message: `Farmer ${farmer.farmerName} no delivery in ${Math.round(days)} days` 
+      alerts.push({
+        type: 'farmer_inactivity',
+        severity: days > 14 ? 'critical' : 'high',
+        message: `Farmer ${farmer.farmerName} no delivery in ${Math.round(days)} days`
       });
     });
 
     // 5. High Debt Farmers
-    const highDebtFarmers = await Farmer.find({ 
-      cooperativeId: cooperative._id, 
-      balance: { $lt: -5000 } 
-    });
+    const highDebtFarmers = await Farmer.find({
+      cooperativeId: cooperative._id,
+      currentBalance: { $lt: -5000 }
+    }).select('_id').lean();
     if (highDebtFarmers.length > 0) {
-      alerts.push({ 
-        type: 'high_debt', 
-        severity: 'high', 
-        message: `${highDebtFarmers.length} farmers with debt > KES 5,000` 
+      alerts.push({
+        type: 'high_debt',
+        severity: 'high',
+        message: `${highDebtFarmers.length} farmers with debt > KES 5,000`
       });
     }
 
-    return { 
+    return {
       alerts: alerts.slice(0, 10),  // Limit to 10
-      tasks 
+      tasks
     };
   } catch (error) {
     logger.warn('Alerts failed', { error: error.message, coopId });
-    return getDefaultAlerts();
+    return { ...getDefaultAlerts(), degraded: true, layerError: error.message };
   }
 };
 

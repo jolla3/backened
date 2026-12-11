@@ -37,7 +37,7 @@ const getExportData = async (cooperativeId, range, zoneFilter = null, session = 
         payout: 1,
         porter: '$porter.name',
         device: '$device_id',
-        hour: { $hour: '$timestamp_server' },
+        hour: { $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
       },
     },
     { $sort: { date: -1 } },
@@ -46,12 +46,24 @@ const getExportData = async (cooperativeId, range, zoneFilter = null, session = 
   return await Transaction.aggregate(pipeline);
 };
 
-// Convert array to CSV
+const escapeCsvValue = (value) => {
+  if (value === null || value === undefined) return '';
+  const text = value instanceof Date ? value.toISOString() : String(value);
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  return text;
+};
+
+// Convert array to valid RFC 4180-style CSV (quotes, commas, newlines).
 const toCSV = (data) => {
   if (!data || data.length === 0) return '';
   const headers = Object.keys(data[0]);
-  const rows = data.map(row => headers.map(h => row[h] ?? '').join(','));
-  return [headers.join(','), ...rows].join('\n');
+  const lines = [
+    headers.map(escapeCsvValue).join(','),
+    ...data.map(row => headers.map(h => escapeCsvValue(row[h])).join(',')),
+  ];
+  return lines.join('\r\n');
 };
 
 module.exports = { getExportData, toCSV };

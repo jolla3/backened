@@ -4,6 +4,7 @@ const buildGraphs = (operational, financial, settlement) => {
   // ── Safe destructuring ──
   const ops = operational || {};
   const set = settlement || {};
+  const fin = financial || {};
 
   const trends = ops.trends || { daily: [], weekly: [], rateBreakdown: [] };
   const feedRevenue = ops.feedRevenue || { cash: 0, balance: 0, total: 0 };
@@ -97,13 +98,19 @@ const buildGraphs = (operational, financial, settlement) => {
     }))
   };
 
-  // ── Balance Histogram (placeholder) ──
+  // ── Balance Histogram ──
+  const balanceDistribution = Array.isArray(fin?.balanceDistribution)
+    ? fin.balanceDistribution
+    : [];
   const balanceHistogram = {
     title: 'Farmer Balance Distribution',
     type: 'histogram',
     xAxis: 'Balance Range (KES)',
     yAxis: 'Number of Farmers',
-    data: []
+    data: balanceDistribution.map((bucket) => ({
+      range: bucket.range || 'Unknown',
+      count: bucket.count || 0,
+    })),
   };
 
   // ── Settlement Gauge ──

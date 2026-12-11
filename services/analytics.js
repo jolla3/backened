@@ -16,6 +16,7 @@ const {
 } = require('../analytics/shared/transactionAnalytics');
 const graphReadyDataModule = require('../analytics/graphReady');
 const logger = require('../utils/logger');
+const { getKenyaDateString, parseKenyaDate } = require('../utils/dateUtils');
 
 const getAnalytics = async (period = 'daily', cooperativeId) => {
   try {
@@ -24,16 +25,17 @@ const getAnalytics = async (period = 'daily', cooperativeId) => {
     if (!cooperative) throw new Error('Cooperative not found');
 
     const now = new Date();
+    // Africa/Nairobi business-day boundaries, not server-local midnight.
+    const todayStart = parseKenyaDate(getKenyaDateString(now));
     let startDate;
     if (period === 'daily') {
-      startDate = new Date(now);
-      startDate.setHours(0, 0, 0, 0);
+      startDate = todayStart;
     } else if (period === 'weekly') {
-      startDate = new Date(now);
-      startDate.setDate(startDate.getDate() - 7);
+      startDate = new Date(todayStart.getTime() - 7 * 86400000);
     } else if (period === 'monthly') {
-      startDate = new Date(now);
-      startDate.setMonth(startDate.getMonth() - 1);
+      startDate = new Date(todayStart.getTime() - 30 * 86400000);
+    } else {
+      startDate = todayStart;
     }
 
     const [
@@ -53,8 +55,8 @@ const getAnalytics = async (period = 'daily', cooperativeId) => {
       getMilkTrend(coopId, startDate),
       getPorterPerformance(coopId, startDate),
       getZoneProduction(coopId, startDate),
-      getTopFarmers(coopId, 10),
-      getBottomFarmers(coopId, 10),
+      getTopFarmers(coopId, 10, startDate),
+      getBottomFarmers(coopId, 10, startDate),
       getMilkPrediction(coopId),
       getPeakHours(coopId, startDate),
       getDailyCollectionTrend(coopId, startDate),

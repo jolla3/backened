@@ -21,10 +21,10 @@ const getTasks = async (cooperativeId) => {
     const tasks = await taskService.getTasks('pending', coopId);
     return tasks || [];
   } catch (error) {
-    // Fallback: return an empty array
+    // Do not disguise an unavailable task feed as "no tasks".
     const logger = require('../../utils/logger');
     logger.warn('Task retrieval failed', { error: error.message, coopId: cooperativeId });
-    return [];
+    throw error;
   }
 };
 

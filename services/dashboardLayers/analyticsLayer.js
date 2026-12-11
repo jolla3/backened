@@ -7,7 +7,7 @@ const getAnalyticsLayer = async (period = 'daily', cooperativeId) => {
     return await getAnalytics(period, cooperativeId);
   } catch (error) {
     logger.warn('AnalyticsLayer failed', { error: error.message, coopId: cooperativeId, period });
-    return getDefaultAnalytics();
+    return { ...getDefaultAnalytics(), degraded: true, layerError: error.message };
   }
 };
 

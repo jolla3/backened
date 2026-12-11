@@ -4,6 +4,9 @@ const Transaction = require('../models/transaction');
 const Farmer = require('../models/farmer');
 const Cooperative = require('../models/cooperative');
 const logger = require('../utils/logger');
+const { getKenyaDateString, parseKenyaDate } = require('../utils/dateUtils');
+
+const KENYA_TZ = 'Africa/Nairobi';
 
 const getOperationalKPIs = async (cooperativeId) => {
   try {
@@ -12,17 +15,14 @@ const getOperationalKPIs = async (cooperativeId) => {
     if (!cooperative) throw new Error('Cooperative not found');
 
     const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const yesterdayStart = new Date(todayStart);
-    yesterdayStart.setDate(yesterdayStart.getDate() - 1);
-    const lastWeekStart = new Date(todayStart);
-    lastWeekStart.setDate(lastWeekStart.getDate() - 7);
-    const lastMonthStart = new Date(todayStart);
-    lastMonthStart.setMonth(lastMonthStart.getMonth() - 1);
+    const todayStart = parseKenyaDate(getKenyaDateString(now));
+    const yesterdayStart = new Date(todayStart.getTime() - 86400000);
+    const lastWeekStart = new Date(todayStart.getTime() - 7 * 86400000);
+    const lastMonthStart = new Date(todayStart.getTime() - 30 * 86400000);
 
     // Today's milk
     const todayMilk = await Transaction.aggregate([
-      { $match: { type: 'milk', cooperativeId: coopId, timestamp_server: { $gte: todayStart } } },
+      { $match: { type: 'milk', status: 'completed', cooperativeId: coopId, timestamp_server: { $gte: todayStart } } },
       { $group: { _id: null, totalLitres: { $sum: '$litres' }, farmers: { $addToSet: '$farmer_id' }, transactions: { $sum: 1 } } }
     ]);
     const todayLitres = todayMilk[0]?.totalLitres || 0;
@@ -32,23 +32,23 @@ const getOperationalKPIs = async (cooperativeId) => {
 
     // Yesterday
     const yesterdayMilk = await Transaction.aggregate([
-      { $match: { type: 'milk', cooperativeId: coopId, timestamp_server: { $gte: yesterdayStart, $lt: todayStart } } },
+      { $match: { type: 'milk', status: 'completed', cooperativeId: coopId, timestamp_server: { $gte: yesterdayStart, $lt: todayStart } } },
       { $group: { _id: null, totalLitres: { $sum: '$litres' } } }
     ]);
     const yesterdayLitres = yesterdayMilk[0]?.totalLitres || 0;
 
     // Last 7 days (excluding today)
     const weekMilk = await Transaction.aggregate([
-      { $match: { type: 'milk', cooperativeId: coopId, timestamp_server: { $gte: lastWeekStart, $lt: todayStart } } },
-      { $group: { _id: null, totalLitres: { $sum: '$litres' }, countDays: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } } } } }
+      { $match: { type: 'milk', status: 'completed', cooperativeId: coopId, timestamp_server: { $gte: lastWeekStart, $lt: todayStart } } },
+      { $group: { _id: null, totalLitres: { $sum: '$litres' }, countDays: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: KENYA_TZ } } } } }
     ]);
     const weekLitres = weekMilk[0]?.totalLitres || 0;
-    const weekDays = weekMilk[0]?.countDays?.length || 1;
-    const avgWeekDay = weekLitres / weekDays;
+    // Fixed seven-day window: missing days are real zero-output days.
+    const avgWeekDay = weekLitres / 7;
 
     // Week farmers – for avgMilkPerFarmerWeek
     const weekFarmersAgg = await Transaction.aggregate([
-      { $match: { type: 'milk', cooperativeId: coopId, timestamp_server: { $gte: lastWeekStart, $lt: todayStart } } },
+      { $match: { type: 'milk', status: 'completed', cooperativeId: coopId, timestamp_server: { $gte: lastWeekStart, $lt: todayStart } } },
       { $group: { _id: null, farmers: { $addToSet: '$farmer_id' } } }
     ]);
     const weekFarmers = weekFarmersAgg[0]?.farmers?.length || 0;
@@ -56,16 +56,15 @@ const getOperationalKPIs = async (cooperativeId) => {
 
     // Last 30 days (excluding today)
     const monthMilk = await Transaction.aggregate([
-      { $match: { type: 'milk', cooperativeId: coopId, timestamp_server: { $gte: lastMonthStart, $lt: todayStart } } },
-      { $group: { _id: null, totalLitres: { $sum: '$litres' }, countDays: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } } } } }
+      { $match: { type: 'milk', status: 'completed', cooperativeId: coopId, timestamp_server: { $gte: lastMonthStart, $lt: todayStart } } },
+      { $group: { _id: null, totalLitres: { $sum: '$litres' }, countDays: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: KENYA_TZ } } } } }
     ]);
     const monthLitres = monthMilk[0]?.totalLitres || 0;
-    const monthDays = monthMilk[0]?.countDays?.length || 1;
-    const avgMonthDay = monthLitres / monthDays;
+    const avgMonthDay = monthLitres / 30;
 
     // Month farmers – for avgMilkPerFarmerMonth
     const monthFarmersAgg = await Transaction.aggregate([
-      { $match: { type: 'milk', cooperativeId: coopId, timestamp_server: { $gte: lastMonthStart, $lt: todayStart } } },
+      { $match: { type: 'milk', status: 'completed', cooperativeId: coopId, timestamp_server: { $gte: lastMonthStart, $lt: todayStart } } },
       { $group: { _id: null, farmers: { $addToSet: '$farmer_id' } } }
     ]);
     const monthFarmers = monthFarmersAgg[0]?.farmers?.length || 0;
@@ -80,6 +79,7 @@ const getOperationalKPIs = async (cooperativeId) => {
     const activeFarmersCount = await Farmer.countDocuments({ cooperativeId: coopId, isActive: true });
     const monthFarmerCount = await Transaction.distinct('farmer_id', {
       type: 'milk',
+      status: 'completed',
       cooperativeId: coopId,
       timestamp_server: { $gte: lastMonthStart, $lt: todayStart }
     });
@@ -87,14 +87,14 @@ const getOperationalKPIs = async (cooperativeId) => {
 
     // Peak hour
     const peakHour = await Transaction.aggregate([
-      { $match: { type: 'milk', cooperativeId: coopId, timestamp_server: { $gte: todayStart } } },
-      { $group: { _id: { $hour: '$timestamp_server' }, count: { $sum: 1 } } },
+      { $match: { type: 'milk', status: 'completed', cooperativeId: coopId, timestamp_server: { $gte: todayStart } } },
+      { $group: { _id: { $hour: { date: '$timestamp_server', timezone: KENYA_TZ } }, count: { $sum: 1 } } },
       { $sort: { count: -1 } },
       { $limit: 1 }
     ]);
     const peakHourStr = peakHour[0] ? `${peakHour[0]._id}:00-${(peakHour[0]._id + 1) % 24}:00` : null;
 
-    const weekTrend = { totalLitres: Math.round(weekLitres), avgPerDay: Math.round(avgWeekDay), activeFarmers: 0 };
+    const weekTrend = { totalLitres: Math.round(weekLitres), avgPerDay: Math.round(avgWeekDay), activeFarmers: weekFarmers };
     const monthTrend = { totalLitres: Math.round(monthLitres), activeFarmers: monthFarmerCount.length };
 
     return {
@@ -115,7 +115,7 @@ const getOperationalKPIs = async (cooperativeId) => {
     };
   } catch (error) {
     logger.error('OperationalKPIs failed', { error: error.message, cooperativeId });
-    return getDefaultKPIs();
+    return { ...getDefaultKPIs(), degraded: true, layerError: error.message };
   }
 };
 

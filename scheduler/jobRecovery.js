@@ -6,6 +6,8 @@ const logger = require('../utils/logger');
 
 let isRunning = false;
 let isStarted = false;
+let lastRunAt = null;
+let lastError = null;
 
 const runRecovery = async () => {
   if (isRunning) return;
@@ -24,10 +26,13 @@ const runRecovery = async () => {
     if (gateways && typeof gateways.modifiedCount === 'number' && gateways.modifiedCount > 0) {
       logger.info(`Marked ${gateways.modifiedCount} gateways offline`);
     }
+    lastError = null;
   } catch (error) {
+    lastError = error.message;
     logger.error('Job recovery failed', { error: error.message });
   } finally {
     isRunning = false;
+    lastRunAt = new Date();
   }
 };
 
@@ -42,4 +47,11 @@ const startJobRecovery = () => {
   logger.info('Job recovery scheduler started (cron)');
 };
 
-module.exports = { startJobRecovery };
+const getJobRecoveryStatus = () => ({
+  started: isStarted,
+  running: isRunning,
+  lastRunAt,
+  lastError,
+});
+
+module.exports = { startJobRecovery, getJobRecoveryStatus };

@@ -351,6 +351,8 @@ const getSummary = async (cooperativeId) => {
     // Return a degraded response instead of hiding the failure
     return {
       ...getDefaultSummary(),
+      degraded: true,
+      layerError: error.message,
       summary: {
         status: 'Unavailable',
         headline: 'Dashboard data could not be loaded. Please check your connection.',

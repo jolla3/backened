@@ -2,14 +2,14 @@
 const mongoose = require('mongoose');
 const Transaction = require('../../models/transaction');
 const RateVersion = require('../../models/rateVersion');
+const { getDateRange } = require('./helpers');
+const { getKenyaDateString } = require('../../utils/dateUtils');
 
 const getForecast = async (cooperativeId) => {
   const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const last30Days = new Date(today);
-  last30Days.setDate(last30Days.getDate() - 30);
-  const last7Days = new Date(today);
-  last7Days.setDate(last7Days.getDate() - 7);
+  const todayRange = getDateRange('today');
+  const today = todayRange.start;
+  const last30Days = new Date(today.getTime() - 30 * 24 * 60 * 60 * 1000);
 
   // Get daily totals for last 30 days
   const dailyTotals = await Transaction.aggregate([
@@ -17,26 +17,41 @@ const getForecast = async (cooperativeId) => {
       $match: {
         cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
         type: 'milk',
+        status: 'completed',
         timestamp_server: { $gte: last30Days, $lt: today },
       },
     },
     {
       $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+        _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
         litres: { $sum: '$litres' },
       },
     },
     { $sort: { _id: 1 } },
   ]);
 
-  const values = dailyTotals.map(d => d.litres);
-  if (values.length < 7) {
+  // Zero-fill calendar days so a missing delivery day is a real zero rather
+  // than inflating the average by being omitted.
+  const byDay = new Map(dailyTotals.map((d) => [d._id, d.litres]));
+  const values = [];
+  const calendar = [];
+  for (let i = 29; i >= 0; i -= 1) {
+    const day = new Date(today.getTime() - i * 24 * 60 * 60 * 1000);
+    const key = getKenyaDateString(day);
+    const litres = byDay.get(key) || 0;
+    values.push(litres);
+    calendar.push({ date: key, litres });
+  }
+  const observedDays = dailyTotals.length;
+
+  if (observedDays < 7) {
     return {
       tomorrowMilk: null,
       nextWeekMilk: null,
       confidence: 'low',
-      reason: 'Insufficient data (need at least 7 days)',
-      historical: values,
+      reason: 'Insufficient data (need at least 7 days with deliveries)',
+      observedDays,
+      historical: calendar.slice(-7),
     };
   }
 
@@ -77,8 +92,10 @@ const getForecast = async (cooperativeId) => {
     confidence,
     isWeekend,
     basedOnDays: values.length,
+    observedDays,
+    forecastType: 'estimate',
     trend: tomorrowPrediction > avgLast30 ? 'up' : 'down',
-    historical: dailyTotals.slice(-7),
+    historical: calendar.slice(-7),
   };
 };
 

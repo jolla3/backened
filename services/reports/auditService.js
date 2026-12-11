@@ -3,25 +3,35 @@ const Transaction = require('../../models/transaction');
 const Farmer = require('../../models/farmer');
 const Ledger = require('../../models/ledger');
 const Settlement = require('../../models/settlement');
+const { getPeriodBounds } = require('../settlementMath');
 
 const fetchAuditData = async (year, month, cooperativeId) => {
-  const startDate = new Date(year, month - 1, 1);
-  const endDate = new Date(year, month, 0, 23, 59, 59, 999);
+  const { periodStart: startDate, nextPeriodStart } = getPeriodBounds(year, month);
+  const periodRange = { $gte: startDate, $lt: nextPeriodStart };
   const coopId = new mongoose.Types.ObjectId(cooperativeId);
 
   const [txCount, ledgerCount, settlementCount, farmerCount] = await Promise.all([
-    Transaction.countDocuments({ cooperativeId: coopId, timestamp_server: { $gte: startDate, $lte: endDate } }),
-    Ledger.countDocuments({ cooperativeId: coopId, timestamp: { $gte: startDate, $lte: endDate } }),
-    Settlement.countDocuments({ cooperativeId: coopId, periodStart: { $gte: startDate, $lte: endDate } }),
+    Transaction.countDocuments({ cooperativeId: coopId, timestamp_server: periodRange }),
+    Ledger.countDocuments({ cooperativeId: coopId, timestamp: periodRange }),
+    Settlement.countDocuments({
+      cooperativeId: coopId,
+      $or: [
+        { year: Number(year), month: Number(month) },
+        { periodStart: periodRange },
+      ],
+    }),
     Farmer.countDocuments({ cooperativeId: coopId, isActive: true })
   ]);
 
   const exceptions = [];
+  const ledgerInPeriod = { ...periodRange };
 
-  // Orphan MILK_CREDIT without transaction
+  // Exceptions are scoped to the reported month so historic anomalies are not
+  // presented as if they occurred during this period.
   const orphanMilkCredits = await Ledger.countDocuments({
     cooperativeId: coopId,
     type: 'MILK_CREDIT',
+    timestamp: ledgerInPeriod,
     transactionId: { $exists: false }
   });
   if (orphanMilkCredits > 0) {
@@ -36,6 +46,7 @@ const fetchAuditData = async (year, month, cooperativeId) => {
   const orphanSettlementDebits = await Ledger.countDocuments({
     cooperativeId: coopId,
     type: 'SETTLEMENT_DEBIT',
+    timestamp: ledgerInPeriod,
     settlementId: { $exists: false }
   });
   if (orphanSettlementDebits > 0) {
@@ -50,6 +61,7 @@ const fetchAuditData = async (year, month, cooperativeId) => {
   const orphanFeedDebits = await Ledger.countDocuments({
     cooperativeId: coopId,
     type: 'FEED_DEBIT',
+    timestamp: ledgerInPeriod,
     transactionId: { $exists: false }
   });
   if (orphanFeedDebits > 0) {
@@ -64,6 +76,7 @@ const fetchAuditData = async (year, month, cooperativeId) => {
   const orphanFeedCashSales = await Ledger.countDocuments({
     cooperativeId: coopId,
     type: 'FEED_CASH_SALE',
+    timestamp: ledgerInPeriod,
     transactionId: { $exists: false }
   });
   if (orphanFeedCashSales > 0) {

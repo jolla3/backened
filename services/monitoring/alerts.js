@@ -3,15 +3,20 @@ const mongoose = require('mongoose');
 const Transaction = require('../../models/transaction');
 const Farmer = require('../../models/farmer');
 const Porter = require('../../models/porter');
+const { getDateRange } = require('./helpers');
+
+const KENYA_TZ = 'Africa/Nairobi';
 
 const getAlerts = async (cooperativeId) => {
   const alerts = [];
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const todayRange = getDateRange('today');
+  const yesterdayRange = getDateRange('yesterday');
+  const today = todayRange.start;
+  const tomorrow = new Date(todayRange.end.getTime() + 1);
 
   // 1. Zone production drop
-  const yesterday = new Date(today);
-  yesterday.setDate(yesterday.getDate() - 1);
+  const yesterday = yesterdayRange.start;
+  const yesterdayEnd = tomorrow;
 
   const [todayZones, yesterdayZones] = await Promise.all([
     Transaction.aggregate([
@@ -19,7 +24,8 @@ const getAlerts = async (cooperativeId) => {
         $match: {
           cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
           type: 'milk',
-          timestamp_server: { $gte: today },
+          status: 'completed',
+          timestamp_server: { $gte: today, $lt: tomorrow },
         },
       },
       {
@@ -34,6 +40,7 @@ const getAlerts = async (cooperativeId) => {
         $match: {
           cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
           type: 'milk',
+          status: 'completed',
           timestamp_server: { $gte: yesterday, $lt: today },
         },
       },
@@ -66,12 +73,12 @@ const getAlerts = async (cooperativeId) => {
   });
 
   // 2. Farmer inactivity (5 days)
-  const fiveDaysAgo = new Date(today);
-  fiveDaysAgo.setDate(fiveDaysAgo.getDate() - 5);
+  const fiveDaysAgo = new Date(today.getTime() - 5 * 24 * 60 * 60 * 1000);
 
   const activeFarmers = await Transaction.distinct('farmer_id', {
     cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
     type: 'milk',
+    status: 'completed',
     timestamp_server: { $gte: fiveDaysAgo },
   });
 
@@ -96,7 +103,8 @@ const getAlerts = async (cooperativeId) => {
       $match: {
         cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
         type: 'milk',
-        timestamp_server: { $gte: today },
+        status: 'completed',
+        timestamp_server: { $gte: today, $lt: tomorrow },
       },
     },
     {
@@ -135,8 +143,11 @@ const getAlerts = async (cooperativeId) => {
         $match: {
           cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
           type: 'milk',
-          timestamp_server: { $gte: today },
-          $expr: { $lt: [{ $hour: '$timestamp_server' }, 12] },
+          status: 'completed',
+          timestamp_server: { $gte: today, $lt: tomorrow },
+          $expr: {
+            $lt: [{ $hour: { date: '$timestamp_server', timezone: KENYA_TZ } }, 12],
+          },
         },
       },
       { $group: { _id: null, litres: { $sum: '$litres' } } },
@@ -146,8 +157,11 @@ const getAlerts = async (cooperativeId) => {
         $match: {
           cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
           type: 'milk',
-          timestamp_server: { $gte: today },
-          $expr: { $gte: [{ $hour: '$timestamp_server' }, 12] },
+          status: 'completed',
+          timestamp_server: { $gte: today, $lt: tomorrow },
+          $expr: {
+            $gte: [{ $hour: { date: '$timestamp_server', timezone: KENYA_TZ } }, 12],
+          },
         },
       },
       { $group: { _id: null, litres: { $sum: '$litres' } } },

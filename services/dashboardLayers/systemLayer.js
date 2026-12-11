@@ -49,7 +49,9 @@ const getSystemOverview = async (cooperativeId) => {
     // ── Device online status (system time) ──────────────────
     const devicesOnline = await Device.countDocuments({
       cooperativeId: cooperative._id,
-      last_seen: { $gte: new Date(Date.now() - 24 * 3600000) }
+      approved: true,
+      revoked: false,
+      last_seen: { $gte: new Date(Date.now() - 24 * 3600000) },
     });
 
     // ── Failed transactions today (Kenya calendar day) ─────
@@ -60,26 +62,16 @@ const getSystemOverview = async (cooperativeId) => {
       status: 'failed',
     });
 
-    const successRate = todayMetrics.transactionsToday > 0
-      ? ((todayMetrics.transactionsToday - failedTransactionsToday) / todayMetrics.transactionsToday) * 100
-      : 100;
+    // Success rate needs attempts as the denominator; returning 100% for a
+    // day with no transactions hides that there is no signal at all.
+    const attemptsToday = todayMetrics.transactionsToday + failedTransactionsToday;
+    const successRate = attemptsToday > 0
+      ? (todayMetrics.transactionsToday / attemptsToday) * 100
+      : null;
 
-    // ── Milk quality (rejection rate for today's business date) ──
-    const rejectedMilk = await Transaction.aggregate([
-      {
-        $match: {
-          type: 'milk',
-          cooperativeId: cooperative._id,
-          collectionDate: todayStr,
-          status: 'rejected'
-        }
-      },
-      { $group: { _id: null, totalLitres: { $sum: '$litres' } } }
-    ]);
-    const rejectedLitres = rejectedMilk[0]?.totalLitres || 0;
-    const milkQuality = todayMetrics.milkToday.litres > 0
-      ? (rejectedLitres / todayMetrics.milkToday.litres) * 100
-      : 0;
+    // The Transaction enum has no `rejected` status; quality rejection is not
+    // represented by this model, so do not invent a rate from it.
+    const milkQuality = null;
 
     // ── Health score ──────────────────────────────────────────
     const healthScore = calculateHealthScore({
@@ -128,8 +120,8 @@ const getSystemOverview = async (cooperativeId) => {
       }
     };
   } catch (error) {
-    logger.error('System overview failed', { error: error.message, coopId });
-    return getDefaultSystemOverview();
+    logger.error('System overview failed', { error: error.message, cooperativeId });
+    return { ...getDefaultSystemOverview(), degraded: true, layerError: error.message };
   }
 };
 
@@ -153,6 +145,7 @@ const getTodayMetrics = async (cooperativeId, dateStr) => {
     // Total transactions on this business date (milk + feed)
     Transaction.countDocuments({
       cooperativeId,
+      status: 'completed',
       collectionDate: dateStr
     }),
     // Milk aggregation
@@ -160,6 +153,7 @@ const getTodayMetrics = async (cooperativeId, dateStr) => {
       {
         $match: {
           type: 'milk',
+          status: 'completed',
           cooperativeId,
           collectionDate: dateStr
         }
@@ -177,6 +171,7 @@ const getTodayMetrics = async (cooperativeId, dateStr) => {
       {
         $match: {
           type: 'feed',
+          status: 'completed',
           cooperativeId,
           collectionDate: dateStr
         }
@@ -248,8 +243,8 @@ const calculateHealthScore = ({
   else if (totalTransactions < 10) score -= 10;
   else if (totalTransactions < 50) score -= 5;
 
-  if (successRate < 80) score -= 20;
-  else if (successRate < 95) score -= 10;
+  if (successRate !== null && successRate < 80) score -= 20;
+  else if (successRate !== null && successRate < 95) score -= 10;
 
   if (lowStock > 5) score -= 15;
   else if (lowStock > 0) score -= Math.min(15, lowStock * 2);
@@ -260,9 +255,6 @@ const calculateHealthScore = ({
 
   if (totalFarmers === 0) score -= 10;
   else if (totalFarmers < 5) score -= 5;
-
-  if (milkQuality > 10) score -= 10;
-  else if (milkQuality > 5) score -= 5;
 
   if (yesterdayTransactions > 0 && totalTransactions < yesterdayTransactions * 0.5) {
     score -= 10;
@@ -295,12 +287,8 @@ const getSystemIssues = ({
     issues.push(`${Math.round((devicesOnline/totalDevices)*100)}% of devices are online`);
   }
 
-  if (successRate < 95) {
+  if (successRate !== null && successRate < 95) {
     issues.push(`Transaction success rate is ${successRate.toFixed(1)}%`);
-  }
-
-  if (milkQuality > 5) {
-    issues.push(`Milk rejection rate is ${milkQuality.toFixed(1)}%`);
   }
 
   if (todayTransactions === 0 && yesterdayTransactions > 0) {

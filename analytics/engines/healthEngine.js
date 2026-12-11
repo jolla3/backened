@@ -62,18 +62,22 @@ const computeHealth = (financial, operations, farmer, inventory, forecast, cashP
 
   financeScore = Math.max(0, Math.min(100, financeScore));
 
-  // ─── Cash (10%) ─────────────────────────────────────────────────
-  let cashScore = 100;
+  // ─── Cash (10%, only when the cooperative tracks cash) ─────────
+  let cashScore = null;
   const cashReasons = [];
   if (!cashPosition?.cashTracked) {
-    cashScore = 0;
+    // Not a zero score: the capability is not configured, so it must not drag
+    // the overall health down. The weight is redistributed below.
     cashReasons.push('Cash not tracked');
-  } else if (cashPosition.shortfall && cashPosition.shortfall > 0) {
-    const shortfallRatio = Math.min(1, cashPosition.shortfall / cashPosition.expectedCashNeeded);
-    cashScore = Math.max(0, 100 - Math.round(shortfallRatio * 50));
-    cashReasons.push(`Cash shortfall of ${cashPosition.shortfall}`);
+  } else {
+    cashScore = 100;
+    if (cashPosition.shortfall && cashPosition.shortfall > 0) {
+      const shortfallRatio = Math.min(1, cashPosition.shortfall / cashPosition.expectedCashNeeded);
+      cashScore = Math.max(0, 100 - Math.round(shortfallRatio * 50));
+      cashReasons.push(`Cash shortfall of ${cashPosition.shortfall}`);
+    }
+    cashScore = Math.max(0, Math.min(100, cashScore));
   }
-  cashScore = Math.max(0, Math.min(100, cashScore));
 
   // ─── Operations (20%) ───────────────────────────────────────────
   let operationsScore = 100;
@@ -135,12 +139,13 @@ const computeHealth = (financial, operations, farmer, inventory, forecast, cashP
 
   farmerScore = Math.max(0, Math.min(100, farmerScore));
 
-  // ─── Inventory (10%) ────────────────────────────────────────────
-  let inventoryScore = 100;
+  // ─── Inventory (10%, only when inventory is configured) ────────
+  let inventoryScore = null;
   const invReasons = [];
 
   const inventoryItems = inventory?.items || [];
   if (inventoryItems.length > 0) {
+    inventoryScore = 100;
     const outOfStock = inventory?.summary?.outOfStock || 0;
     const lowStock = inventory?.summary?.lowStock || 0;
     if (outOfStock > 0) {
@@ -151,21 +156,24 @@ const computeHealth = (financial, operations, farmer, inventory, forecast, cashP
       inventoryScore -= 10;
       invReasons.push(`${lowStock} products low stock`);
     }
+    inventoryScore = Math.max(0, Math.min(100, inventoryScore));
   } else {
-    inventoryScore = 50;
     invReasons.push('No inventory records');
   }
 
-  inventoryScore = Math.max(0, Math.min(100, inventoryScore));
+  // ─── Overall Health Score (weighted, optional components excluded) ─
+  const components = [
+    { key: 'production', score: productionScore, weight: 20 },
+    { key: 'finance', score: financeScore, weight: 20 },
+    { key: 'cash', score: cashScore, weight: 10 },
+    { key: 'operations', score: operationsScore, weight: 20 },
+    { key: 'farmers', score: farmerScore, weight: 20 },
+    { key: 'inventory', score: inventoryScore, weight: 10 },
+  ].filter((c) => c.score !== null);
 
-  // ─── Overall Health Score (weighted) ──────────────────────────
+  const totalWeight = components.reduce((sum, c) => sum + c.weight, 0) || 1;
   const overallScore = Math.round(
-    (productionScore * 0.20) +
-    (financeScore * 0.20) +
-    (cashScore * 0.10) +
-    (operationsScore * 0.20) +
-    (farmerScore * 0.20) +
-    (inventoryScore * 0.10)
+    components.reduce((sum, c) => sum + c.score * c.weight, 0) / totalWeight
   );
 
   let status = 'Good';
@@ -190,10 +198,14 @@ const computeHealth = (financial, operations, farmer, inventory, forecast, cashP
     components: {
       production: { score: productionScore, weight: 20, reasons: productionReasons },
       finance: { score: financeScore, weight: 20, reasons: financeReasons },
-      cash: { score: cashScore, weight: 10, reasons: cashReasons },
+      cash: { score: cashScore, weight: cashScore === null ? 0 : 10, reasons: cashReasons },
       operations: { score: operationsScore, weight: 20, reasons: opsReasons },
       farmers: { score: farmerScore, weight: 20, reasons: farmerReasons },
-      inventory: { score: inventoryScore, weight: 10, reasons: invReasons },
+      inventory: {
+        score: inventoryScore,
+        weight: inventoryScore === null ? 0 : 10,
+        reasons: invReasons,
+      },
     },
   };
 

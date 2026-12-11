@@ -2,19 +2,18 @@
 const mongoose = require('mongoose');
 const Transaction = require('../../models/transaction');
 const Farmer = require('../../models/farmer');
+const { getDateRange } = require('./helpers');
 
 /**
  * Get daily farmer deliveries with morning/afternoon split
  */
 const getDailyFarmers = async (cooperativeId, date) => {
-  const start = new Date(date);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(date);
-  end.setHours(23, 59, 59, 999);
+  const { start, end } = getDateRange('today', date);
 
   const match = {
     cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
     type: 'milk',
+    status: 'completed',
     timestamp_server: { $gte: start, $lte: end },
   };
 
@@ -25,12 +24,12 @@ const getDailyFarmers = async (cooperativeId, date) => {
         _id: '$farmer_id',
         morningLitres: {
           $sum: {
-            $cond: [{ $lt: [{ $hour: '$timestamp_server' }, 12] }, '$litres', 0],
+            $cond: [{ $lt: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] }, '$litres', 0],
           },
         },
         afternoonLitres: {
           $sum: {
-            $cond: [{ $gte: [{ $hour: '$timestamp_server' }, 12] }, '$litres', 0],
+            $cond: [{ $gte: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] }, '$litres', 0],
           },
         },
         totalLitres: { $sum: '$litres' },
@@ -38,12 +37,12 @@ const getDailyFarmers = async (cooperativeId, date) => {
         transactions: { $sum: 1 },
         morningTransactions: {
           $sum: {
-            $cond: [{ $lt: [{ $hour: '$timestamp_server' }, 12] }, 1, 0],
+            $cond: [{ $lt: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] }, 1, 0],
           },
         },
         afternoonTransactions: {
           $sum: {
-            $cond: [{ $gte: [{ $hour: '$timestamp_server' }, 12] }, 1, 0],
+            $cond: [{ $gte: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] }, 1, 0],
           },
         },
       },
@@ -82,14 +81,12 @@ const getDailyFarmers = async (cooperativeId, date) => {
  * Get daily inventory transactions (all categories)
  */
 const getDailyInventory = async (cooperativeId, date) => {
-  const start = new Date(date);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(date);
-  end.setHours(23, 59, 59, 999);
+  const { start, end } = getDateRange('today', date);
 
   const match = {
     cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
     type: 'feed',
+    status: 'completed',
     timestamp_server: { $gte: start, $lte: end },
   };
 
@@ -126,16 +123,14 @@ const getDailyInventory = async (cooperativeId, date) => {
  * Get farmer performance history (milk trend)
  */
 const getFarmerPerformance = async (cooperativeId, farmerId, days = 30) => {
-  const end = new Date();
-  end.setHours(23, 59, 59, 999);
-  const start = new Date(end);
-  start.setDate(start.getDate() - days);
-  start.setHours(0, 0, 0, 0);
+  const { end } = getDateRange('today');
+  const start = new Date(end.getTime() - Math.max(1, Number(days) || 30) * 24 * 60 * 60 * 1000);
 
   const match = {
     cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
     farmer_id: new mongoose.Types.ObjectId(farmerId),
     type: 'milk',
+    status: 'completed',
     timestamp_server: { $gte: start, $lte: end },
   };
 
@@ -143,18 +138,18 @@ const getFarmerPerformance = async (cooperativeId, farmerId, days = 30) => {
     { $match: match },
     {
       $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+        _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
         litres: { $sum: '$litres' },
         payout: { $sum: '$payout' },
         transactions: { $sum: 1 },
         morning: {
           $sum: {
-            $cond: [{ $lt: [{ $hour: '$timestamp_server' }, 12] }, '$litres', 0],
+            $cond: [{ $lt: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] }, '$litres', 0],
           },
         },
         afternoon: {
           $sum: {
-            $cond: [{ $gte: [{ $hour: '$timestamp_server' }, 12] }, '$litres', 0],
+            $cond: [{ $gte: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] }, '$litres', 0],
           },
         },
       },
@@ -176,7 +171,7 @@ const getFarmerPerformance = async (cooperativeId, farmerId, days = 30) => {
     { $match: feedMatch },
     {
       $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+        _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
         quantity: { $sum: '$quantity' },
         cost: { $sum: '$cost' },
       },
@@ -196,15 +191,13 @@ const getFarmerPerformance = async (cooperativeId, farmerId, days = 30) => {
  * Get farmer purchases for a specific date (all inventory categories)
  */
 const getFarmerPurchases = async (cooperativeId, farmerId, date) => {
-  const start = new Date(date);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(date);
-  end.setHours(23, 59, 59, 999);
+  const { start, end } = getDateRange('today', date);
 
   const match = {
     cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
     farmer_id: new mongoose.Types.ObjectId(farmerId),
     type: 'feed',
+    status: 'completed',
     timestamp_server: { $gte: start, $lte: end },
   };
 

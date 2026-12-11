@@ -316,6 +316,79 @@ const exportData = async (req, res) => {
   }
 };
 
+/**
+ * GET /monitoring/runtime
+ * Backend operations health (separate from cooperative KPI metrics).
+ */
+const getRuntimeHealth = async (req, res) => {
+  try {
+    const runtimeHealthService = require('../services/runtimeHealthService');
+    const data = await runtimeHealthService.getRuntimeHealth(req.user.cooperativeId);
+    res.json({ success: true, data });
+  } catch (error) {
+    logger.error('Runtime health error', {
+      error: error.message,
+      cooperativeId: req.user.cooperativeId,
+    });
+    res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * POST /monitoring/tasks/generate
+ */
+const generateTasks = async (req, res) => {
+  try {
+    const taskService = require('../services/taskService');
+    const data = await taskService.generateTasks(req.user.cooperativeId, req.user.id);
+    res.json({ success: true, data });
+  } catch (error) {
+    logger.error('Generate tasks error', {
+      error: error.message,
+      cooperativeId: req.user.cooperativeId,
+    });
+    res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * POST /monitoring/tasks/:id/complete
+ */
+const completeTask = async (req, res) => {
+  try {
+    const taskService = require('../services/taskService');
+    const data = await taskService.completeTask(req.params.id, req.user.cooperativeId);
+    res.json({ success: true, data });
+  } catch (error) {
+    const status = error.message === 'Task not found' ? 404 : 500;
+    logger.error('Complete task error', {
+      error: error.message,
+      cooperativeId: req.user.cooperativeId,
+      taskId: req.params.id,
+    });
+    res.status(status).json({ success: false, error: error.message });
+  }
+};
+
+/**
+ * POST /monitoring/tasks/:id/escalate
+ */
+const escalateTask = async (req, res) => {
+  try {
+    const taskService = require('../services/taskService');
+    const data = await taskService.escalateTask(req.params.id, req.user.cooperativeId);
+    res.json({ success: true, data });
+  } catch (error) {
+    const status = error.message === 'Task not found' ? 404 : 500;
+    logger.error('Escalate task error', {
+      error: error.message,
+      cooperativeId: req.user.cooperativeId,
+      taskId: req.params.id,
+    });
+    res.status(status).json({ success: false, error: error.message });
+  }
+};
+
 module.exports = {
   getDashboard,
   getGraphs,
@@ -331,4 +404,8 @@ module.exports = {
   getForecast,
   getAlerts,
   exportData,
+  getRuntimeHealth,
+  generateTasks,
+  completeTask,
+  escalateTask,
 };

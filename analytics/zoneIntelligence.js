@@ -13,9 +13,16 @@ const getZoneIntelligence = async (cooperativeId) => {
     const last7DaysStart = new Date(todayStart);
     last7DaysStart.setDate(last7DaysStart.getDate() - 7);
 
-    // Aggregation to get zone performance
+    // Aggregation to get zone performance. Use the collection zone recorded on
+    // the transaction; fall back to the farmer's recorded zone/branch.
     const zones = await Transaction.aggregate([
-      { $match: { type: 'milk', cooperativeId: cooperative._id } },
+      {
+        $match: {
+          type: 'milk',
+          status: 'completed',
+          cooperativeId: cooperative._id,
+        },
+      },
       { 
         $lookup: {
           from: 'farmers',
@@ -27,7 +34,12 @@ const getZoneIntelligence = async (cooperativeId) => {
       { $unwind: { path: '$farmer', preserveNullAndEmptyArrays: true } },
       {
         $group: {
-          _id: { $ifNull: ['$farmer.branch_id', 'main'] },
+          _id: {
+            $ifNull: [
+              '$zone',
+              { $ifNull: ['$farmer.zoneName', { $ifNull: ['$farmer.branch_id', 'main'] }] },
+            ],
+          },
           totalLitres: { $sum: '$litres' },
           totalPayout: { $sum: '$payout' },
           transactionCount: { $sum: 1 },

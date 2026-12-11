@@ -81,7 +81,7 @@ const getInventory = async (cooperativeId) => {
     };
   } catch (error) {
     logger.error('Inventory layer failed', { error: error.message, coopId: cooperativeId });
-    return getDefaultInventory();
+    return { ...getDefaultInventory(), degraded: true, layerError: error.message };
   }
 };
 

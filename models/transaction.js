@@ -152,6 +152,11 @@ transactionSchema.index({
 });
 transactionSchema.index({ cooperativeId: 1, createdBy: 1, timestamp_server: -1 });
 transactionSchema.index({ cooperativeId: 1, purchaseId: 1 });
+// Reporting/analytics: completed business rows by type and Nairobi business date.
+transactionSchema.index({ cooperativeId: 1, type: 1, status: 1, timestamp_server: -1 });
+transactionSchema.index({ cooperativeId: 1, type: 1, status: 1, collectionDate: 1 });
+transactionSchema.index({ cooperativeId: 1, type: 1, status: 1, zone: 1, timestamp_server: -1 });
+transactionSchema.index({ device_id: 1, timestamp_server: -1 });
 transactionSchema.index(
   { cooperativeId: 1, idempotency_key: 1 },
   {

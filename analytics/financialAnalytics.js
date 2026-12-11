@@ -24,28 +24,28 @@ const getFinancialIntelligence = async (cooperativeId) => {
 
   // Milk litres (month)
   const milkLitresAgg = await Transaction.aggregate([
-    { $match: { type: 'milk', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfMonth } } },
+    { $match: { type: 'milk', status: 'completed', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfMonth } } },
     { $group: { _id: null, totalLitres: { $sum: '$litres' } } }
   ]);
   const milkLitres = milkLitresAgg[0]?.totalLitres || 0;
 
   // Feed quantity (month)
   const feedQuantityAgg = await Transaction.aggregate([
-    { $match: { type: 'feed', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfMonth } } },
+    { $match: { type: 'feed', status: 'completed', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfMonth } } },
     { $group: { _id: null, totalQuantity: { $sum: '$quantity' } } }
   ]);
   const feedQuantity = feedQuantityAgg[0]?.totalQuantity || 0;
 
   // Feed revenue (month)
   const feedRevenueAgg = await Transaction.aggregate([
-    { $match: { type: 'feed', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfMonth } } },
+    { $match: { type: 'feed', status: 'completed', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfMonth } } },
     { $group: { _id: null, totalRevenue: { $sum: '$cost' } } }
   ]);
   const feedRevenue = feedRevenueAgg[0]?.totalRevenue || 0;
 
   // Feed revenue split by paymentMethod
   const feedByPayment = await Transaction.aggregate([
-    { $match: { type: 'feed', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfMonth } } },
+    { $match: { type: 'feed', status: 'completed', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfMonth } } },
     { $group: { _id: '$paymentMethod', total: { $sum: '$cost' } } }
   ]);
   const feedRevenueCash = feedByPayment.find(f => f._id === 'cash')?.total || 0;
@@ -60,7 +60,7 @@ const getFinancialIntelligence = async (cooperativeId) => {
 
   // Today's milk payout (operational)
   const todayStats = await Transaction.aggregate([
-    { $match: { type: 'milk', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfToday } } },
+    { $match: { type: 'milk', status: 'completed', cooperativeId: cooperative._id, timestamp_server: { $gte: startOfToday } } },
     { $group: { _id: null, totalPayout: { $sum: '$payout' }, totalLitres: { $sum: '$litres' } } }
   ]);
   const todayMilkPayout = todayStats[0]?.totalPayout || 0;

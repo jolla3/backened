@@ -67,7 +67,7 @@ const getFarmerDetails = async (cooperativeId, farmerId, range) => {
         lastDelivery: { $max: '$timestamp_server' },
         sessions: {
           $push: {
-            session: { $cond: [{ $lt: [{ $hour: '$timestamp_server' }, 12] }, 'morning', 'afternoon'] },
+            session: { $cond: [{ $lt: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] }, 'morning', 'afternoon'] },
             litres: '$litres',
           },
         },
