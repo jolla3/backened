@@ -1,10 +1,13 @@
 const logger = require('../utils/logger');
 const smsService = require('./smsService');
 const Farmer = require('../models/farmer');
+const Transaction = require('../models/transaction');
 const { normalizePhone } = require('../utils/phoneUtils');
+const { getKenyaDateString } = require('../utils/dateUtils');
 
 // Hard limit for SMS length (GSM-7)
 const MAX_SMS_LENGTH = 160;
+const BROADCAST_AUDIENCES = new Set(['all', 'milk_deliverers_this_month']);
 
 /**
  * Generic SMS queue – used for manual / custom notifications to a single recipient.
@@ -75,25 +78,53 @@ const sendBroadcast = async ({
   adminId,
   type = 'broadcast',
   metadata = {},
+  audience = 'all',
 }) => {
   if (!message) throw new Error('Message is required');
   if (!cooperativeId) throw new Error('Cooperative ID is required');
   if (!adminId) throw new Error('Admin ID is required');
+  if (!BROADCAST_AUDIENCES.has(audience)) {
+    throw new Error('Invalid broadcast audience');
+  }
 
-  // Build query for farmers
+  // Resolve milk-delivery eligibility from persisted transactions, never browser cache.
   const query = {
     cooperativeId,
     isActive: true,
-    phone: { $ne: null, $ne: '' },
+    phone: { $exists: true, $nin: [null, ''] },
   };
+
+  let businessDate = null;
+  if (audience === 'milk_deliverers_this_month') {
+    businessDate = getKenyaDateString();
+    const monthStart = `${businessDate.slice(0, 7)}-01`;
+    const milkFarmerIds = await Transaction.distinct('farmer_id', {
+      cooperativeId,
+      type: 'milk',
+      status: 'completed',
+      collectionDate: { $gte: monthStart, $lte: businessDate },
+      farmer_id: { $ne: null },
+    });
+    query._id = { $in: milkFarmerIds };
+  }
+
+  // Preserve optional explicit farmer selection by intersecting it with the audience.
   if (farmerIds && Array.isArray(farmerIds) && farmerIds.length > 0) {
-    query._id = { $in: farmerIds };
+    if (query._id) {
+      const selectedIds = new Set(farmerIds.map((id) => String(id)));
+      query._id.$in = query._id.$in.filter((id) => selectedIds.has(String(id)));
+    } else {
+      query._id = { $in: farmerIds };
+    }
   }
 
   const farmers = await Farmer.find(query).select('_id phone name').lean();
 
   if (farmers.length === 0) {
-    throw new Error('No active farmers with phone numbers found');
+    const audienceDescription = audience === 'milk_deliverers_this_month'
+      ? 'active milk-delivering farmers this month'
+      : 'active farmers';
+    throw new Error(`No ${audienceDescription} with phone numbers found`);
   }
 
   // Queue SMS for each farmer
@@ -115,6 +146,8 @@ const sendBroadcast = async ({
           metadata: {
             ...metadata,
             broadcast: true,
+            broadcastAudience: audience,
+            ...(businessDate ? { collectionMonth: businessDate.slice(0, 7) } : {}),
           },
         },
       });
@@ -134,6 +167,7 @@ const sendBroadcast = async ({
   logger.info('Broadcast SMS completed', {
     cooperativeId,
     adminId,
+    audience,
     total: farmers.length,
     queued,
     failed,
