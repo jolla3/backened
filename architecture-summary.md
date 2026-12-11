@@ -82,3 +82,9 @@ One backend application/release runs on multiple independently running API insta
 Follow the migration runbook and test matrix. No production cutover until two independent API processes pass the tests, gateway authorization is safe across nodes, exactly one SMS worker owns delivery, Redis failure/recovery is observable, and rollback is rehearsed.
 
 **Scope boundary:** Render currently hosts the existing backend. Its managed routing is not the project load balancer. The exact placement of the project load balancer and API instances remains a deployment choice. This documentation-only update does not change application code or production infrastructure.
+
+
+## Notification result contract
+
+- Broadcast details are readable recipient records: farmer name, optional farmer code, phone and per-recipient queue status. Do not return/render MongoDB ObjectIds in the admin-facing `details` list.
+- `queued` means accepted into the SMS queue, not delivered to the handset. Keep total/queued/failed counts aligned with per-recipient statuses.

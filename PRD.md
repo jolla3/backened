@@ -149,3 +149,8 @@ The infrastructure slice is ready for implementation review when all of the foll
 ## 9. Definition of done
 
 The architecture documents agree, all existing API clients (including POS) retain their current contracts through the load balancer, Socket.IO authentication and event audiences are verified, two-instance and failure tests pass, gateway authorization remains fresh across instances, exactly one SMS worker owns delivery, the provider rate limit is proven under concurrency, and rollback is rehearsed. The Android app is not modified or rebuilt.
+
+
+## Broadcast SMS recipient-level results
+
+A cooperative administrator must be able to inspect the recipients selected for a broadcast without seeing internal database identifiers. The broadcast result must identify each recipient using the farmer name, farmer code when available, and phone number, and report whether that recipient was queued or failed. The overall result must keep total, queued, and failed counts consistent with the per-recipient entries. A queued SMS is not proof of provider delivery; the interface and API must not label queue acceptance as sent or delivered. Raw MongoDB ObjectIds must not be included in the admin-facing recipient details.

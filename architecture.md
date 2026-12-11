@@ -265,3 +265,8 @@ The implementation must explicitly close Socket.IO and Redis resources. Closing 
 - [Redis Pub/Sub delivery semantics](https://redis.io/docs/latest/develop/interact/pubsub/)
 
 These references describe product behaviour. The repository links in section 2 remain the evidence for the current implementation.
+
+
+## Broadcast SMS result contract
+
+`notificationService.sendBroadcast` already resolves farmer records before queueing. Preserve that authoritative backend lookup and return a human-readable result entry per resolved recipient: `name`, optional `farmerCode`, `phone`, and `status` (`queued` or `failed`), with a safe failure reason where one exists. Keep raw farmer ObjectIds and database internals out of the response `details` array. `total`, `queued`, and `failed` must reconcile with the returned entries. The queue result describes acceptance into the SMS queue only, not provider delivery; UI labels must retain that distinction. This is an API response correction, not a persistent schema or worker change.
