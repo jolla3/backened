@@ -118,7 +118,7 @@ const sendBroadcast = async ({
     }
   }
 
-  const farmers = await Farmer.find(query).select('_id phone name').lean();
+  const farmers = await Farmer.find(query).select('_id phone name farmer_code').lean();
 
   if (farmers.length === 0) {
     const audienceDescription = audience === 'milk_deliverers_this_month'
@@ -151,7 +151,13 @@ const sendBroadcast = async ({
           },
         },
       });
-      results.push({ farmerId: farmer._id, jobId: result.jobId, queued: result.queued });
+      results.push({
+        name: farmer.name || 'Unnamed farmer',
+        farmerCode: farmer.farmer_code || null,
+        phone: farmer.phone,
+        status: result.queued ? 'queued' : 'failed',
+        ...(!result.queued ? { error: result.error || 'SMS was not accepted into the queue' } : {}),
+      });
       if (result.queued) queued++;
       else failed++;
     } catch (err) {
@@ -160,7 +166,13 @@ const sendBroadcast = async ({
         error: err.message,
       });
       failed++;
-      results.push({ farmerId: farmer._id, error: err.message });
+      results.push({
+        name: farmer.name || 'Unnamed farmer',
+        farmerCode: farmer.farmer_code || null,
+        phone: farmer.phone,
+        status: 'failed',
+        error: err.message,
+      });
     }
   }
 
