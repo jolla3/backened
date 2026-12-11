@@ -213,6 +213,14 @@ When enabled:
 - protect gateway tokens and delivery metadata;
 - avoid blind retry when provider outcome is unknown.
 
+### Broadcast SMS audience selection
+
+Administrator broadcast SMS supports two cooperative-scoped audiences:
+- `all`: all active farmers with a non-empty phone number, preserving the existing broadcast behavior.
+- `milk_deliverers_this_month`: active farmers with a non-empty phone number and at least one completed milk transaction in the current `Africa/Nairobi` calendar month, from its first day through the current Nairobi business date (inclusive).
+
+The backend resolves the audience from persisted `Transaction` records, deduplicates by farmer ID, and excludes pending/failed transactions. Each qualifying farmer receives at most one broadcast job. The frontend selection is not an authorization or recipient source. Omitting `audience` remains backward-compatible and means `all`. Existing SMS queue, idempotency, provider and delivery semantics do not change.
+
 ## 5. Cross-cutting invariants
 
 1. **Tenant boundary:** every read/write is scoped to `cooperativeId` unless explicitly platform-level.

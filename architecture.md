@@ -269,6 +269,10 @@ Offline/device synchronisation is an existing Android-facing workflow and its cl
 
 The business transaction writes an OutboundSms/outbox record inside the same MongoDB transaction. A dedicated worker claims only committed jobs, observes cooperative feature settings, and records provider response. Unknown delivery state is not blindly retried without provider reconciliation. Gateway routing is only available where enabled and provisioned.
 
+### 6.6 Administrator broadcast audience resolution
+
+`POST /api/notifications/broadcast` accepts an optional `audience` value: `all` or `milk_deliverers_this_month`. Missing values default to `all` for existing callers. For the milk-deliverer audience, the notification service obtains distinct `farmer_id` values from the current cooperative's completed `type: 'milk'` transactions whose `collectionDate` falls from the first day of the current `Africa/Nairobi` calendar month through today's Nairobi business date. It then resolves active farmer records with non-empty phone numbers and queues one job per farmer through the existing SMS queue path. Pending and failed transactions never qualify. The service, not the browser cache, is authoritative for recipient selection.
+
 ## 7. Analytics and dashboard architecture
 
 ### 7.1 One metric dictionary
