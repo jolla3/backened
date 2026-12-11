@@ -74,7 +74,7 @@ const broadcastSMS = async (req, res) => {
       });
     }
 
-    const { message, farmerIds, type, metadata } = req.body;
+    const { message, farmerIds, type, metadata, audience = 'all' } = req.body;
 
     if (!message) {
       return res.status(400).json({
@@ -87,6 +87,7 @@ const broadcastSMS = async (req, res) => {
       message,
       cooperativeId,
       farmerIds: farmerIds || null,
+      audience,
       adminId: userId,
       type: type || 'broadcast',
       metadata: metadata || {},
