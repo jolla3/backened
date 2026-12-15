@@ -1,7 +1,28 @@
 const User = require('../models/user');
+const AuditLog = require('../models/auditLog');
 const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
 const logger = require('../utils/logger');
+
+const writeAudit = async (action, actor, targetUserId, cooperativeId, before, after) => {
+  try {
+    await AuditLog.create({
+      userId: targetUserId || null,
+      action,
+      metadata: {
+        actorId: actor?.id || null,
+        cooperativeId: cooperativeId || null,
+        before: before || null,
+        after: after || null,
+        correlationId: actor?.correlationId || null,
+      },
+      timestamp: new Date(),
+    });
+  } catch (error) {
+    // Auditing must never break the underlying operation.
+    logger.warn('Audit write failed', { action, error: error.message });
+  }
+};
 
 // ─── Helpers ──────────────────────────────────────────────
 const validateEmail = (email) => {
@@ -36,6 +57,15 @@ const createUser = async (data, cooperativeId, createdBy) => {
   });
 
   await user.save();
+
+  await writeAudit(
+    'USER_CREATED',
+    createdBy,
+    user._id,
+    cooperativeId,
+    null,
+    { name: user.name, email: user.email, role: user.role, isActive: user.isActive }
+  );
 
   // Audit log
   logger.info('User created', {
@@ -149,12 +179,30 @@ const updateUser = async (userId, updates, cooperativeId, requestingUser) => {
   if (role !== undefined) updateFields.role = role;
   if (isActive !== undefined) updateFields.isActive = isActive;
 
+  const before = {
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    isActive: user.isActive
+  };
+
   // If deactivating self, block (controller will handle)
   const updated = await User.findByIdAndUpdate(
     userId,
-    { $set: updateFields },
+    {
+      $set: updateFields,
+      // A role change invalidates previously issued tokens.
+      ...(role !== undefined && role !== user.role ? { $inc: { tokenVersion: 1 } } : {})
+    },
     { new: true, runValidators: true }
   ).select('-password -__v');
+
+  await writeAudit('USER_UPDATED', requestingUser, userId, cooperativeId, before, {
+    name: updated.name,
+    email: updated.email,
+    role: updated.role,
+    isActive: updated.isActive
+  });
 
   logger.info('User updated', {
     userId,
@@ -193,7 +241,11 @@ const deactivateUser = async (userId, cooperativeId, requestingUser) => {
   // Soft delete: set isActive=false, optionally deletedAt
   user.isActive = false;
   user.deletedAt = new Date(); // add field to schema if needed
+  user.tokenVersion = (user.tokenVersion || 0) + 1;
   await user.save();
+
+  await writeAudit('USER_DEACTIVATED', requestingUser, userId, cooperativeId,
+    { isActive: true }, { isActive: false });
 
   logger.info('User deactivated', {
     userId,
@@ -213,6 +265,9 @@ const activateUser = async (userId, cooperativeId, requestingUser) => {
   user.isActive = true;
   user.deletedAt = null;
   await user.save();
+
+  await writeAudit('USER_ACTIVATED', requestingUser, userId, cooperativeId,
+    { isActive: false }, { isActive: true });
 
   logger.info('User activated', {
     userId,
@@ -235,7 +290,11 @@ const resetPassword = async (userId, newPassword, cooperativeId, requestingUser)
   }
 
   user.password = await bcrypt.hash(newPassword, 10);
+  user.tokenVersion = (user.tokenVersion || 0) + 1;
   await user.save();
+
+  await writeAudit('USER_PASSWORD_RESET', requestingUser, userId, cooperativeId,
+    null, { passwordReset: true });
 
   logger.info('Password reset', {
     userId,
@@ -263,7 +322,11 @@ const changeOwnPassword = async (userId, oldPassword, newPassword) => {
   }
 
   user.password = await bcrypt.hash(newPassword, 10);
+  user.tokenVersion = (user.tokenVersion || 0) + 1;
   await user.save();
+
+  await writeAudit('USER_PASSWORD_CHANGED', { id: userId }, userId, user.cooperativeId,
+    null, { passwordChanged: true });
 
   logger.info('Password changed', { userId });
 

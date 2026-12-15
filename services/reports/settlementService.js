@@ -24,6 +24,18 @@ const fetchSettlementData = async (year, month, cooperativeId) => {
 const buildSettlement = (data) => {
   const { settlements } = data;
 
+  const open = settlements.filter((s) => OPEN_STATUSES.includes(s.status));
+  const settled = settlements.filter((s) => SETTLED_STATUSES.includes(s.status));
+  const mismatch = settlements.filter((s) => s.status === 'MISMATCH');
+
+  const payableOf = (s) =>
+    Number(
+      s.amountPayable ??
+        s.payableToFarmer ??
+        s.totalPayable ??
+        0
+    ) || 0;
+
   const sumField = (rows, ...keys) =>
     rows.reduce((sum, s) => {
       for (const k of keys) {
@@ -32,21 +44,21 @@ const buildSettlement = (data) => {
       return sum;
     }, 0);
 
-  const open = settlements.filter((s) => OPEN_STATUSES.includes(s.status));
-  const settled = settlements.filter((s) => SETTLED_STATUSES.includes(s.status));
-  const mismatch = settlements.filter((s) => s.status === 'MISMATCH');
+  const feedDeductionsOf = (s) => {
+    if (Array.isArray(s.deductions) && s.deductions.length) {
+      return s.deductions
+        .filter((d) => ['FEED', 'FEED_DEBIT'].includes(d.type))
+        .reduce((sum, d) => sum + (Number(d.amount) || 0), 0);
+    }
+    return 0;
+  };
 
-  const totalNetPayable = sumField(
-    settlements,
-    'amountPayable',
-    'totalPayable',
-    'payableToFarmer',
-    'netPayable'
-  );
+  // Period net is netPayable. amountPayable is wallet position currently
+  // payable and must not be reported as the month's net activity.
+  const totalNetPayable = sumField(settlements, 'netPayable', 'periodNet');
+  const totalPayable = settlements.reduce((sum, s) => sum + payableOf(s), 0);
   const totalPaid = settled.reduce((sum, s) => {
-    const paid = s.amountPaid != null
-      ? Number(s.amountPaid)
-      : Number(s.amountPayable ?? s.totalPayable ?? s.payableToFarmer ?? 0);
+    const paid = s.amountPaid != null ? Number(s.amountPaid) : payableOf(s);
     return sum + (Number.isFinite(paid) ? paid : 0);
   }, 0);
 
@@ -58,18 +70,16 @@ const buildSettlement = (data) => {
     mismatchCount: mismatch.length,
     cancelledCount: 0,
     totalGross: sumField(settlements, 'grossMilkEarnings', 'grossEarnings'),
-    totalFeedDeductions: sumField(settlements, 'totalDeductions', 'feedDeductions'),
-    totalOtherDeductions: sumField(settlements, 'otherDeductions'),
+    totalFeedDeductions: settlements.reduce((sum, s) => sum + feedDeductionsOf(s), 0),
+    totalOtherDeductions: settlements.reduce(
+      (sum, s) => sum + Math.max(0, Number(s.totalDeductions || 0) - feedDeductionsOf(s)),
+      0
+    ),
     totalBonuses: sumField(settlements, 'bonuses'),
     totalNetPayable,
+    totalPayable,
     totalPaid,
-    totalPendingAmount: sumField(
-      open,
-      'amountPayable',
-      'totalPayable',
-      'payableToFarmer',
-      'netPayable'
-    ),
+    totalPendingAmount: open.reduce((sum, s) => sum + payableOf(s), 0),
   };
 
   return { summary, details: settlements };

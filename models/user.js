@@ -33,6 +33,17 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: true
   },
+  // Incremented whenever all existing sessions for this user must be revoked
+  // (password reset, deactivation, role/cooperative change). JWTs carry this
+  // value and authentication rejects any token whose value no longer matches.
+  tokenVersion: {
+    type: Number,
+    default: 0
+  },
+  deletedAt: {
+    type: Date,
+    default: null
+  },
   lastLogin: {
     type: Date,
     default: null

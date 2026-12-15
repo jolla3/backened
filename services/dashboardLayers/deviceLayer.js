@@ -1,27 +1,25 @@
+const mongoose = require('mongoose');
 const Device = require('../../models/device');
 const Transaction = require('../../models/transaction');
 const Cooperative = require('../../models/cooperative');
 const logger = require('../../utils/logger');
 const { getKenyaDateString, parseKenyaDate } = require('../../utils/dateUtils');
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 const getDevices = async (cooperativeId) => {
   try {
-    // ✅ VALIDATE cooperative
     const cooperative = await Cooperative.findById(cooperativeId);
     if (!cooperative) throw new Error('Cooperative not found');
-    
+
     logger.info('Fetching devices', { cooperativeId, cooperativeName: cooperative.name });
-    
-    // ✅ FIXED: Match YOUR devices exactly
-    const devices = await Device.find({ 
-      cooperativeId: cooperativeId,  // Only exact match
-      revoked: false                // Exclude revoked only
-    }).lean();  // Faster query
-    
-    logger.info('Found devices', { count: devices.length, cooperativeId });
-    
+
+    const devices = await Device.find({
+      cooperativeId,
+      revoked: false,
+    }).lean();
+
     if (devices.length === 0) {
-      logger.warn('No devices found for cooperative', { cooperativeId });
       return {
         health: [],
         summary: {
@@ -31,6 +29,7 @@ const getDevices = async (cooperativeId) => {
           activeDevices: 0,
           inactiveDevices: 0,
           pendingDevices: 0,
+          pendingTransactions: 0,
           syncRate: 0,
         },
         degraded: false,
@@ -38,80 +37,116 @@ const getDevices = async (cooperativeId) => {
       };
     }
 
+    const uuids = devices.map((device) => device.uuid);
+    const kenyaDayStart = parseKenyaDate(getKenyaDateString());
+
+    // One aggregate for all device transaction facts rather than N queries.
+    const txStats = await Transaction.aggregate([
+      {
+        $match: {
+          cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
+          device_id: { $in: uuids },
+        },
+      },
+      {
+        $group: {
+          _id: '$device_id',
+          lastTransaction: { $max: '$timestamp_server' },
+          pendingTransactions: {
+            $sum: { $cond: [{ $eq: ['$status', 'pending'] }, 1, 0] },
+          },
+          todayTransactions: {
+            $sum: { $cond: [{ $gte: ['$timestamp_server', kenyaDayStart] }, 1, 0] },
+          },
+        },
+      },
+    ]);
+
+    const statsByUuid = new Map(txStats.map((stat) => [stat._id, stat]));
+
     const healthData = [];
-    let totalDevices = 0;
-    let activeDevices = 0;
-    let inactiveDevices = 0;
-    let pendingDevicesCount = 0;
     let approvedDevices = 0;
     let pendingApproval = 0;
+    let activeDevices = 0;
+    let inactiveDevices = 0;
+    let pendingTransactions = 0;
+
+    const now = Date.now();
 
     for (const device of devices) {
-      // ✅ Transaction lookup (your transactions have NO device_id matches)
-      const lastTx = await Transaction.findOne({ 
-        device_id: device.uuid 
-      }).sort({ timestamp_server: -1 }).lean();
-      
-      const pendingTx = await Transaction.countDocuments({ 
-        device_id: device.uuid, 
-        status: 'pending' 
-      });
-      
-      const hoursSinceSync = lastTx 
-        ? (Date.now() - new Date(lastTx.timestamp_server)) / 36e5 
+      const stats = statsByUuid.get(device.uuid) || {};
+      const lastTransaction = stats.lastTransaction || null;
+      const lastActivity = [device.last_seen, device.last_heartbeat_at, lastTransaction]
+        .filter(Boolean)
+        .map((value) => new Date(value).getTime())
+        .reduce((max, value) => Math.max(max, value), 0);
+
+      const hoursSinceSync = lastTransaction
+        ? (now - new Date(lastTransaction).getTime()) / 36e5
         : null;
-      
-      const kenyaDayStart = parseKenyaDate(getKenyaDateString());
-      const todayTx = await Transaction.countDocuments({
-        device_id: device.uuid,
-        timestamp_server: { $gte: kenyaDayStart },
-      });
+      const hoursSinceActivity = lastActivity ? (now - lastActivity) / 36e5 : null;
+
+      const neverConnected = !device.last_heartbeat_at && !device.last_sync_at && !lastTransaction;
 
       let healthScore = 100;
-      if (hoursSinceSync !== null && hoursSinceSync > 24) healthScore -= 30;
-      if (hoursSinceSync !== null && hoursSinceSync > 48) healthScore -= 20;
-      if (pendingTx > 5) healthScore -= 15;
-      if (todayTx === 0) healthScore -= 10;
+      if (hoursSinceActivity === null) healthScore = 40;
+      else if (hoursSinceActivity > 48) healthScore = 25;
+      else if (hoursSinceActivity > 24) healthScore = 55;
+      else if (hoursSinceActivity > 12) healthScore = 75;
+
+      if (stats.pendingTransactions > 5) healthScore -= 15;
+      if ((stats.todayTransactions || 0) === 0 && !neverConnected) healthScore -= 10;
+      healthScore = Math.max(0, Math.min(100, healthScore));
 
       let healthStatus = 'healthy';
-      if (healthScore < 50) healthStatus = 'critical';
+      if (neverConnected) healthStatus = 'never_connected';
+      else if (!device.approved) healthStatus = 'pending_approval';
+      else if (healthScore < 50) healthStatus = 'critical';
       else if (healthScore < 75) healthStatus = 'warning';
 
-      // ✅ Approval stats
-      if (device.approved) {
-        approvedDevices++;
-        totalDevices++;
-        if (hoursSinceSync !== null && hoursSinceSync <= 24 && todayTx > 0) {
-          activeDevices++;
-        } else if (hoursSinceSync !== null && hoursSinceSync > 24) {
-          inactiveDevices++;
-        }
-      } else {
+      if (!device.approved) {
         pendingApproval++;
+      } else {
+        approvedDevices++;
+        if (hoursSinceActivity !== null && hoursSinceActivity <= 24) activeDevices++;
+        else inactiveDevices++;
       }
-      
-      if (pendingTx > 0) pendingDevicesCount++;
+
+      pendingTransactions += stats.pendingTransactions || 0;
+
+      const deviceName = device.deviceName || `Device ${String(device.uuid || '').slice(-6)}`;
+      const lifecycleStatus = device.status || (device.approved ? 'approved' : 'pending_approval');
 
       healthData.push({
         _id: device._id,
         uuid: device.uuid,
         deviceId: device.uuid,
+        deviceName,
+        // Legacy display keys kept for the existing administrator screen.
+        name: deviceName,
+        location: device.hardware_id || 'Not set',
+        type: device.platform || 'unknown',
+        platform: device.platform || 'unknown',
+        deviceModel: device.deviceModel || null,
+        manufacturer: device.manufacturer || null,
+        androidVersion: device.androidVersion || null,
         hardwareId: device.hardware_id,
-        name: device.name || `Device ${device.uuid.slice(-6)}`,
-        location: device.location || 'Not set',
-        type: device.type || 'Standard',
-        status: device.approved ? 'approved' : 'pending',
+        status: lifecycleStatus,
+        lifecycleStatus,
         approved: device.approved || false,
         revoked: device.revoked || false,
         created_at: device.created_at,
         last_seen: device.last_seen,
-        lastSync: lastTx?.timestamp_server || null,
+        lastHeartbeatAt: device.last_heartbeat_at || null,
+        lastSync: lastTransaction,
+        lastSyncAt: device.last_sync_at || null,
         hoursSinceSync: hoursSinceSync !== null ? hoursSinceSync.toFixed(1) : 'Never',
-        pendingTransactions: pendingTx,
-        todayTransactions: todayTx,
-        healthScore: Math.max(0, healthScore),
+        pendingTransactions: stats.pendingTransactions || 0,
+        todayTransactions: stats.todayTransactions || 0,
+        healthScore,
         healthStatus,
-        autoSyncEnabled: true
+        neverConnected,
+        autoSyncEnabled: !!device.approved && !device.revoked,
       });
     }
 
@@ -123,16 +158,18 @@ const getDevices = async (cooperativeId) => {
         pendingApproval,
         activeDevices,
         inactiveDevices,
-        pendingDevices: pendingDevicesCount,
-        syncRate: totalDevices > 0 ? ((activeDevices / totalDevices) * 100).toFixed(1) : 0
-      }
+        // Devices awaiting approval (not pending transactions).
+        pendingDevices: pendingApproval,
+        pendingTransactions,
+        syncRate:
+          approvedDevices > 0
+            ? Number(((activeDevices / approvedDevices) * 100).toFixed(1))
+            : 0,
+      },
     };
-    
-    logger.info('Devices result', { 
-      result: JSON.stringify(result.summary, null, 2),
-      cooperativeId 
-    });
-    
+
+    logger.info('Devices result', { result: result.summary, cooperativeId });
+
     return result;
   } catch (error) {
     logger.error('Devices error', { error: error.message, coopId: cooperativeId });
@@ -142,10 +179,16 @@ const getDevices = async (cooperativeId) => {
 
 const getDefaultDevices = () => ({
   health: [],
-  summary: { 
-    totalDevices: 0, approvedDevices: 0, pendingApproval: 0,
-    activeDevices: 0, inactiveDevices: 0, pendingDevices: 0, syncRate: 0 
-  }
+  summary: {
+    totalDevices: 0,
+    approvedDevices: 0,
+    pendingApproval: 0,
+    activeDevices: 0,
+    inactiveDevices: 0,
+    pendingDevices: 0,
+    pendingTransactions: 0,
+    syncRate: 0,
+  },
 });
 
 module.exports = { getDevices };

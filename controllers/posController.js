@@ -123,6 +123,7 @@ const recordMilkTransaction = async (req, res) => {
       timestamp_local: timestamp_local ? new Date(timestamp_local) : new Date(),
       cooperativeId,
       userId,
+      clientIdempotencyKey: value.idempotency_key || value.clientIdempotencyKey,
     });
 
     res.json({
@@ -140,15 +141,16 @@ const recordMilkTransaction = async (req, res) => {
         newBalance: result.newBalance,
       },
       receipt: {
-        thermalData: result.thermalReceipt?.thermalReceipt || null,
+        thermalData: result.receipt?.thermalReceipt || null,
         qrImage: result.qrImage || null,
-        preview: result.receiptPreview || null,
+        preview: result.receipt?.preview || result.receipt?.sms || null,
         receiptNum: result.receiptNum,
       },
+      duplicate: result.duplicate === true,
     });
   } catch (error) {
     logger.error('Record milk failed', { error: error.message });
-    const status = error.message.includes('limit') 
+    const status = error.statusCode || 400;
     res.status(status).json({ error: error.message });
   }
 };
@@ -271,7 +273,12 @@ const syncOfflineTransactions = async (req, res) => {
       return res.status(403).json({ error: 'Some transactions do not belong to your cooperative' });
     }
 
-    const result = await syncOfflineTxService(transactions, coopId);
+    const result = await syncOfflineTxService(transactions, coopId, {
+      actorId: req.user?.id,
+      device: req.device,
+    });
+    const deviceService = require('../services/deviceService');
+    await deviceService.markSynced(req.device);
     res.json({ success: true, synced: result.synced, failed: result.failed });
   } catch (error) {
     logger.error('Sync failed', { error: error.message });

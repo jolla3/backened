@@ -4,15 +4,14 @@ const mongoose = require('mongoose');
 const zoneSchema = new mongoose.Schema({
   name: {
     type: String,
-    unique: true,
     trim: true,
-    index: true,
   },
   
   description: { type: String, trim: true },
   cooperativeId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Cooperative',
+    required: true,
     index: true,
   },
   // Geo location (optional)
@@ -35,8 +34,7 @@ const zoneSchema = new mongoose.Schema({
   timestamps: true,
 });
 
-zoneSchema.index({ cooperativeId: 1, name: 1 });
-zoneSchema.index({ cooperativeId: 1, code: 1 });
+zoneSchema.index({ cooperativeId: 1, name: 1 }, { unique: true });
 zoneSchema.index({ location: '2dsphere' });
 
 module.exports = mongoose.model('Zone', zoneSchema);

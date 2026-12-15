@@ -31,11 +31,32 @@ const purchaseFeed = async (req, res) => {
     }
 
     const result = await feedPurchaseService.purchaseFeed(
-      { farmerId, products, adminId, cooperativeId, paymentMethod },
+      {
+        farmerId,
+        products,
+        adminId,
+        cooperativeId,
+        paymentMethod,
+        clientIdempotencyKey:
+          req.body?.clientIdempotencyKey ||
+          req.body?.idempotencyKey ||
+          req.get('x-idempotency-key') ||
+          req.get('x-request-id'),
+      },
       session
     );
 
     await session.commitTransaction();
+
+    // Queue the receipt only after the business transaction is durable. A
+    // failed commit must never leave an SMS for a purchase that did not happen.
+    try {
+      await feedPurchaseService.queuePurchaseSms(result);
+    } catch (smsError) {
+      logger.error('Feed SMS queueing failed after commit', { error: smsError.message });
+    }
+
+    if (result.smsContext) delete result.smsContext;
     res.json(result);
   } catch (error) {
     await session.abortTransaction();

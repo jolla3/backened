@@ -11,8 +11,8 @@ const getSessionComparison = async (cooperativeId, range, zoneFilter = null) => 
     {
       $group: {
         _id: {
-          session: { $cond: [{ $lt: [{ $hour: '$timestamp_server' }, 12] }, 'morning', 'afternoon'] },
-          date: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+          session: { $cond: [{ $lt: [{ $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } }, 12] }, 'morning', 'afternoon'] },
+          date: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
         },
         litres: { $sum: '$litres' },
         farmers: { $addToSet: '$farmer_id' },

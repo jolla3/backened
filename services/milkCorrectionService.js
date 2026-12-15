@@ -281,10 +281,10 @@ const correctMilkEntry = async ({
       }
     }
 
-    // Porter volume totals (best-effort)
+    // Porter volume totals (best-effort, cooperative-scoped)
     if (transaction.porter_id && Math.abs(deltaLitres) >= 0.001) {
-      await Porter.findByIdAndUpdate(
-        transaction.porter_id,
+      await Porter.updateOne(
+        { _id: transaction.porter_id, cooperativeId: coopId },
         { $inc: { 'totals.litresCollected': deltaLitres } },
         { session }
       );

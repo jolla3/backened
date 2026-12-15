@@ -18,6 +18,11 @@ router.put('/batches/:batchId/settle', settlementController.settleBatch);
 router.post('/batches/:batchId/close', settlementController.closeBatch);
 
 router.get('/overrides/pending', settlementController.getPendingOverrides);
+
+// Payment lifecycle (pending -> confirmed)
+router.post('/:settlementId/payments', settlementController.recordPayment);
+router.put('/payments/:paymentId/confirm', settlementController.confirmPayment);
+
 router.post('/:settlementId/override/request', settlementController.requestSettlementOverride);
 router.post('/:settlementId/override/approve', settlementController.approveSettlementOverride);
 router.post('/:settlementId/override/reject', settlementController.rejectSettlementOverride);

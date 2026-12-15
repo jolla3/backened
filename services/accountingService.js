@@ -6,19 +6,30 @@ const SmsBalanceSnapshot = require('../models/SmsBalanceSnapshot');
 const SmsRateVersion = require('../models/SmsRateVersion');
 const Cooperative = require('../models/cooperative');
 const logger = require('../utils/logger');
+const { parseKenyaDate, getKenyaDateString } = require('../utils/dateUtils');
 
-// ─── Date Helper (local time boundaries) ─────────────────
+// ─── Date Helper (Africa/Nairobi boundaries) ─────────────
+const kenyaDay = (value) => {
+  if (value instanceof Date) return getKenyaDateString(value);
+  const raw = String(value);
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  return getKenyaDateString(new Date(raw));
+};
+
+const kenyaDayStart = (value) => parseKenyaDate(kenyaDay(value));
+const kenyaNextDayStart = (value) =>
+  new Date(kenyaDayStart(value).getTime() + 24 * 60 * 60 * 1000);
+
 const buildDateFilter = (startDate, endDate) => {
   const filter = {};
   if (startDate) {
-    const start = new Date(startDate);
-    start.setHours(0, 0, 0, 0);
-    filter.createdAt = { $gte: start };
+    filter.createdAt = { $gte: kenyaDayStart(startDate) };
   }
   if (endDate) {
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
-    filter.createdAt = { ...filter.createdAt, $lte: end };
+    filter.createdAt = {
+      ...(filter.createdAt || {}),
+      $lt: kenyaNextDayStart(endDate),
+    };
   }
   return filter;
 };
@@ -256,12 +267,8 @@ const getBalanceHistory = async (provider = 'celcom', limit = 30, startDate, end
   const filter = { provider };
   if (startDate || endDate) {
     filter.checkedAt = {};
-    if (startDate) filter.checkedAt.$gte = new Date(startDate);
-    if (endDate) {
-      const end = new Date(endDate);
-      end.setDate(end.getDate() + 1);
-      filter.checkedAt.$lt = end;
-    }
+    if (startDate) filter.checkedAt.$gte = kenyaDayStart(startDate);
+    if (endDate) filter.checkedAt.$lt = kenyaNextDayStart(endDate);
   }
   return await SmsBalanceSnapshot.find(filter)
     .sort({ checkedAt: -1 })
@@ -673,7 +680,13 @@ const getUsageTimeline = async (startDate, endDate) => {
     { $match: { ...dateFilter, status: { $in: ['sent', 'delivered', 'failed', 'unknown'] } } },
     {
       $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+        _id: {
+          $dateToString: {
+            format: '%Y-%m-%d',
+            date: '$createdAt',
+            timezone: 'Africa/Nairobi',
+          },
+        },
         attemptedMessages: { $sum: 1 },
         acceptedMessages: {
           $sum: { $cond: [{ $in: ['$status', ['sent', 'delivered']] }, 1, 0] },
@@ -692,7 +705,13 @@ const getUsageTimeline = async (startDate, endDate) => {
     { $match: dateFilter },
     {
       $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+        _id: {
+          $dateToString: {
+            format: '%Y-%m-%d',
+            date: '$createdAt',
+            timezone: 'Africa/Nairobi',
+          },
+        },
         billableSegments: { $sum: '$segments' },
         cost: { $sum: '$totalCost' },
       },
@@ -732,8 +751,8 @@ const getUsageTimeline = async (startDate, endDate) => {
 
 // ─── Reconciliation (fixed with exclusive end boundary) ─────
 const getReconciliation = async (startDate, endDate) => {
-  const fromDate = startDate ? new Date(startDate) : new Date(0);
-  const toDateExclusive = endDate ? new Date(endDate) : new Date(Date.now() + 1);
+  const fromDate = startDate ? kenyaDayStart(startDate) : new Date(0);
+  const toDateExclusive = endDate ? kenyaNextDayStart(endDate) : new Date(Date.now() + 1);
 
   const [openingSnapshot, closingSnapshot, usage] = await Promise.all([
     SmsBalanceSnapshot.findOne({

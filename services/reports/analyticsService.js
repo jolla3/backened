@@ -25,7 +25,7 @@ const computeGraphs = (opData, finData, setData) => {
   }));
 
   // Product contribution
-  const totalProductRevenue = productBreakdown.reduce((s, p) => s + p.totalCost, 0);
+  const totalProductRevenue = productBreakdown.reduce((s, p) => s + (p.totalCost || 0), 0);
   const productContribution = productBreakdown.map(p => ({
     product: p.productName,
     revenue: p.totalCost,

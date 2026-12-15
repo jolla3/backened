@@ -10,24 +10,20 @@ const Porter = require('../models/porter');
 const RateVersion = require('../models/rateVersion');
 const Settlement = require('../models/settlement');
 const logger = require('../utils/logger');
+const { getKenyaDateString, parseKenyaDate } = require('../utils/dateUtils');
 
 const buildAnalyticsContext = async (cooperativeId) => {
   try {
     const coopId = new mongoose.Types.ObjectId(cooperativeId);
     const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const yesterday = new Date(today);
-    yesterday.setDate(yesterday.getDate() - 1);
-    const sevenDaysAgo = new Date(today);
-    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-    const thirtyDaysAgo = new Date(today);
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-    const sixtyDaysAgo = new Date(today);
-    sixtyDaysAgo.setDate(sixtyDaysAgo.getDate() - 60);
-    const ninetyDaysAgo = new Date(today);
-    ninetyDaysAgo.setDate(ninetyDaysAgo.getDate() - 90);
-    const oneYearAgo = new Date(today);
-    oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
+    // Africa/Nairobi business day boundaries.
+    const today = parseKenyaDate(getKenyaDateString(now));
+    const yesterday = new Date(today.getTime() - 86400000);
+    const sevenDaysAgo = new Date(today.getTime() - 7 * 86400000);
+    const thirtyDaysAgo = new Date(today.getTime() - 30 * 86400000);
+    const sixtyDaysAgo = new Date(today.getTime() - 60 * 86400000);
+    const ninetyDaysAgo = new Date(today.getTime() - 90 * 86400000);
+    const oneYearAgo = new Date(today.getTime() - 365 * 86400000);
 
     const [
       cooperative,
@@ -45,9 +41,22 @@ const buildAnalyticsContext = async (cooperativeId) => {
       Cooperative.findById(coopId).lean(),
       Farmer.find({ cooperativeId: coopId }).lean(),
       Farmer.find({ cooperativeId: coopId, isActive: true }).lean(),
-      Transaction.find({ type: 'milk', cooperativeId: coopId }).sort({ timestamp_server: -1 }).lean(),
-      Transaction.find({ type: 'feed', cooperativeId: coopId }).sort({ timestamp_server: -1 }).lean(),
-      Ledger.find({ cooperativeId: coopId }).sort({ timestamp: -1 }).lean(),
+      // Bounded to the analysis window (one year) and completed business rows.
+      Transaction.find({
+        type: 'milk',
+        cooperativeId: coopId,
+        status: 'completed',
+        timestamp_server: { $gte: oneYearAgo },
+      }).sort({ timestamp_server: -1 }).lean(),
+      Transaction.find({
+        type: 'feed',
+        cooperativeId: coopId,
+        status: 'completed',
+        timestamp_server: { $gte: oneYearAgo },
+      }).sort({ timestamp_server: -1 }).lean(),
+      Ledger.find({ cooperativeId: coopId, timestamp: { $gte: oneYearAgo } })
+        .sort({ timestamp: -1 })
+        .lean(),
       // ✅ Load ALL inventory, no category filter
       Inventory.find({ cooperativeId: coopId }).where('stock').gte(0).lean(),
       Device.find({ cooperativeId: coopId, approved: true, revoked: false }).lean(),
@@ -98,7 +107,7 @@ const buildAnalyticsContext = async (cooperativeId) => {
 
     const dailyAggMap = {};
     for (const t of milkTransactions) {
-      const dateKey = t.timestamp_server.toISOString().split('T')[0];
+      const dateKey = getKenyaDateString(new Date(t.timestamp_server));
       if (!dailyAggMap[dateKey]) dailyAggMap[dateKey] = { litres: 0, tx: 0, farmers: new Set() };
       dailyAggMap[dateKey].litres += t.litres || 0;
       dailyAggMap[dateKey].tx++;

@@ -2,7 +2,6 @@ const SmsGateway = require('../models/SmsGateway');
 const gatewayService = require('../services/gatewayService');
 const { getCachedGateway, setCachedGateway } = require('../cache/gatewayCache');
 
-const DEBUG = process.env.NODE_ENV !== 'production';
 
 // ─── Full runtime middleware ──────────────────────────────
 const gatewayAuth = async (req, res, next) => {
@@ -20,14 +19,11 @@ const gatewayAuth = async (req, res, next) => {
 
   let gateway = getCachedGateway(gatewayId);
   if (!gateway) {
-    if (DEBUG) console.log(`🔍 Gateway not in cache, querying DB for ${gatewayId}`);
     gateway = await SmsGateway.findOne({ gatewayId }).populate('deviceId');
     if (!gateway) {
       return res.status(403).json({ error: 'Gateway not found' });
     }
     setCachedGateway(gatewayId, gateway);
-  } else {
-    if (DEBUG) console.log(`✅ Gateway found in cache`);
   }
 
   const isValid = await gatewayService.verifyGatewayToken(gatewayId, token);
@@ -53,12 +49,6 @@ const gatewayAuth = async (req, res, next) => {
 const provisionAuth = async (req, res, next) => {
   const authHeader = req.headers.authorization;
   const gatewayId = req.headers['x-gateway-id'];
-
-  // ─── DEBUG LOGGING ──────────────────────────────────────────
-  console.log('🔐 provisionAuth');
-  console.log('  Authorization header :', authHeader);
-  console.log('  X-Gateway-Id         :', gatewayId);
-  // ──────────────────────────────────────────────────────────
 
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Missing or invalid Authorization header' });

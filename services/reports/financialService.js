@@ -130,12 +130,35 @@ const fetchFinancialData = async (year, month, cooperativeId, farmerIds = []) =>
     }
   }
 
+  // Current-wallet distribution (KES). Buckets are inclusive of the lower
+  // bound and exclusive of the upper bound, except the outer buckets.
+  const bucketDefs = [
+    { label: 'Below -10,000', test: (b) => b < -10000 },
+    { label: '-10,000 to -5,000', test: (b) => b >= -10000 && b < -5000 },
+    { label: '-5,000 to -1,000', test: (b) => b >= -5000 && b < -1000 },
+    { label: '-1,000 to 0', test: (b) => b >= -1000 && b < 0 },
+    { label: '0 to 1,000', test: (b) => b >= 0 && b < 1000 },
+    { label: '1,000 to 5,000', test: (b) => b >= 1000 && b < 5000 },
+    { label: '5,000 to 10,000', test: (b) => b >= 5000 && b < 10000 },
+    { label: 'Above 10,000', test: (b) => b >= 10000 },
+  ];
+  const balanceDistribution = bucketDefs.map((bucket) => ({
+    range: bucket.label,
+    count: 0,
+  }));
+  const allBalances = latestBalances.map((entry) => entry.runningBalance || 0);
+  for (const balance of allBalances) {
+    const idx = bucketDefs.findIndex((bucket) => bucket.test(balance));
+    if (idx >= 0) balanceDistribution[idx].count += 1;
+  }
+
   return {
     currentLiability: totalLiability,
     farmerDebt: totalDebt,
     farmersInDebt,
     farmersWithPositive,
     farmersWithZero,
+    balanceDistribution,
     movementBreakdown: breakdown,
     debtDetails,
     feedRevenueByProduct,

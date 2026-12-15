@@ -47,6 +47,9 @@ const settlementBatchSchema = new mongoose.Schema(
     totalOpeningBalance: { type: Number, default: 0 },
     totalNetPayable: { type: Number, default: 0 },
     totalPayable: { type: Number, default: 0 },
+    // Legacy report aliases retained for the existing batch screen.
+    totalPayableToFarmers: { type: Number, default: 0 },
+    totalOwedByFarmers: { type: Number, default: 0 },
 
     averageMilkRate: { type: Number, default: 0 },
     averageMilkRatePerLitre: { type: Number, default: 0 }, // alias used by service
