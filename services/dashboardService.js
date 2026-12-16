@@ -18,7 +18,14 @@ const safeLayer = async (name, fn, defaultFactory, cooperativeId, extra = {}) =>
   try {
     const data = await fn();
     if (data && typeof data === 'object' && !Array.isArray(data)) {
-      return { ...data, degraded: false, layerError: null };
+      // A layer may catch its own error and return a fallback. Honour that
+      // flag instead of overwriting it with a healthy-looking `false`.
+      const embedded = data.degraded === true;
+      return {
+        ...data,
+        degraded: embedded,
+        layerError: embedded ? data.layerError || 'layer reported a partial result' : null,
+      };
     }
     return data;
   } catch (error) {

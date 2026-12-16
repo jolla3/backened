@@ -1,0 +1,577 @@
+# Dairy Cooperative Backend — Architecture (v2)
+
+**Repository:** `jolla3/backened`  
+**Reviewed source baseline:** `main` at `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**Architecture direction:** modular monolith with explicit domain contracts, transaction boundaries and cooperative capability configuration.  
+**Status:** target architecture and v2 correction plan. This is not a claim that the target has already been implemented.
+
+---
+
+## 1. Executive architecture decision
+
+Keep the existing Node.js / Express / Mongoose modular monolith. The central problem is not that the backend needs microservices. The central problem is that multiple modules calculate the same business facts differently, model/service contracts have drifted, optional capabilities are treated as universal, and route/service boundaries do not consistently enforce cooperative scope.
+
+The v2 architecture should strengthen the existing modules before adding infrastructure:
+
+1. Define canonical domain contracts and a cooperative request context.
+2. Establish one path for milk/feed transaction acceptance, ledger movement and stock movement.
+3. Make dashboard, monitoring and reports consumers of shared calculations rather than independent implementations.
+4. Make all configurable capabilities explicit per cooperative.
+5. Complete incomplete APIs and persistence paths before expanding the analytics surface.
+6. Measure database/query bottlenecks before adding caches, precomputed aggregates or separate services.
+
+Do not introduce Kafka, Redis as a financial source of truth, microservices, Kubernetes or event sourcing as default solutions. MongoDB transactions and a transactional outbox are sufficient for the current product boundaries.
+
+## 2. Existing stack and runtime inventory
+
+| Concern | Current implementation | v2 direction |
+|---|---|---|
+| Runtime | Node.js; `package.json` does not declare supported engine | Pin supported Node LTS range and test deployment runtime |
+| HTTP | Express 5 | Keep; standardise middleware, response envelope and validation |
+| Persistence | Mongoose 9 / MongoDB driver 7 | Keep MongoDB; establish schema parity and transaction boundaries |
+| Authentication | JWT, bcryptjs | Add active-user/cooperative checks, token version/revocation and capability-based authorization |
+| Validation | Joi in selected controllers | Standardise request validation at route boundary |
+| Realtime | Socket.IO | Authenticate handshake and authorise room membership |
+| Cache/queue | ioredis dependency; Mongo OutboundSms queue | Mongo remains durable source of truth; Redis is limited to Socket.IO Pub/Sub for cross-instance delivery; no generic cache, sessions or worker locks |
+| SMS | Mongo-backed OutboundSms + worker + gateway | Optional, capability-gated, transactional outbox and provider-state reconciliation |
+| Scheduler | node-cron / scheduler modules | Idempotent jobs with run history and explicit health |
+| Analytics | Multiple analytics modules and dashboard layers | Shared metric contracts, bounded queries and common period helpers |
+| Export | ExcelJS, JSON2CSV, PDF libraries | Shared report datasets + tested renderers |
+| Tests | Jest, Supertest, mongodb-memory-server; limited visible test files | Expand domain integration/contract tests with deterministic fixtures |
+
+Known runtime issues to address:
+
+- `npm run worker` points to `src/workers/smsWorkerProcess.js`, which does not exist in the audited tree. Actual worker code is under `workers/smsWorker.js` and started by `scheduler/smsWorkerScheduler.js`.
+- `services/monitoring/helpers.js` uses ESM syntax within a CommonJS repository. Pin the Node version and resolve module format explicitly.
+- `models/pricingHistory.js` is empty; `models/monitoring.js` appears legacy/unused and must be checked for references before removal.
+- Root runtime/deployment documentation and environment examples are missing/incomplete. Do not read or expose `.env` values during documentation work.
+
+## 3. Target module boundaries
+
+Retain a modular monolith, but enforce dependency direction. Controllers should not own financial rules; reports should not recalculate business facts ad hoc; dashboard layers should not silently swallow errors.
+
+```text
+src/ (current repository is root-based; this is a logical target, not a forced folder migration)
+  platform/
+    auth/                identity, sessions, role/capability policy
+    tenancy/             CooperativeContext, tenant query helpers
+    settings/            profile, operating details, module capabilities
+    audit/               immutable audit records and change history
+    observability/       API, worker, database and job health
+  domains/
+    farmers/              profile, activation, farmer statements
+    porters/              profile, authentication, assignments
+    milk/                 collection, rates, corrections, cumulative milk
+    pos/                  device commands, receipt verification, POS monitoring
+    inventory/            products, movements, stock projections, valuation
+    feed/                 purchases, revenue, budgets (if confirmed)
+    ledger/               balance projection, movements, reconciliation
+    settlements/          period calculation, batches, overrides
+    payments/             pending/confirmed/failed payment lifecycle
+    reports/              shared report datasets and exports
+    monitoring/           operational monitoring and alerts
+    communications/       outbox, SMS provider, optional gateway delivery
+    tasks/                 assignment, status and escalation
+  shared/
+    database/              sessions, transactions, index policy
+    dates/                 Africa/Nairobi period helpers
+    money/                 money representation and rounding
+    api/                   response envelope, error mapping
+    validation/            shared schemas
+    testing/                fixtures and contract helpers
+```
+
+This is a logical boundary map. Do not perform a sweeping physical folder move as part of the first remediation batch. First make current modules conform to the boundaries; relocate files only when a focused change requires it.
+
+## 4. Cooperative context and capability model
+
+### 4.1 Request context
+
+At the authenticated request boundary, resolve and validate:
+
+- `userId`;
+- `cooperativeId`;
+- `role`;
+- explicit capabilities/permissions;
+- account/cooperative active status;
+- optional `deviceId` and device approval/ownership state;
+- request correlation ID.
+
+Service methods performing tenant-owned operations should accept a trusted context object or explicit cooperative ID. They should not accept a cooperative ID supplied only by a request body.
+
+Every database query touching tenant data must include cooperative scope in the query itself. Fetch-by-ID followed by a later ownership check should be replaced with scoped lookup wherever feasible.
+
+### 4.2 Cooperative settings contract
+
+Introduce or extend a structured settings contract only where the existing product UI and stored fields demonstrate the need. The current Settings and Operating Details screens are the authority for field names and meaning. Do not invent replacement settings fields or move existing values merely to make the model look cleaner.
+
+A possible shape for genuinely optional integrations is:
+
+```js
+{
+  profile: { /* existing identity, registration, location and contacts */ },
+  operatingDetails: { /* exact existing UI fields only */ },
+  financialPolicy: {
+    allowNegativeBalances: false
+  },
+  capabilities: {
+    sms: { enabled: false, provider: null },
+    smsGateway: { enabled: false },
+    cashTracking: { enabled: false },
+    inventory: { enabled: true },
+    feedBudgets: { enabled: false }
+  },
+  businessTimeZone: "Africa/Nairobi"
+}
+```
+
+This is an illustration, not approval to create a replacement settings schema. First trace the current frontend request names, route/controller mapper, Mongoose fields, persistence write and read response. Preserve existing cooperative values and enablement behaviour during any migration.
+
+**POS is deliberately not added as a new optional capability flag here.** The established POS product workflows remain part of the application. Device presence, approval, last-seen, sync and health are operational lifecycle facts, not proof that the POS product should be hidden behind a newly invented feature toggle. Do not add `posDevices.enabled` or change existing POS enablement behaviour without source evidence and explicit product direction.
+
+### 4.3 Capability states
+
+For integrations that are genuinely optional under the existing product rules, responses should distinguish:
+
+- `NOT_ENABLED`: the cooperative has not enabled that optional integration;
+- `NOT_CONFIGURED`: enabled, but setup is incomplete;
+- `OK`: enabled, configured and functioning;
+- `DEGRADED`: some operation failed or data is stale;
+- `ERROR`: the requested action failed.
+
+These states must not be applied to suppress established POS administration screens. A device can be `NEVER_CONNECTED`, `PENDING_APPROVAL`, `ACTIVE`, `STALE` or `REVOKED` based on actual lifecycle evidence. Do not convert missing telemetry into a healthy state or treat the POS module itself as disabled.
+
+## 5. Canonical data model and source-of-truth rules
+
+### 5.1 Core models
+
+| Domain | Current models | Required design rule |
+|---|---|---|
+| Identity/tenant | User, Developer, Cooperative | Cooperative boundary enforced at query and service level |
+| Farmers/porters/zones | Farmer, Porter, Zone | Deactivation preserves historical references; uniqueness should be cooperative-scoped where intended |
+| Milk/feed transactions | Transaction, RateVersion | Immutable accepted event facts; status and idempotency semantics explicit |
+| Inventory | Inventory | Product master separate from immutable InventoryMovement records |
+| Finance | Ledger, Payment, Settlement, SettlementBatch | Ledger authoritative; payment and settlement lifecycles distinct |
+| Devices | Device, SmsGateway | Device identity and gateway identity linked, separately permissioned |
+| Messaging | OutboundSms, SmsUsageLedger, provider/rate/balance models | Transactional outbox and provider delivery states |
+| Tasks/audit | Task, AuditLog | Task lifecycle and immutable security/financial audit |
+
+### 5.2 Transaction contract
+
+The Transaction model currently combines milk and feed line items. Keep a unified collection if operationally useful, but define a canonical command contract:
+
+```js
+{
+  operationId: "client-generated-idempotency-key",
+  cooperativeId: ObjectId,
+  actorId: ObjectId,
+  deviceId: ObjectId | null,
+  type: "milk" | "feed",
+  status: "accepted" | "pending" | "failed" | "reversed",
+  businessDate: "YYYY-MM-DD",      // Africa/Nairobi calendar date
+  occurredAt: Date,                 // UTC event time
+  receivedAt: Date,                 // UTC server receipt time
+  lineItems: [],                    // feed basket, if applicable
+  amountSnapshot: {},               // rate/unit-price calculation snapshot
+  source: "manual" | "pos" | "offline",
+  audit: {}
+}
+```
+
+This illustrates required semantics; it need not be adopted literally without compatibility mapping. The key rule is that date, actor, status, cooperative, idempotency and rate/price snapshots must be consistent for every entry path.
+
+### 5.3 Ledger contract
+
+- Ledger is the authoritative farmer wallet history.
+- `Farmer.currentBalance` and `lastLedgerId` are projections only.
+- Every balance mutation is a ledger movement and is committed in the same MongoDB transaction as the business operation.
+- Every financial movement has a stable cooperative-scoped idempotency key and immutable reference.
+- Running balance updates use optimistic concurrency with an exact snapshot and fail on conflict; never silently force-update after losing the concurrency check.
+- Settlement period activity, opening balance, closing balance, amount payable, amount owed by farmer and actual payment are distinct properties.
+- Money representation must be consistent across all writes, aggregations, exports and formulas. Choose integer minor units or Decimal128 once; do not mix Number and decimal formats halfway.
+
+### 5.4 Inventory movement contract
+
+Add an immutable `InventoryMovement` (or equivalent) record:
+
+- `cooperativeId`, `productId`, `movementType`;
+- quantity delta and unit;
+- stock before/after;
+- source transaction/purchase/reference;
+- actor and timestamp;
+- unit cost/selling price snapshot where applicable;
+- reversal/correction reference.
+
+Use an atomic guarded update for stock projection. Negative stock must be prohibited unless the cooperative has an explicitly approved policy (default should be no oversell). Aggregations must explicitly exclude soft-deleted products.
+
+### 5.5 Settlement/payment model parity
+
+Before new payment routes are added, align `Settlement` and `SettlementBatch` schemas with every field read/written by service/report code. Remove duplicate aliases where possible. Do not let unknown fields be silently discarded and then read back as zero/default.
+
+Payment lifecycle:
+
+```text
+CREATED/PENDING -> CONFIRMED
+                  -> FAILED
+                  -> CANCELLED
+```
+
+The settlement amount paid is calculated from confirmed payments only, under a concurrency-safe update. If business rules require an instruction to reserve a payable amount before confirmation, model the reservation separately from actual paid amount.
+
+## 6. Canonical business workflows
+
+### 6.1 Milk collection
+
+1. Resolve trusted user/device and cooperative context.
+2. Validate cooperative, farmer, porter, zone, active rate version and collection session/date.
+3. Enforce cooperative-scoped idempotency and duplicate rule.
+4. Calculate payout from the historical effective rate.
+5. In one MongoDB transaction create accepted transaction, ledger credit, balance projection update and SMS outbox intent only if SMS is enabled.
+6. Commit and return receipt data. Worker processes notification intent after commit.
+7. Correction creates a reversal/adjustment ledger entry and immutable correction audit history; it does not rewrite past ledger movements.
+
+### 6.2 Feed purchase
+
+1. Validate farmer and products within the cooperative.
+2. Resolve each line's server-authoritative product, category, unit and price.
+3. Check stock and atomically decrement it; create stock movement and feed transaction line per product.
+4. Calculate the basket total from server snapshots.
+5. For balance method, write one ledger debit tied to the purchase with product-line allocation metadata; the financial report must be able to allocate each line accurately.
+6. For cash method, write the agreed cash/revenue accounting record (decision pending) and inventory movements.
+7. Commit transaction + ledger/cash entry + stock movements + outbox intent together.
+8. Replay with the same operation ID returns the original purchase result without another stock or balance mutation.
+
+### 6.3 Offline synchronization
+
+Offline/device synchronisation is an existing Android-facing workflow and its client contract is protected.
+
+- Preserve the currently deployed Android sync route paths, methods, authentication, request/payload shape, response envelope, status/error semantics and idempotency conventions. Do not replace the Android route with a new generic endpoint or require an Android release.
+- Trace the two existing offline paths and their actual consumers before changing either one. A `/api/pos` or `/api/sync` prefix alone is not evidence of which client calls it.
+- If shared internal processing is consolidated, retain a compatibility adapter at each existing client boundary. The adapter must translate to the canonical internal command without changing the external request or response contract.
+- Validate each batch before writes, or use explicit per-item transactions with documented partial-success semantics. Do not report conflict while silently committing partial financial state.
+- Device, actor, farmer, porter, zone, rate, inventory and cooperative references must be scoped and validated.
+- Server calculates money, price and stock; the client submits evidence, not authoritative financial outputs.
+- Persist accepted raw evidence separately from applied transaction records only where required for dispute analysis.
+- Preserve existing client-generated operation identifiers and replay behaviour. Return the established per-operation result shape to the Android client.
+
+### 6.4 Settlement and payment
+
+1. Build opening balance from ledger history before period start.
+2. Aggregate eligible period movements using explicit settleable ledger types and Nairobi period boundaries.
+3. Calculate period net and closing wallet position separately.
+4. Snapshot inputs and validate farmer cached balance against the expected ledger position.
+5. Generate settlement/batch with stable idempotency and no money movement until approved settlement stage.
+6. Apply the settlement ledger event in one transaction using optimistic balance snapshot.
+7. Record payment as pending; confirm/fail/cancel through explicit routes; only confirmed amounts count as cash paid.
+8. Reports must reconcile batch, settlement, ledger and Payment records.
+
+### 6.5 SMS / gateway outbox
+
+The business transaction writes an OutboundSms/outbox record inside the same MongoDB transaction. A dedicated worker claims only committed jobs, observes cooperative feature settings, and records provider response. Unknown delivery state is not blindly retried without provider reconciliation. Gateway routing is only available where enabled and provisioned.
+
+### 6.6 Administrator broadcast audience resolution
+
+`POST /api/notifications/broadcast` accepts an optional `audience` value: `all` or `milk_deliverers_this_month`. Missing values default to `all` for existing callers. For the milk-deliverer audience, the notification service obtains distinct `farmer_id` values from the current cooperative's completed `type: 'milk'` transactions whose `collectionDate` falls from the first day of the current `Africa/Nairobi` calendar month through today's Nairobi business date. It then resolves active farmer records with non-empty phone numbers and queues one job per farmer through the existing SMS queue path. Pending and failed transactions never qualify. The service, not the browser cache, is authoritative for recipient selection.
+
+## 7. Analytics and dashboard architecture
+
+### 7.1 One metric dictionary
+
+Create shared metric definitions used by dashboard, monitoring, reports and forecast. At minimum:
+
+- completed milk litres and payouts by day/week/month;
+- active farmers as distinct farmers with completed deliveries in the selected period;
+- averages per farmer versus per transaction (separately named);
+- porter/zone totals with completed status and correct tenant association;
+- ledger movement by canonical type;
+- farmer payable/debt based on latest ledger balance;
+- feed sales revenue/quantity by cash vs balance, product and period;
+- inventory on-hand, movement totals, threshold alerts and estimated stockout days;
+- settlement period net, opening/closing wallet position and confirmed payments.
+
+Each metric definition declares source, filter, formula, denominator, timezone, period and capability dependency.
+
+### 7.2 Dashboard response envelope
+
+Suggested shape:
+
+```json
+{
+  "asOf": "2026-12-07T11:00:00.000Z",
+  "period": {
+    "start": "2026-12-07T00:00:00.000Z",
+    "nextStart": "2026-12-08T00:00:00.000Z",
+    "timeZone": "Africa/Nairobi"
+  },
+  "status": "PARTIAL",
+  "sections": {
+    "milk": { "status": "OK", "data": {} },
+    "feed": { "status": "NOT_ENABLED", "data": null },
+    "devices": { "status": "NOT_ENABLED", "data": null },
+    "finance": { "status": "OK", "data": {} }
+  },
+  "errors": []
+}
+```
+
+A successful zero is represented as `status: OK` with a zero value. A failure is `DEGRADED`/`ERROR`, not zero. An optional disabled module is `NOT_ENABLED`.
+
+### 7.3 Query strategy
+
+- Use bounded date filters and cooperative compound indexes.
+- Avoid full-history `.find().lean()` into application memory for every dashboard call.
+- Replace per-device/per-product aggregations with batched pipelines.
+- Fetch latest farmer balances with an indexed aggregation; consider a projection collection only after measuring the query at realistic volume.
+- Use deterministic daily summaries/materialised views only where query benchmarks prove repeated heavy work.
+- Use explain plans and performance tests before adding indexes or caches.
+
+### 7.4 Forecasting and AI advisory
+
+Forecasts must identify training/input period, zero-fill missing business days, disclose confidence basis, and be backtested. Heuristic outputs must be clearly marked estimates. Narrative/AI output must not convert unavailable/partial data into assertions about revenue, risk or cooperative health.
+
+## 8. Security and authorization architecture
+
+- Middleware resolves `UserContext` and verifies user active status, cooperative active status and token version.
+- The route/action matrix must distinguish administrator-browser routes from device/Android client routes. Administrator POS endpoints use administrator identity, role and cooperative permissions; device-facing requests retain their established authentication contract.
+- Security fixes must not introduce new Android-required headers, login steps, token formats or payload fields. Enforce device/cooperative ownership server-side using the identity and device evidence already present in the established request.
+- Before modifying any POS-related route, trace its actual caller. Preserve Android-consumed route definitions and wire contracts; administrator-facing endpoints remain in scope for repair, extension and stricter authorization.
+- Role/capability matrix covers every route and sensitive service method.
+- Tenant-owned database queries always include cooperative ID.
+- Request body cannot set cooperative ID, role, createdBy, running balance, price, payment status, or device ownership.
+- Unique keys are tenant-aware when the product rule is per-cooperative: farmer code, porter phone/PIN, zone name, transaction idempotency, payment idempotency, outbound SMS idempotency.
+- Public receipt verification returns a deliberately minimised DTO.
+- Socket.IO handshake validates JWT and room join checks server-derived cooperative/role; client cannot select arbitrary admin room strings.
+- Gateway credentials are hashed for verification; transient plain token retrieval is not retained in long-lived plaintext fields. Never log authorization headers or secrets.
+- Rate limit login, PIN auth, registration, receipt verification and bulk notification actions.
+- Audit permission-sensitive updates and financial actions with actor, reason, request ID and before/after values.
+
+## 9. Reporting architecture
+
+Reports should have one shared dataset/calculation layer. Exporters (JSON/CSV/Excel/PDF) render the same normalized report object; they should not recalculate figures independently.
+
+Every report output includes:
+
+- cooperative and reporting period;
+- timezone and boundary semantics;
+- inclusion/status rules;
+- whether amounts are operational values, ledger movements, wallet position, payable or confirmed cash paid;
+- data freshness/degraded flags;
+- source and calculation version.
+
+Report suite:
+
+1. monthly operational report;
+2. daily/weekly/monthly milk and administrator-facing POS monitoring, including device and order visibility;
+3. feed revenue and product trend;
+4. feed budget vs actual (if budget scope confirmed);
+5. inventory balance and movement;
+6. financial ledger and farmer statement;
+7. settlements and confirmed payments;
+8. reconciliation/audit exceptions;
+9. bank and monthly payout exports.
+
+CSV must use a real encoder (quotes, commas, newlines and UTF-8). Excel tests validate not only sheet names but totals, formats, formulas and privacy boundaries. A one-row CSV is acceptable only if explicitly named an executive summary export.
+
+## 10. Monitoring and observability
+
+Separate two concerns:
+
+### Cooperative operations monitoring
+
+Milk volumes, farmer participation, porters, zones, feed, inventory, settlements, tasks and optional device health.
+
+### Platform runtime monitoring
+
+API liveness/readiness, database connectivity/latency, error rates, slow requests, queue depth/oldest job age, worker process heartbeat, scheduled job status, provider health and resource usage.
+
+Do not report a database/worker failure as a cooperative's low milk productivity. Do not report “100% success” when no transactions exist; use `NO_DATA`/`NOT_APPLICABLE`.
+
+## 11. POS client compatibility and administrator management boundary
+
+There are two separate POS product surfaces. They share the cooperative domain and stored operational data, but they do not share the same change boundary.
+
+### 11.1 Android POS client: preserve its established interface
+
+The Android client owns established sign-in/session, farmer search, milk collection, device communication and offline synchronisation workflows. Its current server-facing integration is a compatibility boundary.
+
+- Preserve its configured public API host, existing endpoint paths, methods, authentication/token conventions, headers, request and response payloads, status/error meanings, idempotency rules and transaction semantics.
+- Do not rename, remove, move, split, consolidate or repurpose Android-consumed routes as part of Version 2.
+- Do not change Android source, the configured API URL or the client workflow. No Android build/release is required.
+- Infrastructure may route the same request to any healthy instance of the same backend release. Internal upstream routing is not an API contract change.
+- Backend internal implementation changes that could affect an Android operation require characterization against the existing contract before they are accepted. No new client requirement is an acceptable workaround for a backend defect.
+
+### 11.2 Administrator web POS: part of Version 2
+
+The browser application's POS administration/monitoring page is distinct from the Android client and remains in scope. Administrator-facing improvements include:
+
+- POS monitoring cards, graphs, selected-period summaries, ranking, status filters, exception visibility and data freshness;
+- device list/detail, correct metadata display, pending approval, assignment, status, heartbeat/last-seen, sync history and revocation;
+- order/transaction monitoring, search, filters, detail and existing status/lifecycle visibility;
+- administrator POS/device/order reports and exports;
+- cooperative-scoped, role-protected APIs and browser workflows required by these screens.
+
+Use existing models and records first. Trace whether the current product stores an order separately or represents it through existing transaction records before proposing a model or lifecycle change.
+
+### 11.3 Route ownership must be proven, not guessed
+
+Build a route-to-consumer inventory from the actual browser API calls and the Android client's established request contract. Classify each route as Android/device-facing, administrator-facing, shared read-only or platform-level. A route prefix is not sufficient evidence.
+
+- Android/device-facing routes are compatibility-protected.
+- Administrator-facing POS/device/order endpoints may be repaired or extended, with authorization and tenant isolation.
+- Shared services may be improved only behind adapters that preserve the protected client contract.
+- Do not change a device protocol to fix an administrator display problem. Fix the administrator projection/DTO and its admin read path instead.
+
+## 12. Multi-instance backend, load balancing and realtime architecture
+
+### 12.1 Deployment topology
+
+The backend remains one Node.js/Express modular monolith and one API contract. The target deployment may run multiple independent copies of the same backend release behind the project-owned load balancer:
+
+```text
+Existing public API host
+          |
+Project load balancer
+      /        \
+   API A      API B       (same release and route contract)
+      \        /
+    MongoDB (durable business source of truth)
+
+    Redis: Socket.IO Pub/Sub only
+    One explicitly owned SMS worker
+```
+
+The load balancer is a separate project component in front of the backend instances; do not assume the hosting provider's managed routing is the project load balancer. All existing API clients use the same stable public API host and backend route contract. The load balancer changes only internal upstream selection.
+
+### 12.2 Load-balancer contract
+
+- Preserve one public host and TLS identity. For Android/device-facing routes, preserve existing paths, methods, headers, authentication, payloads, response bodies, status codes and error semantics. Administrator/browser APIs may be corrected or extended as part of Version 2 with coordinated frontend changes; the load balancer itself must not introduce or require those API changes.
+- Do not split Android POS and browser/admin traffic into new client-specific API services.
+- Route only to healthy, non-draining instances running the same compatible application release.
+- Preserve WebSocket upgrades. Use session affinity only if a verified existing Socket.IO client uses HTTP polling through the load balancer.
+- Configure trusted proxy handling for the actual proxy chain; do not trust arbitrary forwarded headers.
+- Never automatically replay POST, PUT, PATCH or DELETE after an ambiguous upstream failure. The application may have committed the operation even when the response was lost.
+
+### 12.3 Redis and Socket.IO
+
+Redis is introduced for one defined purpose in this phase: the Socket.IO Redis adapter's cross-instance Pub/Sub.
+
+- MongoDB remains authoritative for cooperative data, transactions, farmer ledger, settlements, payments, inventory, devices, gateway records and durable SMS jobs.
+- Do not use Redis as a financial source of truth, durable queue, browser session store, generic application cache, distributed worker lock or replacement for MongoDB.
+- Authenticate the Socket.IO handshake using the established user identity token. Preserve the current stateless eight-hour user JWT contract; do not introduce refresh-token routes or Redis-backed sessions as part of this work.
+- Derive room membership on the server from verified identity, cooperative and role. Never honour arbitrary client-selected privileged room names.
+- Inventory the actual browser Socket.IO consumers and backend publishers/audiences before defining event rooms or changing event names/payloads. Do not invent publishers or audiences.
+- Redis outage must produce an explicit realtime-degraded state. Ordinary HTTP/API operations that do not depend on Redis remain available when their other dependencies permit.
+- Pub/Sub events missed during an outage are not durable or replayed. Clients reload authoritative state through the API after reconnecting.
+- Do not claim cross-instance realtime health for a mixed pool of old in-memory-adapter and new Redis-adapter instances.
+
+### 12.4 SMS worker ownership and provider rate limits
+
+API replica count must not change SMS delivery throughput.
+
+- Separate API-only startup from worker startup. API instances must not each start an SMS worker or low-credit recovery loop.
+- Run one explicitly owned worker process for the existing Mongo-backed queue. Keep durable job state in MongoDB.
+- Preserve conditional job claiming, cooperative-scoped idempotency and the existing queued/processing/sent/failed/unknown semantics.
+- Keep provider rate limiting and credit-block behaviour correct under the configured concurrency. A process-local limiter is not a valid global limit if multiple workers can send concurrently.
+- Do not blindly retry an UNKNOWN provider outcome. Reconcile with provider evidence before any retry.
+- Worker shutdown must account for in-flight provider calls and leave uncertain delivery in an explicit UNKNOWN state rather than silently resending it.
+
+### 12.5 Application lifecycle, readiness and draining
+
+- Make server, Socket.IO, Redis publisher/subscriber clients, scheduler and worker startup explicit and independently owned.
+- Expose separate liveness, API readiness and realtime readiness. Redis Pub/Sub degradation must not be mislabeled as total API failure where normal API routes remain available.
+- Mark an instance draining and remove it from new load-balancer traffic before disconnecting sockets or terminating in-flight requests.
+- Close the HTTP listener, Socket.IO, Redis clients, worker and MongoDB resources once, in a defined order, with a bounded shutdown deadline.
+- Report instance identity, readiness, Redis adapter state, worker heartbeat, queue age, request latency/error rate and drain progress without exposing secrets.
+
+## 13. Tests and verification strategy
+
+### Domain tests
+
+- Cooperative context and ownership enforcement for every domain.
+- Role/capability table including negative tests for every sensitive route.
+- Milk create/correct/reversal, duplicate and historical rate version.
+- Feed multi-item purchase, stock race, cash vs balance, failed transaction rollback, SMS outbox atomicity.
+- Sync replay, partial conflict semantics, tenant mismatch and offline timestamps.
+- Settlement generation and concurrency, field persistence, opening/period/closing values, override, payment state and duplicate payment prevention.
+- Inventory movement roll-forward, restock, threshold and soft-delete exclusion.
+- Device lifecycle, never-seen, stale heartbeat, metadata persistence and cross-cooperative rejection.
+- Administrator POS monitoring, order/transaction views, device management and their route-level role/tenant checks.
+- Android POS request/response compatibility tests that confirm existing endpoints and payloads remain unchanged without building or modifying the Android client.
+
+### Analytics/report tests
+
+- Same fixture data queried through dashboard, monitoring, report and export must produce matching canonical totals.
+- Pending/failed/unknown transactions are excluded from completed operational values.
+- Nairobi midnight, month-end and DST-independent date fixtures.
+- Zero-activity days included in average calculations.
+- Per-farmer average uses distinct farmer denominator.
+- Feed product revenue chart receives real per-product line totals.
+- Settlement report keeps period net separate from opening/closing carry-forward and confirmed payments.
+- `NOT_ENABLED`, `NOT_CONFIGURED`, `DEGRADED`, `OK` and genuine zero states.
+
+### Operational verification
+
+- Pin Node version and test the actual entrypoint/module format.
+- Test worker start/stop and graceful shutdown with in-flight work.
+- Test Mongo transaction behaviour using replica-set-capable test database.
+- Run `npm test`, type/lint commands if present, and route smoke tests against deterministic local configuration. No test result is claimed by this document.
+
+## 14. Implementation sequence
+
+The implementation is the full Version 2 backend, not only the scale-out slice. Work in coherent code batches and reserve the dedicated verification/debug pass for the completed Version 2 changes rather than repeatedly running the entire legacy test suite after each small edit.
+
+1. **Pre-code trace:** map each existing module, UI/API consumer, route, model and persistence path. In particular, classify Android POS routes separately from administrator POS monitoring/device/order routes. Resolve any product rule that code cannot establish.
+2. **First coding batch — SMS and gateway:** repair the existing SMS worker entry point and ownership, gateway authorization freshness, cooperative-scoped queue idempotency, permissions, secret handling, delivery-state safety, provider rate limits and graceful worker stop. Preserve existing provider behaviour and Mongo-backed queue semantics.
+3. **Security and tenant isolation:** complete the route/action permission matrix, active user/cooperative checks, tenant-scoped queries, safe registration, device/cooperative binding without changing Android request formats, mass-assignment protections and Socket.IO room authorization.
+4. **Core operations and ledger:** repair existing farmer, porter, zone, milk, correction and cumulative-total paths. Preserve `Farmer.currentBalance`, `lastLedgerId` and `ledgerUtils.updateFarmerBalance()`; enforce atomic/idempotent writes and reconciliation.
+5. **Feed and inventory:** repair feed purchase cash/balance accounting, idempotency, stock concurrency, product-line attribution and existing feed-budget/settings persistence. Preserve current product-price behaviour and historical sale snapshots.
+6. **Settlements and payments:** align existing schemas, period/opening/closing semantics, payment lifecycle, concurrency, reports and bank exports.
+7. **Management and intelligence:** repair dashboard metrics and failure states, POS administrator monitoring, device administration, order visibility, operational monitoring/tasks, reports/charts/exports and existing Settings/Operating Details.
+8. **Scale-out and lifecycle:** separate API and worker roles, implement Socket.IO Redis Pub/Sub, health/readiness/draining and project load-balancer compatibility. Do not change Android API contracts.
+9. **Dedicated Version 2 verification/debug pass:** run focused new Version 2 tests and integration checks against deterministic data and two independent backend processes where applicable. Do not claim the legacy suite passes unless it is actually run; no code or production readiness is implied by the documents alone.
+
+## 15. Architecture critique: what not to overbuild
+
+- **Do not** rewrite the backend framework or convert to microservices.
+- **Do not** introduce Kafka or event sourcing to fix missing atomic transaction boundaries.
+- **Do not** use Redis as a financial ledger or authoritative queue state.
+- **Do not** add blanket caching before query plans and latency are measured.
+- **Do not** rebuild every dashboard card as a separate endpoint.
+- **Do not** create a general-purpose feature-flag platform; cooperative capabilities can start as a small, typed settings object.
+- **Do not** create a second cash ledger until the cash-sales accounting rule is agreed.
+- **Do not** implement operating-hours fields without inspecting the real Settings UI and confirming their meaning.
+- **Do not** mark optional modules as required or use their absence to reduce health score.
+
+The correct v2 approach is deliberately boring: one source of truth, one set of metric definitions, strict tenant ownership, atomic business commands, honest module status, stable Android POS contracts, useful administrator POS management and tests proving the same numbers across every surface.
+
+## 16. Version 3 roadmap extension
+
+The integrated V2 backend is the base. Roadmap work remains additive and keeps every Android POS contract unchanged.
+
+### 16.1 Dashboard and report enrichment
+
+- `/dashboard/summary` gains structured `feed`, `settlements` and `inventory` blocks using the queries already present in `summaryLayer`. No new dashboard route duplicates those values.
+- `GET /reports/month-over-month` returns the selected month next to the previous month using the same operational, financial and settlement builders. It stays a separate read because computing a second period inside `/reports/monthly` doubled that response time; the comparison carries its own period metadata and `null` changes where no previous value exists.
+- Financial report data adds month `MILK_CREDIT` totals per farmer and a cooperative payout total. Report farmer rows expose actual payout where a ledger credit exists.
+
+### 16.2 Import Center
+
+- `models/importJob.js` stores cooperative-scoped job metadata, mapping, row decisions, summary, initiator and commit result.
+- `services/importers/fileParser.js` parses bounded CSV/XLSX buffers.
+- `services/importers/farmerHandler.js` implements field aliases, auto-mapping, validation, duplicate/conflict detection, create-only commit and explicit bank-field approval.
+- `controllers/importController.js` and `routes/importRoutes.js` expose template, preview, history, detail, commit and error-report endpoints under `/api/imports`.
+- `routes/index.js` mounts imports for `SUPER_ADMIN` and `ADMIN`. `express.json` remains globally limited; the import router applies its own bounded limit for base64 uploads.
+- `AuditLog` gains import actions so successful and failed jobs leave an audit record without storing sensitive row content.
+
+### 16.3 Non-negotiable import rules
+
+1. Cooperative ownership comes from the authenticated user.
+2. Farmer creation reuses `farmerService.createFarmer`; no second farmer model or financial path.
+3. Existing farmers are skipped by default; bank updates require approved field names per row.
+4. Retries return the stored result and the unique farmer-code index prevents duplicate creation.
+5. No balance, ledger, transaction, settlement, payment or receipt write is reachable from the importer.
+6. Bank statement and payment imports are excluded until a reconciliation workflow exists.
+
+## Broadcast SMS result contract
+
+`notificationService.sendBroadcast` resolves recipients from authoritative farmer records before queueing. Return one human-readable result entry per resolved recipient: `name`, optional `farmerCode`, `phone`, and `status` (`queued` or `failed`), with a safe failure reason where one exists. Keep raw farmer ObjectIds and database internals out of the response `details` array. `total`, `queued`, and `failed` must reconcile with the returned entries. Queue acceptance is not provider delivery; API and UI wording must retain that distinction. This is a response contract, not a persistent schema or SMS worker change.

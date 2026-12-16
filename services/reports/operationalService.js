@@ -32,6 +32,8 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
     {
       $match: {
         cooperativeId: coopId,
+        // Reports are management figures: only completed business rows.
+        status: 'completed',
         // Prefer Kenya collectionDate for monthly ops (falls back handled per-facet if needed)
         $or: [
           { collectionDate: { $gte: startDateStr, $lte: endDateStr } },
@@ -116,6 +118,18 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
               totalTransactions: { $sum: '$transactionCount' }
             }
           }
+        ],
+
+        // ── Feed Revenue (cash vs balance, month) ──
+        feedRevenue: [
+          { $match: { type: 'feed' } },
+          {
+            $group: {
+              _id: { paymentMethod: '$paymentMethod', type: '$type' },
+              amount: { $sum: { $ifNull: ['$cost', 0] } },
+              quantity: { $sum: { $ifNull: ['$quantity', 0] } },
+            },
+          },
         ],
 
         // ── Weekly Trend (enriched) ──
@@ -248,7 +262,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
           { $match: { type: 'milk' } },
           {
             $group: {
-              _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+              _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
               litres: { $sum: '$litres' },
               count: { $sum: 1 }
             }
@@ -274,7 +288,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
               transactionCount: { $sum: 1 },
               uniqueFarmers: { $addToSet: '$farmer_id' },
               zones: { $addToSet: '$zone' },
-              days: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } } }
+              days: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } } }
             }
           },
           {
@@ -313,7 +327,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
               _id: '$farmer_id',
               totalLitres: { $sum: '$litres' },
               transactionCount: { $sum: 1 },
-              days: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } } }
+              days: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } } }
             }
           },
           {
@@ -327,6 +341,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
           { $unwind: { path: '$farmerInfo', preserveNullAndEmptyArrays: true } },
           {
             $project: {
+              farmerId: '$_id',
               farmerName: { $ifNull: ['$farmerInfo.name', 'Unknown'] },
               farmerCode: { $ifNull: ['$farmerInfo.farmer_code', ''] },
               totalLitres: 1,
@@ -349,7 +364,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
               _id: '$farmer_id',
               totalLitres: { $sum: '$litres' },
               transactionCount: { $sum: 1 },
-              days: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } } }
+              days: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } } }
             }
           },
           {
@@ -363,6 +378,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
           { $unwind: { path: '$farmerInfo', preserveNullAndEmptyArrays: true } },
           {
             $project: {
+              farmerId: '$_id',
               farmerName: { $ifNull: ['$farmerInfo.name', 'Unknown'] },
               farmerCode: { $ifNull: ['$farmerInfo.farmer_code', ''] },
               totalLitres: 1,
@@ -394,6 +410,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
               _id: '$product_id',
               productName: { $first: '$productInfo.name' },
               totalQuantity: { $sum: '$quantity' },
+              totalCost: { $sum: { $ifNull: ['$cost', 0] } },
               transactionCount: { $sum: 1 }
             }
           },
@@ -401,6 +418,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
             $project: {
               productName: { $ifNull: ['$productName', 'Unknown Product'] },
               totalQuantity: 1,
+              totalCost: 1,
               transactionCount: 1,
               _id: 0
             }
@@ -425,6 +443,19 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
   const topFarmers = data.topFarmers || [];
   const bottomFarmers = data.bottomFarmers || [];
   const productBreakdown = data.productBreakdown || [];
+  const feedRevenueRows = data.feedRevenue || [];
+  const feedRevenue = feedRevenueRows.reduce(
+    (acc, row) => {
+      const amount = Number(row.amount) || 0;
+      const quantity = Number(row.quantity) || 0;
+      acc.totalRevenue += amount;
+      acc.totalQuantity += quantity;
+      if (row._id?.paymentMethod === 'cash') acc.cash += amount;
+      else acc.balance += amount;
+      return acc;
+    },
+    { cash: 0, balance: 0, totalRevenue: 0, totalQuantity: 0 }
+  );
 
   // Additional counts from models
   const allFarmersCount = await Farmer.countDocuments({ cooperativeId: coopId, isActive: true });
@@ -470,6 +501,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
     topFarmers,
     bottomFarmers,
     productBreakdown,
+    feedRevenue,
     allFarmersCount,
     farmersWithDeliveries: farmersWithDeliveriesIds.length,
     farmersNoDeliveries,
@@ -492,6 +524,7 @@ const buildOperational = (data) => {
     topFarmers,
     bottomFarmers,
     productBreakdown,
+    feedRevenue,
     allFarmersCount,
     farmersWithDeliveries,
     farmersNoDeliveries,
@@ -538,6 +571,7 @@ const buildOperational = (data) => {
     },
     farmerPerformance: {
       topFarmers: topFarmers.map(f => ({
+        farmerId: f.farmerId ? String(f.farmerId) : '',
         farmerName: f.farmerName || 'Unknown',
         farmerCode: f.farmerCode || '',
         totalLitres: f.totalLitres || 0,
@@ -546,6 +580,7 @@ const buildOperational = (data) => {
         averageLitresPerDelivery: parseFloat((f.averageLitresPerDelivery || 0).toFixed(2))
       })),
       bottomFarmers: bottomFarmers.map(f => ({
+        farmerId: f.farmerId ? String(f.farmerId) : '',
         farmerName: f.farmerName || 'Unknown',
         farmerCode: f.farmerCode || '',
         totalLitres: f.totalLitres || 0,
@@ -587,6 +622,7 @@ const buildOperational = (data) => {
       productBreakdown: productBreakdown.map(p => ({
         productName: p.productName || 'Unknown',
         totalQuantity: p.totalQuantity || 0,
+        totalCost: p.totalCost || 0,
         transactionCount: p.transactionCount || 0
       }))
     },

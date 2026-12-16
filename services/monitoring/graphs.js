@@ -13,7 +13,13 @@ const getGraphData = async (cooperativeId, range, zoneFilter = null, session = '
         dailyTrend: [
           {
             $group: {
-              _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+              _id: {
+                  $dateToString: {
+                    format: '%Y-%m-%d',
+                    date: '$timestamp_server',
+                    timezone: 'Africa/Nairobi',
+                  },
+                },
               litres: { $sum: '$litres' },
               transactions: { $sum: 1 },
             },
@@ -24,7 +30,7 @@ const getGraphData = async (cooperativeId, range, zoneFilter = null, session = '
         hourly: [
           {
             $group: {
-              _id: { $hour: '$timestamp_server' },
+              _id: { $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
               litres: { $sum: '$litres' },
               transactions: { $sum: 1 },
             },
@@ -134,7 +140,7 @@ const getGraphData = async (cooperativeId, range, zoneFilter = null, session = '
         weekdayPattern: [
           {
             $group: {
-              _id: { $dayOfWeek: '$timestamp_server' },
+              _id: { $dayOfWeek: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
               litres: { $sum: '$litres' },
               transactions: { $sum: 1 },
             },

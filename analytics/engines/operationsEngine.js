@@ -29,8 +29,9 @@ const computeOperations = (context) => {
 
   // Week
   const weekLitres = weekMilk.reduce((s, t) => s + (t.litres || 0), 0);
-  const weekDays = new Set(weekMilk.map(t => t.timestamp_server.toISOString().split('T')[0])).size || 1;
-  const avgWeekDay = weekLitres / weekDays;
+  // The window is a fixed seven calendar days; days without deliveries are
+  // real zeros and must not inflate the daily average.
+  const avgWeekDay = weekLitres / 7;
   const weekFarmers = new Set(weekMilk.map(t => t.farmer_id.toString())).size;
 
   // Month
@@ -78,7 +79,13 @@ const computeOperations = (context) => {
   // Peak hour
   const hourCounts = {};
   for (const t of todayMilk) {
-    const hour = new Date(t.timestamp_server).getHours();
+    const hour = Number(
+      new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Nairobi',
+        hour: '2-digit',
+        hour12: false,
+      }).format(new Date(t.timestamp_server))
+    );
     hourCounts[hour] = (hourCounts[hour] || 0) + 1;
   }
   let peakHour = null;

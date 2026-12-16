@@ -31,7 +31,7 @@ const getFinancial = async (cooperativeId) => {
     };
   } catch (error) {
     logger.error('Financial layer failed', { cooperativeId, error: error.message });
-    return getDefaultFinancial();
+    return { ...getDefaultFinancial(), degraded: true, layerError: error.message };
   }
 };
 

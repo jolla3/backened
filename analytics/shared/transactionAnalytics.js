@@ -11,6 +11,7 @@ const logger = require('../../utils/logger');
 const getMilkTrend = async (coopId, startDate, endDate = null) => {
   const match = {
     type: 'milk',
+    status: 'completed',
     cooperativeId: coopId,
     timestamp_server: { $gte: startDate },
   };
@@ -20,7 +21,13 @@ const getMilkTrend = async (coopId, startDate, endDate = null) => {
     { $match: match },
     {
       $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+        _id: {
+          $dateToString: {
+            format: '%Y-%m-%d',
+            date: '$timestamp_server',
+            timezone: 'Africa/Nairobi',
+          },
+        },
         totalLitres: { $sum: '$litres' },
         transactionCount: { $sum: 1 },
       },
@@ -41,6 +48,7 @@ const getMilkTrend = async (coopId, startDate, endDate = null) => {
 const getFeedTrend = async (coopId, startDate, endDate = null) => {
   const match = {
     type: 'feed',
+    status: 'completed',
     cooperativeId: coopId,
     timestamp_server: { $gte: startDate },
   };
@@ -50,7 +58,13 @@ const getFeedTrend = async (coopId, startDate, endDate = null) => {
     { $match: match },
     {
       $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+        _id: {
+          $dateToString: {
+            format: '%Y-%m-%d',
+            date: '$timestamp_server',
+            timezone: 'Africa/Nairobi',
+          },
+        },
         totalQty: { $sum: '$quantity' },
         totalRevenue: { $sum: '$cost' },
       },
@@ -73,13 +87,20 @@ const getDailyCollectionTrend = async (coopId, startDate) => {
     {
       $match: {
         cooperativeId: coopId,
+        status: 'completed',
         timestamp_server: { $gte: startDate },
       },
     },
     {
       $group: {
         _id: {
-          date: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server' } },
+          date: {
+            $dateToString: {
+              format: '%Y-%m-%d',
+              date: '$timestamp_server',
+              timezone: 'Africa/Nairobi',
+            },
+          },
           type: '$type',
         },
         totalLitres: { $sum: '$litres' },
@@ -121,7 +142,7 @@ const getDailyCollectionTrend = async (coopId, startDate) => {
  * Get porter performance (top 10)
  */
 const getPorterPerformance = async (coopId, startDate = null) => {
-  const match = { type: 'milk', cooperativeId: coopId };
+  const match = { type: 'milk', status: 'completed', cooperativeId: coopId };
   if (startDate) match.timestamp_server = { $gte: startDate };
 
   const result = await Transaction.aggregate([
@@ -168,9 +189,11 @@ const getPorterPerformance = async (coopId, startDate = null) => {
 /**
  * Get top farmers (top 10)
  */
-const getTopFarmers = async (coopId, limit = 10) => {
+const getTopFarmers = async (coopId, limit = 10, startDate = null) => {
+  const match = { type: 'milk', status: 'completed', cooperativeId: coopId };
+  if (startDate) match.timestamp_server = { $gte: startDate };
   const result = await Transaction.aggregate([
-    { $match: { type: 'milk', cooperativeId: coopId } },
+    { $match: match },
     {
       $group: {
         _id: '$farmer_id',
@@ -211,9 +234,11 @@ const getTopFarmers = async (coopId, limit = 10) => {
 /**
  * Get bottom farmers (lowest 10)
  */
-const getBottomFarmers = async (coopId, limit = 10) => {
+const getBottomFarmers = async (coopId, limit = 10, startDate = null) => {
+  const match = { type: 'milk', status: 'completed', cooperativeId: coopId };
+  if (startDate) match.timestamp_server = { $gte: startDate };
   const result = await Transaction.aggregate([
-    { $match: { type: 'milk', cooperativeId: coopId } },
+    { $match: match },
     {
       $group: {
         _id: '$farmer_id',
@@ -255,7 +280,7 @@ const getBottomFarmers = async (coopId, limit = 10) => {
  * Get zone production (from transaction.zone field)
  */
 const getZoneProduction = async (coopId, startDate = null) => {
-  const match = { type: 'milk', cooperativeId: coopId };
+  const match = { type: 'milk', status: 'completed', cooperativeId: coopId };
   if (startDate) match.timestamp_server = { $gte: startDate };
 
   const result = await Transaction.aggregate([
@@ -280,7 +305,7 @@ const getZoneProduction = async (coopId, startDate = null) => {
         avgLitres: { $round: ['$avgLitres', 2] },
       },
     },
-    { $sort: { totalMilk: -1 } },
+    { $sort: { totalLitres: -1 } },
   ]);
 
   return result;
@@ -294,13 +319,14 @@ const getPeakHours = async (coopId, startDate) => {
     {
       $match: {
         type: 'milk',
+        status: 'completed',
         cooperativeId: coopId,
         timestamp_server: { $gte: startDate },
       },
     },
     {
       $group: {
-        _id: { $hour: '$timestamp_server' },
+        _id: { $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
         count: { $sum: 1 },
         totalLitres: { $sum: '$litres' },
         avgLitres: { $avg: '$litres' },
@@ -383,7 +409,13 @@ const getFarmerGrowth = async (coopId, startDate, endDate = null) => {
     { $match: match },
     {
       $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+        _id: {
+          $dateToString: {
+            format: '%Y-%m-%d',
+            date: '$createdAt',
+            timezone: 'Africa/Nairobi',
+          },
+        },
         count: { $sum: 1 },
       },
     },
@@ -404,6 +436,7 @@ const getPaymentMethods = async (coopId, startDate) => {
     {
       $match: {
         type: 'feed',
+        status: 'completed',
         cooperativeId: coopId,
         timestamp_server: { $gte: startDate },
       },
@@ -435,6 +468,7 @@ const getProductSales = async (coopId, startDate) => {
     {
       $match: {
         type: 'feed',
+        status: 'completed',
         cooperativeId: coopId,
         timestamp_server: { $gte: startDate },
         product_id: { $exists: true },
@@ -479,13 +513,14 @@ const getCollectionTimeDistribution = async (coopId, startDate) => {
     {
       $match: {
         type: 'milk',
+        status: 'completed',
         cooperativeId: coopId,
         timestamp_server: { $gte: startDate },
       },
     },
     {
       $group: {
-        _id: { $hour: '$timestamp_server' },
+        _id: { $hour: { date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
         transactions: { $sum: 1 },
         litres: { $sum: '$litres' },
         avgLitres: { $avg: '$litres' },

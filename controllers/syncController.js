@@ -1,4 +1,5 @@
 const syncService = require('../services/syncService');
+const deviceService = require('../services/deviceService');
 const logger = require('../utils/logger');
 
 const postBatch = async (req, res) => {
@@ -24,9 +25,11 @@ const postBatch = async (req, res) => {
       return res.status(400).json({ error: 'batch must be a non-empty array' });
     }
 
-    const result = await syncService.reconcileDeltas(batch, cooperativeId, session);
+    const context = { actorId: adminId, device: req.device };
+    const result = await syncService.reconcileDeltas(batch, cooperativeId, session, context);
 
     await session.commitTransaction();
+    await deviceService.markSynced(req.device);
     res.json(result);
   } catch (error) {
     await session.abortTransaction();
@@ -64,9 +67,11 @@ const postDeltas = async (req, res) => {
       return res.status(400).json({ error: 'deltas must be a non-empty array' });
     }
 
-    const result = await syncService.reconcileDeltas(deltas, cooperativeId, session);
+    const context = { actorId: adminId, device: req.device };
+    const result = await syncService.reconcileDeltas(deltas, cooperativeId, session, context);
 
     await session.commitTransaction();
+    await deviceService.markSynced(req.device);
     res.json(result);
   } catch (error) {
     await session.abortTransaction();

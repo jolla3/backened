@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const http = require('http');
+const mongoose = require('mongoose');
 const cors = require('cors');
 const helmet = require('helmet');
 const compression = require('compression');
@@ -21,9 +22,24 @@ const server = http.createServer(app);
 
 initWebSocket(server);
 
-app.use(cors());
+app.use(cors({
+  origin(origin, callback) {
+    // Allow non-browser clients (Android gateway/POS, curl, server-to-server)
+    if (!origin) return callback(null, true);
+    if (config.CORS_ORIGINS.includes(origin)) return callback(null, true);
+    return callback(new Error('Origin not allowed by CORS'));
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-device-id', 'x-gateway-id', 'x-developer-key', 'x-request-id'],
+  credentials: false,
+  maxAge: 600
+}));
+app.set('trust proxy', 1);
 app.use(helmet());
 app.use(compression());
+// Import previews upload a bounded base64 workbook. This parser runs first and
+// marks the request body as parsed, so the global 1mb parser does not re-read it.
+app.use('/api/imports', express.json({ limit: '9mb' }));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 app.use(correlationMiddleware);
@@ -43,18 +59,23 @@ const startServer = async () => {
     //   startJobRecovery();
     // }
 
-    // Requeue known low-credit unknowns onto celcom route (once at boot)
-    try {
-      const n = await smsService.recoverLowCreditJobs();
-      if (n > 0) {
-        logger.info(`Requeued ${n} low-credit SMS job(s) for Celcom`);
+    const smsWorkerEnabled = process.env.SMS_WORKER_ENABLED !== 'false';
+    if (smsWorkerEnabled) {
+      // Requeue known low-credit unknowns onto celcom route (once at boot)
+      try {
+        const n = await smsService.recoverLowCreditJobs();
+        if (n > 0) {
+          logger.info(`Requeued ${n} low-credit SMS job(s) for Celcom`);
+        }
+      } catch (e) {
+        logger.warn('recoverLowCreditJobs failed at startup', { error: e.message });
       }
-    } catch (e) {
-      logger.warn('recoverLowCreditJobs failed at startup', { error: e.message });
-    }
 
-    await startSmsWorker();
-    logger.info('SMS worker started (Celcom deliveryRoute only)');
+      await startSmsWorker();
+      logger.info('SMS worker started (Celcom deliveryRoute only)');
+    } else {
+      logger.info('SMS worker disabled by SMS_WORKER_ENABLED=false');
+    }
 
     server.listen(PORT, () => {
       logger.info(`Server started on port ${PORT}`);
@@ -67,17 +88,36 @@ const startServer = async () => {
 
 startServer();
 
+let shuttingDown = false;
+
 const shutdown = async (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   logger.info(`${signal} received, shutting down gracefully`);
+
+  // Order matters: stop accepting HTTP work, drain the SMS worker (it may be
+  // mid-provider call), then close Mongo so no write is cut off.
+  try {
+    await new Promise((resolve) => server.close(resolve));
+    logger.info('HTTP server closed');
+  } catch (e) {
+    logger.warn('Error closing HTTP server', { error: e.message });
+  }
+
   try {
     await stopSmsWorker();
   } catch (e) {
     logger.warn('Error stopping SMS worker', { error: e.message });
   }
-  server.close(() => {
-    logger.info('Server closed');
-    process.exit(0);
-  });
+
+  try {
+    await mongoose.disconnect();
+    logger.info('MongoDB connection closed');
+  } catch (e) {
+    logger.warn('Error closing MongoDB connection', { error: e.message });
+  }
+
+  process.exit(0);
 };
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));

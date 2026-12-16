@@ -6,10 +6,12 @@ const {
   getMonthlyPayment,
   exportMonthlySummaryExcel,
   exportBankPaymentExcel,
+  getMonthOverMonth,
 } = require('../controllers/reportController');
 
 // Existing reports
 router.get('/monthly', getMonthly);
+router.get('/month-over-month', getMonthOverMonth);
 router.get('/export', exportCSV);
 
 // Monthly payment (Ledger-based) — preview + Excel

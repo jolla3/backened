@@ -32,12 +32,6 @@ const confirmProvision = async (req, res) => {
       return res.status(401).json({ error: 'Gateway not authenticated' });
     }
 
-    console.log('🔔 CONFIRM REQUEST', {
-      gatewayId: gateway.gatewayId,
-      state: gateway.provisionState,
-      time: new Date().toISOString(),
-    });
-
     const result = await gatewayService.confirmProvision(gateway);
     clearGatewayCache(gateway.gatewayId);
     res.json({ success: true, ...result });
@@ -67,7 +61,11 @@ const rotateToken = async (req, res) => {
   try {
     const { gatewayId } = req.params;
     const audit = { userId: req.user.id, ip: req.ip || req.connection.remoteAddress };
-    const result = await gatewayService.rotateToken(gatewayId, audit);
+    const result = await gatewayService.rotateToken(
+      gatewayId,
+      audit,
+      req.user.cooperativeId || null
+    );
     res.json({ success: true, ...result });
   } catch (error) {
     logger.error('Token rotation failed', { error: error.message });
@@ -78,7 +76,11 @@ const rotateToken = async (req, res) => {
 const confirmRotation = async (req, res) => {
   try {
     const { gatewayId } = req.params;
-    const gateway = await gatewayService.confirmRotation(gatewayId);
+    const gateway = await gatewayService.confirmRotation(
+      gatewayId,
+      req.body?.version,
+      req.user.cooperativeId || null
+    );
     // Also clear the gateway cache because status may have changed
     clearGatewayCache(gatewayId);
     res.json({ success: true, gateway });
@@ -127,9 +129,14 @@ const markSent = async (req, res) => {
 const markFailed = async (req, res) => {
   try {
     const { jobId } = req.params;
-    const { error: errorMsg, providerResponse } = req.body;
+    const { error: errorMsg, providerResponse, retryable, errorCode, nextRetryAt } = req.body;
     const gatewayObjectId = req.gateway._id;
-    const job = await gatewayService.markJobFailed(jobId, gatewayObjectId, errorMsg, providerResponse);
+    const job = await gatewayService.markJobFailed(jobId, gatewayObjectId, errorMsg, {
+      retryable: retryable === true,
+      errorCode,
+      providerResponse,
+      nextRetryAt: nextRetryAt ? new Date(nextRetryAt) : undefined,
+    });
     res.json({ success: true, job });
   } catch (error) {
     logger.error('Mark failed failed', { error: error.message });
@@ -140,7 +147,7 @@ const markFailed = async (req, res) => {
 const getStatus = async (req, res) => {
   try {
     const gatewayId = req.gateway.gatewayId;
-    const gateway = await gatewayService.getGatewayStatus(gatewayId);
+    const gateway = await gatewayService.getGatewayStatus(gatewayId, req.gateway.cooperativeId);
     res.json({ success: true, gateway });
   } catch (error) {
     logger.error('Get status failed', { error: error.message });
@@ -151,7 +158,10 @@ const getStatus = async (req, res) => {
 const retryFailedJob = async (req, res) => {
   try {
     const { jobId } = req.params;
-    const job = await gatewayService.retryFailedJob(jobId);
+    const job = await gatewayService.retryFailedJob(
+      jobId,
+      req.user.cooperativeId || null
+    );
     res.json({ success: true, job });
   } catch (error) {
     logger.error('Retry failed job error', { error: error.message });

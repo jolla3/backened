@@ -1,4 +1,5 @@
 const reportService = require('../services/reportService');
+const comparisonService = require('../services/reports/comparisonService');
 const monthlyPaymentService = require('../services/monthlyPaymentService');
 const {
   createMonthlySummaryWorkbook,
@@ -65,6 +66,25 @@ const getMonthly = async (req, res) => {
     res.json(report);
   } catch (error) {
     logger.error('Get monthly report failed', { error: error.message, coopId: req.user.cooperativeId });
+    res.status(400).json({ error: error.message });
+  }
+};
+
+const getMonthOverMonth = async (req, res) => {
+  try {
+    const year = parseInt(req.query.year) || new Date().getFullYear();
+    const month = parseInt(req.query.month) || new Date().getMonth() + 1;
+    const comparison = await comparisonService.getPeriodComparison(
+      year,
+      month,
+      req.user.cooperativeId
+    );
+    res.json(comparison);
+  } catch (error) {
+    logger.error('Get month-over-month comparison failed', {
+      error: error.message,
+      coopId: req.user.cooperativeId,
+    });
     res.status(400).json({ error: error.message });
   }
 };
@@ -272,6 +292,7 @@ const exportBankPaymentExcel = async (req, res) => {
 
 module.exports = {
   getMonthly,
+  getMonthOverMonth,
   exportCSV,
   getMonthlyPayment,
   exportMonthlySummaryExcel,

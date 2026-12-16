@@ -163,7 +163,7 @@ const getCEOStats = async (cooperativeId) => {
     };
   } catch (error) {
     logger.error('CEOStats failed', { error: error.message, cooperativeId });
-    return getDefaultCEOStats();
+    return { ...getDefaultCEOStats(), degraded: true, layerError: error.message };
   }
 };
 

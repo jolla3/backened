@@ -1188,6 +1188,22 @@ const forecastService = require('./reports/forecastService');
 const executiveKpiBuilder = require('./reports/executiveKpiBuilder');
 const logger = require('../utils/logger');
 
+const attachPayouts = (operational, financial) => {
+  const payouts = financial.farmerPayouts || {};
+  const withPayout = (rows) =>
+    (rows || []).map((row) => ({
+      ...row,
+      // null means no ledger credit exists; 0 would imply a real zero payout.
+      milkCredits: row.farmerId && Object.prototype.hasOwnProperty.call(payouts, row.farmerId)
+        ? payouts[row.farmerId]
+        : null,
+    }));
+  if (operational?.farmerPerformance) {
+    operational.farmerPerformance.topFarmers = withPayout(operational.farmerPerformance.topFarmers);
+    operational.farmerPerformance.bottomFarmers = withPayout(operational.farmerPerformance.bottomFarmers);
+  }
+};
+
 const getMonthlyReport = async (year, month, cooperativeId) => {
   const start = Date.now();
   const logContext = { year, month, cooperativeId };
@@ -1207,8 +1223,14 @@ const getMonthlyReport = async (year, month, cooperativeId) => {
     const settlement = settlementService.buildSettlement(setData);
     const audit = auditService.buildAudit(auditData);
 
+    attachPayouts(operational, financial);
+
     // 3. Build Executive KPIs
     const executiveKpis = executiveKpiBuilder.buildExecutiveKpis(operational, financial, settlement);
+    executiveKpis.actualPayouts = {
+      total: financial.totalMilkCredits || 0,
+      farmersPaid: financial.farmersWithPayouts || 0,
+    };
 
     // 4. Graphs, dashboard, forecast
     const graphs = graphBuilder.buildGraphs(operational, financial, settlement);

@@ -25,9 +25,11 @@ const transactionSchema = new mongoose.Schema({
   timestamp_local: { type: Date, index: true },
   timestamp_server: { type: Date, default: Date.now, index: true },
 
+  // Idempotency is scoped per cooperative so one tenant can never block or
+  // observe another tenant's replay key. Uniqueness is enforced by the compound
+  // index declared at the bottom of this schema.
   idempotency_key: {
     type: String,
-    unique: true,
     index: true,
   },
   soft_delta: { type: Number, default: 0 },
@@ -150,6 +152,18 @@ transactionSchema.index({
 });
 transactionSchema.index({ cooperativeId: 1, createdBy: 1, timestamp_server: -1 });
 transactionSchema.index({ cooperativeId: 1, purchaseId: 1 });
+// Reporting/analytics: completed business rows by type and Nairobi business date.
+transactionSchema.index({ cooperativeId: 1, type: 1, status: 1, timestamp_server: -1 });
+transactionSchema.index({ cooperativeId: 1, type: 1, status: 1, collectionDate: 1 });
+transactionSchema.index({ cooperativeId: 1, type: 1, status: 1, zone: 1, timestamp_server: -1 });
+transactionSchema.index({ device_id: 1, timestamp_server: -1 });
+transactionSchema.index(
+  { cooperativeId: 1, idempotency_key: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { idempotency_key: { $type: 'string', $gt: '' } },
+  }
+);
 
 // One milk entry per farmer per date + shift
 transactionSchema.index(

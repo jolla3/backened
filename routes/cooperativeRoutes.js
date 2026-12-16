@@ -9,7 +9,7 @@ router.use(authMiddleware);
 // ─── GET /coop – anyone authenticated can view their coop ──
 router.get('/', cooperativeController.getProfile);
 
-// ─── PUT /coop – only SUPER_ADMIN can update ──────────
-router.put('/', roleCheck('SUPER_ADMIN'), cooperativeController.updateProfile);
+// ─── PUT /coop – administrators can update ──────────
+router.put('/', roleCheck('SUPER_ADMIN', 'ADMIN'), cooperativeController.updateProfile);
 
 module.exports = router;

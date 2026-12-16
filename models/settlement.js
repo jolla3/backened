@@ -66,6 +66,17 @@ const settlementSchema = new mongoose.Schema(
     // Period-only net (gross + bonuses + adjustments - deductions)
     netPayable: { type: Number, required: true, default: 0 },
 
+    // Canonical position fields. The legacy aliases below are persisted
+    // deliberately because existing browser reports read them; they always
+    // mirror these canonical values.
+    periodNet: { type: Number, default: 0 },
+    closingBalance: { type: Number, default: 0 },
+    amountPayable: { type: Number, default: 0 },
+    amountOwedToCoop: { type: Number, default: 0 },
+    payableToFarmer: { type: Number, default: 0 },
+    amountOwedByFarmer: { type: Number, default: 0 },
+    netPosition: { type: Number, default: 0 },
+
     // Carry-in from before periodStart + period net
     openingBalance: { type: Number, default: 0 },
     totalPayable: { type: Number, required: true, default: 0 },

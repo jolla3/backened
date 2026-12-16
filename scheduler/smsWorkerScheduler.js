@@ -28,7 +28,10 @@ const stopSmsWorker = async () => {
   logger.info('SMS worker scheduler stopped');
 };
 
+const isSmsWorkerStarted = () => started;
+
 module.exports = {
   startSmsWorker,
   stopSmsWorker,
+  isSmsWorkerStarted,
 };

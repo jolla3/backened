@@ -156,6 +156,54 @@ const getPendingOverrides = async (req, res) => {
   }
 };
 
+// Payment lifecycle: pending record -> confirmed cash movement.
+const recordPayment = async (req, res) => {
+  try {
+    const { settlementId } = req.params;
+    const { amount, method, reference, externalReference, notes } = req.body;
+    const cooperativeId = req.user.cooperativeId;
+    const userId = req.user.id;
+    const idempotencyKey =
+      req.body?.idempotencyKey ||
+      req.get('x-idempotency-key') ||
+      req.get('x-request-id');
+
+    const result = await settlementService.recordPayment(
+      settlementId,
+      { amount, method, reference, externalReference, notes },
+      userId,
+      cooperativeId,
+      req.ip,
+      idempotencyKey
+    );
+    return res.status(201).json(result);
+  } catch (error) {
+    logger.error('Record payment failed', { error: error.message });
+    return res.status(400).json({ error: error.message });
+  }
+};
+
+const confirmPayment = async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+    const { externalReference } = req.body;
+    const cooperativeId = req.user.cooperativeId;
+    const userId = req.user.id;
+
+    const result = await settlementService.confirmPayment(
+      paymentId,
+      userId,
+      externalReference,
+      cooperativeId,
+      req.ip
+    );
+    return res.status(200).json(result);
+  } catch (error) {
+    logger.error('Confirm payment failed', { error: error.message });
+    return res.status(400).json({ error: error.message });
+  }
+};
+
 const getFarmerSettlements = async (req, res) => {
   try {
     const { farmerId } = req.params;
@@ -197,4 +245,6 @@ module.exports = {
   getBatchSettlements,
   getPendingOverrides,
   getFarmerSettlements,
+  recordPayment,
+  confirmPayment,
 };

@@ -72,7 +72,8 @@ const smsGatewaySchema = new mongoose.Schema({
   lastPoll: { type: Date },
 
   // ─── Provisioning & Secret ──────────────────────────────
-  plainSecret: { type: String, default: null },
+  // Only SHA-256 hashes are stored. The plaintext secret is returned once at
+  // issuance and is never persisted.
   secretRetrievedAt: { type: Date, default: null },
 
   // ─── Provisioning state (ADDED) ────────────────────────
@@ -84,7 +85,6 @@ const smsGatewaySchema = new mongoose.Schema({
 
   // ─── Staged rotation fields (ADDED) ────────────────────
   stagedSecretToken: { type: String },
-  stagedPlainSecret: { type: String },
   stagedSecretIssuedAt: { type: Date },
   stagedSecretVersion: { type: Number },
 
