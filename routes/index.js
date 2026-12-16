@@ -24,6 +24,7 @@ const { authMiddleware, roleCheck } = require('../middlewares/authMiddleware');
 const developerRoutes = require('./developerRoutes');
 const gatewayRoutes = require('./gatewayRoutes');
 const deductionRoutes = require('./deductionRoutes');
+const importRoutes = require('./importRoutes');
 
 router.use('/dev', developerRoutes);
 // Public routes
@@ -36,6 +37,7 @@ router.use('/users', userRoutes);
 const BACK_OFFICE = ['SUPER_ADMIN', 'ADMIN', 'MANAGER', 'ACCOUNTANT'];
 
 router.use('/farmers', authMiddleware, roleCheck(...BACK_OFFICE), farmerRoutes);
+router.use('/imports', authMiddleware, roleCheck('SUPER_ADMIN', 'ADMIN'), importRoutes);
 router.use('/porters', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN'), porterRoutes);
 router.use('/milk', authMiddleware, roleCheck(...BACK_OFFICE), milkRoutes);
 router.use('/inventory', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN','MANAGER'), inventoryRoutes);

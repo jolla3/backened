@@ -221,6 +221,23 @@ Administrator broadcast SMS supports two cooperative-scoped audiences:
 
 The backend resolves the audience from persisted `Transaction` records, deduplicates by farmer ID, and excludes pending/failed transactions. Each qualifying farmer receives at most one broadcast job. The frontend selection is not an authorization or recipient source. Omitting `audience` remains backward-compatible and means `all`. Existing SMS queue, idempotency, provider and delivery semantics do not change.
 
+### 4.12 Version 3 roadmap: dashboard, reports and farmer onboarding
+
+The integrated V2 backend is extended additively for three capabilities:
+
+- **Dashboard summary enrichment.** `/dashboard/summary` additionally exposes structured feed revenue/quantity, low-stock count, and open settlement count/amount from queries already used for its alert strings. Existing fields keep their meaning.
+- **Report comparison and actual payouts.** Monthly reports add previous-month comparison built from the same operational, financial and settlement builders, plus farmer payout totals from `MILK_CREDIT` ledger entries. Payout is never inferred from litres or a fixed rate.
+- **Centralized Import Center.** One import engine with a farmer handler supports XLSX/CSV templates, column mapping, server-side validation, duplicate and conflict preview, selective create-only commit, explicit bank-field approval for existing farmers, idempotent retries, history and downloadable row errors.
+
+Import boundaries:
+
+- cooperative ownership comes from `req.user.cooperativeId`;
+- imports are restricted to `SUPER_ADMIN` and `ADMIN`;
+- farmer imports write master data and supported bank fields only;
+- balances, ledger entries, milk transactions, settlements, payments and receipts are never written;
+- uploaded row contents and account numbers are not logged;
+- bank statements and payment imports remain future work under a separate reconciliation workflow.
+
 ## 5. Cross-cutting invariants
 
 1. **Tenant boundary:** every read/write is scoped to `cooperativeId` unless explicitly platform-level.

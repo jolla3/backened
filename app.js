@@ -37,6 +37,9 @@ app.use(cors({
 app.set('trust proxy', 1);
 app.use(helmet());
 app.use(compression());
+// Import previews upload a bounded base64 workbook. This parser runs first and
+// marks the request body as parsed, so the global 1mb parser does not re-read it.
+app.use('/api/imports', express.json({ limit: '9mb' }));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 app.use(correlationMiddleware);

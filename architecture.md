@@ -543,3 +543,31 @@ The implementation is the full Version 2 backend, not only the scale-out slice. 
 - **Do not** mark optional modules as required or use their absence to reduce health score.
 
 The correct v2 approach is deliberately boring: one source of truth, one set of metric definitions, strict tenant ownership, atomic business commands, honest module status, stable Android POS contracts, useful administrator POS management and tests proving the same numbers across every surface.
+
+## 16. Version 3 roadmap extension
+
+The integrated V2 backend is the base. Roadmap work remains additive and keeps every Android POS contract unchanged.
+
+### 16.1 Dashboard and report enrichment
+
+- `/dashboard/summary` gains structured `feed`, `settlements` and `inventory` blocks using the queries already present in `summaryLayer`. No new dashboard route duplicates those values.
+- Monthly report generation computes a previous-month comparison from the previous period's operational, financial and settlement data. The comparison carries its own period metadata.
+- Financial report data adds month `MILK_CREDIT` totals per farmer and a cooperative payout total. Report farmer rows expose actual payout where a ledger credit exists.
+
+### 16.2 Import Center
+
+- `models/importJob.js` stores cooperative-scoped job metadata, mapping, row decisions, summary, initiator and commit result.
+- `services/importers/fileParser.js` parses bounded CSV/XLSX buffers.
+- `services/importers/farmerHandler.js` implements field aliases, auto-mapping, validation, duplicate/conflict detection, create-only commit and explicit bank-field approval.
+- `controllers/importController.js` and `routes/importRoutes.js` expose template, preview, history, detail, commit and error-report endpoints under `/api/imports`.
+- `routes/index.js` mounts imports for `SUPER_ADMIN` and `ADMIN`. `express.json` remains globally limited; the import router applies its own bounded limit for base64 uploads.
+- `AuditLog` gains import actions so successful and failed jobs leave an audit record without storing sensitive row content.
+
+### 16.3 Non-negotiable import rules
+
+1. Cooperative ownership comes from the authenticated user.
+2. Farmer creation reuses `farmerService.createFarmer`; no second farmer model or financial path.
+3. Existing farmers are skipped by default; bank updates require approved field names per row.
+4. Retries return the stored result and the unique farmer-code index prevents duplicate creation.
+5. No balance, ledger, transaction, settlement, payment or receipt write is reachable from the importer.
+6. Bank statement and payment imports are excluded until a reconciliation workflow exists.

@@ -130,6 +130,31 @@ const fetchFinancialData = async (year, month, cooperativeId, farmerIds = []) =>
     }
   }
 
+  // ── Actual milk payouts credited in this period (ledger, not litres × rate) ──
+  const payoutRows = await Ledger.aggregate([
+    {
+      $match: {
+        cooperativeId: coopId,
+        type: 'MILK_CREDIT',
+        timestamp: { $gte: startDate, $lte: endDate },
+      },
+    },
+    {
+      $group: {
+        _id: '$farmerId',
+        total: { $sum: '$amount' },
+        entries: { $sum: 1 },
+      },
+    },
+  ]);
+  const farmerPayouts = {};
+  let totalMilkCredits = 0;
+  for (const row of payoutRows) {
+    const amount = Number(row.total) || 0;
+    farmerPayouts[row._id.toString()] = amount;
+    totalMilkCredits += amount;
+  }
+
   // Current-wallet distribution (KES). Buckets are inclusive of the lower
   // bound and exclusive of the upper bound, except the outer buckets.
   const bucketDefs = [
@@ -163,7 +188,10 @@ const fetchFinancialData = async (year, month, cooperativeId, farmerIds = []) =>
     debtDetails,
     feedRevenueByProduct,
     farmerSummaries,
-    farmerBalances: farmerBalancesMap
+    farmerBalances: farmerBalancesMap,
+    farmerPayouts,
+    totalMilkCredits,
+    farmersWithPayouts: payoutRows.length,
   };
 };
 
@@ -397,7 +425,10 @@ const buildFinancial = (data) => {
     debtDetails: data.debtDetails || [],
     feedRevenueByProduct: data.feedRevenueByProduct || [],
     farmerSummaries: data.farmerSummaries || {},
-    farmerBalances: data.farmerBalances || {}
+    farmerBalances: data.farmerBalances || {},
+    farmerPayouts: data.farmerPayouts || {},
+    totalMilkCredits: data.totalMilkCredits || 0,
+    farmersWithPayouts: data.farmersWithPayouts || 0,
   };
 };
 
