@@ -299,3 +299,7 @@ Multi-instance readiness, project load-balancer integration, Socket.IO cross-ins
 Version 2 is the complete Dairy Hub cooperative platform improvement, not a load-balancer-only release. The administrator web experience, including its POS monitoring/device/order areas, remains in scope. The Android POS client and the existing API interface it consumes remain compatibility-protected. Infrastructure changes may route the same public API traffic to multiple identical backend instances, but they do not redefine the Android integration.
 
 The detailed source-level findings are recorded in `AUDIT-v2.md`. The target design, implementation sequence and verification strategy are in `architecture.md`.
+
+## Broadcast SMS recipient-level results
+
+A cooperative administrator must be able to inspect the recipients selected for a broadcast without seeing internal database identifiers. The broadcast result identifies each recipient using the farmer name, farmer code when available, and phone number, and reports whether that recipient was queued or failed. Overall `total`, `queued`, and `failed` counts must reconcile with the per-recipient entries. A queued SMS is not proof of provider delivery; the API and interface must not label queue acceptance as sent or delivered. Raw MongoDB ObjectIds must not be included in admin-facing recipient details.

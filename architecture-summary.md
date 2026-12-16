@@ -67,3 +67,8 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 6. Run a dedicated Version 2 verification/debug pass. Do not claim unexecuted tests or production readiness.
 
 **Scope rule:** this is the complete Version 2 plan. It is not reduced to load balancing, Redis or SMS, and it does not require changing or rebuilding the Android POS client.
+
+## Notification result contract
+
+- Broadcast details are readable recipient records: farmer name, optional farmer code, phone and per-recipient queue status. Do not return or render MongoDB ObjectIds in admin-facing recipient details.
+- `queued` means accepted into the SMS queue, not delivered to the handset. Keep total, queued and failed counts aligned with per-recipient statuses.

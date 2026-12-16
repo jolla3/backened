@@ -571,3 +571,7 @@ The integrated V2 backend is the base. Roadmap work remains additive and keeps e
 4. Retries return the stored result and the unique farmer-code index prevents duplicate creation.
 5. No balance, ledger, transaction, settlement, payment or receipt write is reachable from the importer.
 6. Bank statement and payment imports are excluded until a reconciliation workflow exists.
+
+## Broadcast SMS result contract
+
+`notificationService.sendBroadcast` resolves recipients from authoritative farmer records before queueing. Return one human-readable result entry per resolved recipient: `name`, optional `farmerCode`, `phone`, and `status` (`queued` or `failed`), with a safe failure reason where one exists. Keep raw farmer ObjectIds and database internals out of the response `details` array. `total`, `queued`, and `failed` must reconcile with the returned entries. Queue acceptance is not provider delivery; API and UI wording must retain that distinction. This is a response contract, not a persistent schema or SMS worker change.
