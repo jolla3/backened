@@ -154,7 +154,14 @@ const getSummary = async (cooperativeId) => {
             collectionDate: { $gte: currentMonthStart },
           },
         },
-        { $group: { _id: null, total: { $sum: '$cost' } } },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: '$cost' },
+            quantity: { $sum: '$quantity' },
+            count: { $sum: 1 },
+          },
+        },
       ]),
       Settlement.countDocuments({
         cooperativeId: cooperative._id,
@@ -234,6 +241,8 @@ const getSummary = async (cooperativeId) => {
 
     // ─── 10. Alerts ─────────────────────────────────────────────────
     const feedRevenueMonth = feedRevenue[0]?.total || 0;
+    const feedQuantityMonth = feedRevenue[0]?.quantity || 0;
+    const feedTransactionsMonth = feedRevenue[0]?.count || 0;
     const alerts = {};
 
     // Production alert
@@ -342,6 +351,20 @@ const getSummary = async (cooperativeId) => {
         averageLitresPerActiveFarmer: avgPerActiveFarmer,
         litresPerPorter,
       },
+      feed: {
+        monthRevenue: Math.round(feedRevenueMonth),
+        monthQuantity: Math.round(feedQuantityMonth * 100) / 100,
+        monthTransactions: feedTransactionsMonth,
+      },
+      settlements: {
+        openCount: pendingSettlements,
+        openPayable: openSettlementPayable,
+        expectedSettlement,
+        status: settlementStatus,
+      },
+      inventory: {
+        lowStockCount,
+      },
       alerts,
       kpi,
       summary: { status, headline },
@@ -395,6 +418,20 @@ const getDefaultSummary = () => ({
     litresPerTransaction: 0,
     averageLitresPerActiveFarmer: 0,
     litresPerPorter: 0,
+  },
+  feed: {
+    monthRevenue: 0,
+    monthQuantity: 0,
+    monthTransactions: 0,
+  },
+  settlements: {
+    openCount: 0,
+    openPayable: 0,
+    expectedSettlement: 0,
+    status: 'unknown',
+  },
+  inventory: {
+    lowStockCount: 0,
   },
   alerts: {
     production: { status: 'ok', message: 'No production alerts' },

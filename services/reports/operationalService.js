@@ -341,6 +341,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
           { $unwind: { path: '$farmerInfo', preserveNullAndEmptyArrays: true } },
           {
             $project: {
+              farmerId: '$_id',
               farmerName: { $ifNull: ['$farmerInfo.name', 'Unknown'] },
               farmerCode: { $ifNull: ['$farmerInfo.farmer_code', ''] },
               totalLitres: 1,
@@ -377,6 +378,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
           { $unwind: { path: '$farmerInfo', preserveNullAndEmptyArrays: true } },
           {
             $project: {
+              farmerId: '$_id',
               farmerName: { $ifNull: ['$farmerInfo.name', 'Unknown'] },
               farmerCode: { $ifNull: ['$farmerInfo.farmer_code', ''] },
               totalLitres: 1,
@@ -569,6 +571,7 @@ const buildOperational = (data) => {
     },
     farmerPerformance: {
       topFarmers: topFarmers.map(f => ({
+        farmerId: f.farmerId ? String(f.farmerId) : '',
         farmerName: f.farmerName || 'Unknown',
         farmerCode: f.farmerCode || '',
         totalLitres: f.totalLitres || 0,
@@ -577,6 +580,7 @@ const buildOperational = (data) => {
         averageLitresPerDelivery: parseFloat((f.averageLitresPerDelivery || 0).toFixed(2))
       })),
       bottomFarmers: bottomFarmers.map(f => ({
+        farmerId: f.farmerId ? String(f.farmerId) : '',
         farmerName: f.farmerName || 'Unknown',
         farmerCode: f.farmerCode || '',
         totalLitres: f.totalLitres || 0,

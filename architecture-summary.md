@@ -47,6 +47,16 @@ The existing broadcast flow supports **All active farmers** and **Farmers who de
 
 One stable public API host routes to multiple identical backend API instances through the project load balancer. Socket.IO cross-instance delivery uses project-owned Redis Pub/Sub. The existing Mongo-backed SMS queue has one explicitly owned worker process independent of API replica count. The Android client sees the same host and API contract as before; administrator/browser APIs may evolve with coordinated frontend changes.
 
+## Version 3 roadmap extension
+
+The integrated V2 backend is extended additively:
+
+- dashboard summary exposes structured feed, low-stock and open-settlement blocks;
+- monthly reports include ledger-derived actual payouts, and `/reports/month-over-month` compares the selected month with the previous one;
+- `/api/imports` provides a shared import engine with a farmer handler, cooperative-scoped jobs, XLSX/CSV parsing, validation, duplicate/conflict preview, create-only commit, explicit bank-field approval, idempotent retries, history and downloadable errors.
+
+Farmer imports never write balances, ledger entries, milk transactions, settlements, payments or receipts. No Android POS contract changes. Bank statement and payment imports remain future reconciliation work.
+
 ## Implementation order
 
 1. Complete the route-to-consumer and persistence trace, especially Android POS versus administrator POS.
