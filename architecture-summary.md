@@ -1,7 +1,8 @@
 # Dairy Cooperative Platform — Version 2 Architecture Summary
 
 **Backend:** `jolla3/backened`  
-**Source baseline:** `main` at `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**Original architecture-plan baseline:** `main` at `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**Current POS source cross-check:** `main` at `5d317bdfa2eafc8e39cb04a0be8d63ee0c5e7226` (16 December 2026; scoped review).
 **Status:** Integrated product and backend architecture plan. This is not a claim that implementation or production verification is complete.
 
 ## Read this first
@@ -10,6 +11,8 @@
 - [architecture.md](./architecture.md): backend domains, data contracts, security, POS surface boundary, scale-out topology, worker ownership and implementation sequence.
 - [AUDIT-v2.md](./AUDIT-v2.md): source-backed backend findings and remediation evidence.
 - [backend-impact-register.md](./backend-impact-register.md): detailed scale-out-specific source findings.
+- [POS-SYSTEM-AUDIT.md](./POS-SYSTEM-AUDIT.md): scoped current POS/mobile implementation audit.
+- [POS-IMPROVEMENT-PLAN.md](./POS-IMPROVEMENT-PLAN.md): ordered remediation with plan critique and release gates.
 - [scale-out-migration-runbook.md](./scale-out-migration-runbook.md): controlled infrastructure rollout, monitoring and rollback.
 - [scale-out-test-matrix.md](./scale-out-test-matrix.md): multi-instance, compatibility and failure verification.
 
@@ -72,3 +75,7 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 
 - Broadcast details are readable recipient records: farmer name, optional farmer code, phone and per-recipient queue status. Do not return or render MongoDB ObjectIds in admin-facing recipient details.
 - `queued` means accepted into the SMS queue, not delivered to the handset. Keep total, queued and failed counts aligned with per-recipient statuses.
+
+## POS implementation review
+
+The POS audit is a scoped implementation cross-check against the 16 December 2026 main revision. It supplements this target architecture and does not replace the original scale-out audit or claim that the whole backend has been re-audited.

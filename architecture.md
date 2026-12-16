@@ -1,7 +1,8 @@
 # Dairy Cooperative Backend — Architecture (v2)
 
 **Repository:** `jolla3/backened`  
-**Reviewed source baseline:** `main` at `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**Original architecture-review baseline:** `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**POS implementation cross-check:** `main` at `5d317bdfa2eafc8e39cb04a0be8d63ee0c5e7226` (16 December 2026); findings are scoped to POS/mobile integration.
 **Architecture direction:** modular monolith with explicit domain contracts, transaction boundaries and cooperative capability configuration.  
 **Status:** target architecture and v2 correction plan. This is not a claim that the target has already been implemented.
 
@@ -575,3 +576,14 @@ The integrated V2 backend is the base. Roadmap work remains additive and keeps e
 ## Broadcast SMS result contract
 
 `notificationService.sendBroadcast` resolves recipients from authoritative farmer records before queueing. Return one human-readable result entry per resolved recipient: `name`, optional `farmerCode`, `phone`, and `status` (`queued` or `failed`), with a safe failure reason where one exists. Keep raw farmer ObjectIds and database internals out of the response `details` array. `total`, `queued`, and `failed` must reconcile with the returned entries. Queue acceptance is not provider delivery; API and UI wording must retain that distinction. This is a response contract, not a persistent schema or SMS worker change.
+
+## POS implementation review reference (16 December 2026)
+
+This architecture document describes the intended Version 2 boundaries and target behavior. It must not be read as proof that every POS reliability rule is already implemented.
+
+- Current source findings: POS-SYSTEM-AUDIT.md.
+- Sequenced remediation and acceptance gates: POS-IMPROVEMENT-PLAN.md.
+- Android client API compatibility remains protected. Administrator POS APIs/screens may be changed additively after their actual consumers are traced.
+- The mobile printer is not integrated. Physical printer work remains blocked on the delivered terminal model and official vendor SDK; see the DairyPOS repository's POS-HARDWARE-INTEGRATION.md.
+
+The POS source cross-check is intentionally scoped and does not replace the historical scale-out review in backend-impact-register.md.

@@ -2,7 +2,8 @@
 
 **Product:** multi-tenant dairy cooperative operations and accounting platform  
 **Backend repository:** `jolla3/backened`  
-**Source baseline reviewed:** `main` at `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**Initial source-audit baseline:** `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**POS integration source cross-check:** `main` at `5d317bdfa2eafc8e39cb04a0be8d63ee0c5e7226` (16 December 2026; scoped to POS/mobile integration, not a full re-audit of every backend requirement).
 **Document status:** revised from the v1 source audit. Requirements marked `CONFIRM` are not implementation-ready until the named business decision is agreed.
 
 ---
