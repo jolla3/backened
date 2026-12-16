@@ -33,7 +33,7 @@ const periodMetrics = async (year, month, cooperativeId) => {
   const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
   const endDateStr = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
-  const [milk, feed, payouts, settlements] = await Promise.all([
+  const [milk, feed, payouts, feedLedger, settlements] = await Promise.all([
     Transaction.aggregate([
       {
         $match: {
@@ -76,7 +76,6 @@ const periodMetrics = async (year, month, cooperativeId) => {
       {
         $group: {
           _id: null,
-          revenue: { $sum: { $ifNull: ['$cost', 0] } },
           quantity: { $sum: { $ifNull: ['$quantity', 0] } },
         },
       },
@@ -94,6 +93,24 @@ const periodMetrics = async (year, month, cooperativeId) => {
           _id: null,
           total: { $sum: '$amount' },
           farmers: { $addToSet: '$farmerId' },
+        },
+      },
+    ]),
+    // Feed revenue is read from the ledger, matching the monthly report's
+    // cooperativeRevenue block. Transaction cost is not used because a single
+    // FEED_DEBIT row can settle several receipts, which would understate revenue.
+    Ledger.aggregate([
+      {
+        $match: {
+          cooperativeId: coopId,
+          type: { $in: ['FEED_DEBIT', 'FEED_CASH_SALE'] },
+          timestamp: { $gte: periodStart, $lte: periodEnd },
+        },
+      },
+      {
+        $group: {
+          _id: '$type',
+          amount: { $sum: { $abs: '$amount' } },
         },
       },
     ]),
@@ -118,13 +135,15 @@ const periodMetrics = async (year, month, cooperativeId) => {
     }
   }
 
+  const feedRevenue = feedLedger.reduce((total, row) => total + (Number(row.amount) || 0), 0);
+
   return {
     milkLitres: milk[0]?.litres || 0,
     milkTransactions: milk[0]?.transactions || 0,
     activeFarmers: milk[0]?.farmerIds?.length || 0,
     milkPayout: payouts[0]?.total || 0,
     farmersPaid: payouts[0]?.farmers?.length || 0,
-    feedRevenue: feed[0]?.revenue || 0,
+    feedRevenue,
     feedQuantity: feed[0]?.quantity || 0,
     settlementsPaid: paid,
     settlementsPending: pending,

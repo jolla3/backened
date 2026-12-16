@@ -52,7 +52,7 @@ One stable public API host routes to multiple identical backend API instances th
 The integrated V2 backend is extended additively:
 
 - dashboard summary exposes structured feed, low-stock and open-settlement blocks;
-- monthly reports include previous-month comparison and ledger-derived actual payouts;
+- monthly reports include ledger-derived actual payouts, and `/reports/month-over-month` compares the selected month with the previous one;
 - `/api/imports` provides a shared import engine with a farmer handler, cooperative-scoped jobs, XLSX/CSV parsing, validation, duplicate/conflict preview, create-only commit, explicit bank-field approval, idempotent retries, history and downloadable errors.
 
 Farmer imports never write balances, ledger entries, milk transactions, settlements, payments or receipts. No Android POS contract changes. Bank statement and payment imports remain future reconciliation work.

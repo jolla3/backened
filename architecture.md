@@ -551,7 +551,7 @@ The integrated V2 backend is the base. Roadmap work remains additive and keeps e
 ### 16.1 Dashboard and report enrichment
 
 - `/dashboard/summary` gains structured `feed`, `settlements` and `inventory` blocks using the queries already present in `summaryLayer`. No new dashboard route duplicates those values.
-- Monthly report generation computes a previous-month comparison from the previous period's operational, financial and settlement data. The comparison carries its own period metadata.
+- `GET /reports/month-over-month` returns the selected month next to the previous month using the same operational, financial and settlement builders. It stays a separate read because computing a second period inside `/reports/monthly` doubled that response time; the comparison carries its own period metadata and `null` changes where no previous value exists.
 - Financial report data adds month `MILK_CREDIT` totals per farmer and a cooperative payout total. Report farmer rows expose actual payout where a ledger credit exists.
 
 ### 16.2 Import Center

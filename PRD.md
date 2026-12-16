@@ -226,7 +226,7 @@ The backend resolves the audience from persisted `Transaction` records, deduplic
 The integrated V2 backend is extended additively for three capabilities:
 
 - **Dashboard summary enrichment.** `/dashboard/summary` additionally exposes structured feed revenue/quantity, low-stock count, and open settlement count/amount from queries already used for its alert strings. Existing fields keep their meaning.
-- **Report comparison and actual payouts.** Monthly reports add previous-month comparison built from the same operational, financial and settlement builders, plus farmer payout totals from `MILK_CREDIT` ledger entries. Payout is never inferred from litres or a fixed rate.
+- **Report comparison and actual payouts.** A dedicated `GET /reports/month-over-month` compares the selected month with the previous one using the same operational, financial and settlement builders, so the main monthly report keeps its current response time. Monthly reports also add farmer payout totals from `MILK_CREDIT` ledger entries. Payout is never inferred from litres or a fixed rate, and a farmer with no credit shows no value rather than zero.
 - **Centralized Import Center.** One import engine with a farmer handler supports XLSX/CSV templates, column mapping, server-side validation, duplicate and conflict preview, selective create-only commit, explicit bank-field approval for existing farmers, idempotent retries, history and downloadable row errors.
 
 Import boundaries:
