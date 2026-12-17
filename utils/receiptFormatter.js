@@ -3,7 +3,8 @@
  * No database calls, no business logic, no side effects.
  */
 
-const SEPARATOR = '='.repeat(40);
+const THERMAL_WIDTH = 32;
+const SEPARATOR = '-'.repeat(THERMAL_WIDTH);
 
 // ─── Cooperative helpers ────────────────────────────────────
 
@@ -238,6 +239,75 @@ function buildFarmerLine(farmerName, farmerCode) {
   return 'Farmer';
 }
 
+function wrapThermalText(value, width = THERMAL_WIDTH) {
+  const normalized = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return [];
+
+  const lines = [];
+  let current = '';
+  for (const word of normalized.split(' ')) {
+    if (word.length > width) {
+      if (current) { lines.push(current); current = ''; }
+      for (let index = 0; index < word.length; index += width) {
+        lines.push(word.slice(index, index + width));
+      }
+    } else if (!current) {
+      current = word;
+    } else if (current.length + 1 + word.length <= width) {
+      current += ' ' + word;
+    } else {
+      lines.push(current);
+      current = word;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+function formatThermalAmount(amount) {
+  const value = Number(amount ?? 0);
+  if (!Number.isFinite(value)) return '0';
+  return value.toLocaleString('en-KE', {
+    minimumFractionDigits: Number.isInteger(value) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function formatThermalDate(dateInput) {
+  if (dateInput == null || dateInput === '') return '';
+  try {
+    const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
+    if (!isValidDate(date)) return '';
+    return new Intl.DateTimeFormat('en-KE', {
+      timeZone: 'Africa/Nairobi',
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(date).replace(/,/g, '');
+  } catch {
+    return '';
+  }
+}
+
+function formatThermalFeedItem(item = {}) {
+  const name = String(item.productName || item.name || 'Item').replace(/\s+/g, ' ').trim();
+  const quantity = formatQuantity(item.quantity, item.unit);
+  const quantityNumber = Number(item.quantity || 0);
+  const unitPrice = Number(item.unitPrice || 0);
+  const lineTotal = Number(item.lineTotal != null ? item.lineTotal : quantityNumber * unitPrice);
+  const details = [
+    quantity,
+    '@' + formatThermalAmount(unitPrice) + '=' + formatThermalAmount(lineTotal),
+  ].filter(Boolean).join(' ');
+
+  if (!details) return wrapThermalText(name);
+  if (name.length + 1 + details.length <= THERMAL_WIDTH) return [name + ' ' + details];
+
+  // Preserve the full product name when a single combined row will not fit.
+  return wrapThermalText(name).concat(wrapThermalText(details));
+}
 // ─── Milk receipt ───────────────────────────────────────────
 
 const formatMilkReceipt = ({
@@ -272,25 +342,20 @@ const formatMilkReceipt = ({
     .filter(Boolean)
     .join('\n');
 
+  const receiptMeta = [receiptNumber || 'N/A', when].filter(Boolean).join(' · ');
   const printable = [
-    shortName,
-    'MILK DELIVERY RECEIPT',
-    '',
-    `Receipt: ${receiptNumber || 'N/A'}`,
-    `Farmer: ${farmerName || ''}`,
-    `Code: ${farmerCode || ''}`,
+    ...wrapThermalText(shortName),
+    'MILK RECEIPT',
+    ...wrapThermalText(receiptMeta),
+    ...wrapThermalText(farmerLine),
     SEPARATOR,
-    `Milk: ${milk.toFixed(1)} L`,
-    `Month Total: ${cumulative.toFixed(1)} L`,
-    `Earned: ${formatCurrency(payout)}`,
-    `Collection: ${formatCollectionDate(collectionDate)}${collectionShift ? `, ${collectionShift}` : ''}`,
+    'MILK ' + milk.toFixed(1) + ' L',
+    'MONTH ' + cumulative.toFixed(1) + ' L',
+    'EARNED KES ' + formatThermalAmount(payout),
+    'WALLET KES ' + formatThermalAmount(walletBalance),
     SEPARATOR,
-    `Wallet: ${formatCurrency(walletBalance)}`,
-    '',
     'Thank you.',
-    SEPARATOR,
   ].join('\n');
-
   return { sms, printable, smsLength: sms.length };
 };
 
@@ -329,42 +394,24 @@ const formatFeedReceipt = ({
     .filter(Boolean)
     .join('\n');
 
-  const printableItemLines = (items || []).flatMap((item, index) => {
-    const name = compactProductName(item.productName || item.name, 28);
-    const quantity = formatQuantity(item.quantity, item.unit);
-    const quantityNumber = Number(item.quantity || 0);
-    const unitPrice = Number(item.unitPrice || 0);
-    const lineTotal = Number(
-      item.lineTotal != null ? item.lineTotal : quantityNumber * unitPrice
-    );
-    return [
-      `${index + 1}. ${name}`,
-      `   Qty: ${quantity}`,
-      `   Unit price: ${formatCurrency(unitPrice)}`,
-      `   Line total: ${formatCurrency(lineTotal)}`,
-    ];
-  });
-
+  const printableItemLines = (items || []).flatMap(formatThermalFeedItem);
+  const receiptMeta = [receiptNumber || 'N/A', formatThermalDate(issuedAt)]
+    .filter(Boolean)
+    .join(' · ');
   const printable = [
-    shortName,
-    'FEED PURCHASE RECEIPT',
-    '',
-    `Receipt: ${receiptNumber || 'N/A'}`,
-    `Date: ${issuedAt ? formatDate(issuedAt) : 'Not recorded'}`,
-    `Farmer: ${farmerName || 'N/A'}`,
-    `Code: ${farmerCode || 'N/A'}`,
+    ...wrapThermalText(shortName),
+    'FEED RECEIPT',
+    ...wrapThermalText(receiptMeta),
+    ...wrapThermalText(farmerLine),
     SEPARATOR,
     ...printableItemLines,
     SEPARATOR,
-    `TOTAL: ${formatCurrency(total)}`,
-    `Payment: ${paymentMethod === 'cash' ? 'CASH' : 'FARMER BALANCE'}`,
-    `Wallet after: ${formatCurrency(walletBalance)}`,
-    `Collected by: ${String(collectedBy || '').trim() || 'Not captured'}`,
-    SEPARATOR,
+    'TOTAL KES ' + formatThermalAmount(total),
+    'PAID: ' + (paymentMethod === 'cash' ? 'CASH' : 'BALANCE'),
+    ...(paymentMethod === 'cash' ? [] : ['WALLET KES ' + formatThermalAmount(walletBalance)]),
+    ...wrapThermalText('COLLECTED: ' + (String(collectedBy || '').trim() || 'Not captured')),
     'Thank you.',
-    SEPARATOR,
   ].join('\n');
-
   return { sms, printable, smsLength: sms.length };
 };
 

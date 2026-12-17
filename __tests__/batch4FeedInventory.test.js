@@ -171,15 +171,25 @@ describe('Batch 4 feed, budgets and inventory', () => {
       issuedAt: new Date('2026-12-17T08:00:00.000Z'),
     });
 
-    expect(receipt.sms).toContain('FDR-001');
-    expect(receipt.sms).toContain('Total KES 4,550');
-    expect(receipt.sms).not.toContain('Collected by');
-    expect(receipt.printable).toContain('FEED PURCHASE RECEIPT');
-    expect(receipt.printable).toContain('Dairy Meal');
-    expect(receipt.printable).toContain('Calf Pellets');
-    expect(receipt.printable).toContain('Line total: KES 3,600.00');
-    expect(receipt.printable).toContain('TOTAL: KES 4,550.00');
-    expect(receipt.printable).toContain('Collected by: Peter Receiver');
+    expect(receipt.sms).toBe([
+      'MERU DAIRY',
+      'Jane Farmer #F-100',
+      'FDR-001',
+      'Dairy Meal 2 bag @ KES 1,800',
+      'Calf Pellets 1 bag @ KES 950',
+      'Total KES 4,550',
+      'Wallet KES 12,000',
+    ].join('\n'));
+    expect(receipt.printable).toContain('FEED RECEIPT');
+    expect(receipt.printable).toContain('Dairy Meal 2 bag @1,800=3,600');
+    expect(receipt.printable).toContain('Calf Pellets 1 bag @950=950');
+    expect(receipt.printable).toContain('TOTAL KES 4,550');
+    expect(receipt.printable).toContain('PAID: BALANCE');
+    expect(receipt.printable).toContain('WALLET KES 12,000');
+    expect(receipt.printable).toContain('COLLECTED: Peter Receiver');
+    expect(receipt.printable).not.toContain('Unit price:');
+    expect(receipt.printable).not.toContain('Line total:');
+    expect(receipt.printable.split('\n').every((line) => line.length <= 32)).toBe(true);
   });
 
   it('rejects a client category that does not match the product', async () => {
