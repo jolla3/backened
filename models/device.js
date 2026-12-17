@@ -34,7 +34,7 @@ const deviceSchema = new mongoose.Schema({
 deviceSchema.index({ cooperativeId: 1, status: 1 });
 deviceSchema.index({ cooperativeId: 1, last_seen: -1 });
 
-deviceSchema.pre('save', function (next) {
+deviceSchema.pre('save', function () {
   this.updated_at = new Date();
   if (this.revoked) this.status = 'revoked';
   else if (this.approved && ['registered', 'pending_approval', 'approved'].includes(this.status)) {
@@ -42,7 +42,6 @@ deviceSchema.pre('save', function (next) {
   } else if (!this.approved && !this.revoked && this.status === 'approved') {
     this.status = 'pending_approval';
   }
-  next();
 });
 
 // ✅ Guard against OverwriteModelError
