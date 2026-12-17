@@ -192,6 +192,7 @@ describe('Batch 4 feed, budgets and inventory', () => {
           products: [{ productId: '64b000000000000000000011', quantity: 1, category: 'Medicine' }],
           adminId: 'admin-1',
           cooperativeId: COOP_ID,
+          collectedBy: 'Jane Doe',
           clientIdempotencyKey: 'feed-key-2',
         },
         session
