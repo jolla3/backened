@@ -108,7 +108,7 @@ describe('Compact 32-column thermal receipt formatting', () => {
       issuedAt: new Date('2026-12-17T08:00:00.000Z'),
     });
 
-    expect(receipt.printable).toContain('Premium Lactating Dairy Cattle Meal');
+    expect(receipt.printable.replace(/\\n/g, ' ')).toContain('Premium Lactating Dairy Cattle Meal');
     expect(receipt.printable).toContain('2 bag @1,800=3,600');
     expect(linesOf(receipt.printable).every((line) => line.length <= 32)).toBe(true);
   });
