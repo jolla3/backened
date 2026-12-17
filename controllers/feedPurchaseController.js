@@ -52,14 +52,27 @@ const purchaseFeed = async (req, res) => {
     // Queue the receipt only after the business transaction is durable. A
     // failed commit must never leave an SMS for a purchase that did not happen.
     let smsQueued = false;
-    try {
-      const smsResult = await feedPurchaseService.queuePurchaseSms(result);
-      smsQueued = Boolean(smsResult?.queued);
-    } catch (smsError) {
-      logger.error('Feed SMS queueing failed after commit', { error: smsError.message });
+    // A replay has no SMS context by design: its first committed attempt may
+    // already have queued the Celcom message, so report UNKNOWN rather than
+    // falsely claiming it was not queued or sending a duplicate.
+    let smsQueueStatus = result.duplicate ? 'unknown' : 'not_queued';
+    if (result.smsContext) {
+      try {
+        const smsResult = await feedPurchaseService.queuePurchaseSms(result);
+        if (smsResult == null) {
+          smsQueueStatus = 'unknown';
+        } else {
+          smsQueued = Boolean(smsResult.queued);
+          smsQueueStatus = smsQueued ? 'queued' : 'not_queued';
+        }
+      } catch (smsError) {
+        smsQueueStatus = 'unknown';
+        logger.error('Feed SMS queueing failed after commit', { error: smsError.message });
+      }
     }
 
     result.smsQueued = smsQueued;
+    result.smsQueueStatus = smsQueueStatus;
     if (result.smsContext) delete result.smsContext;
     res.json(result);
   } catch (error) {
