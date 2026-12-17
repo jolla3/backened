@@ -75,5 +75,6 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 
 
 - Feed purchase receipts: reuse `Transaction.purchaseId` and `receipt_num`; `collectedBy` identifies the physical recipient and stays separate from the authenticated sale operator.
-- Feed `/feed/purchase` returns a deterministic printable aggregate while preserving `receipt.sms` and post-commit Celcom queueing.
+- Feed `/feed/purchase` returns a compact 32-column printable aggregate: one combined product/quantity/unit/rate/line-total row where possible, with long names wrapped; `receipt.sms` and post-commit Celcom queueing remain unchanged.
+- Milk and feed thermal receipts use concise transaction summaries; cash receipts do not show an unchanged wallet balance.
 - Celcom is a direct backend provider/worker; Android gateway relay is a separate legacy path and must not be removed as part of Celcom delivery.
