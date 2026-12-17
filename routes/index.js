@@ -46,7 +46,7 @@ router.use('/pricing', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN'), pricing
 router.use('/feed', authMiddleware, roleCheck(...BACK_OFFICE), feedPurchaseRoutes);
 router.use('/sync', syncRoutes);
 router.use('/qr', qrRoutes);
-router.use('/zones', authMiddleware, roleCheck('SUPER_ADMIN','ADMIN','MANAGER'), zoneRoutes);
+router.use('/zones', zoneRoutes);
 
 router.use('/gateway', gatewayRoutes);
 // app.use('/api/monitoring', monitoringRoutes);
