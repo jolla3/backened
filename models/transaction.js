@@ -52,6 +52,9 @@ const transactionSchema = new mongoose.Schema({
     ref: 'Inventory',
     index: true,
   },
+  // Purchase-time snapshots keep printed receipts stable after inventory edits.
+  productName: { type: String, trim: true, maxlength: 160 },
+  unit: { type: String, trim: true, maxlength: 40 },
   category: { type: String, trim: true },
   paymentMethod: {
     type: String,

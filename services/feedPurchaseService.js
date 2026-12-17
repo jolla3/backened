@@ -138,9 +138,9 @@ const purchaseFeed = async (data, session) => {
       const quantity = Number(transaction.quantity || 0);
       const lineTotal = Number(transaction.cost || 0);
       return {
-        productName: product?.name || transaction.productName || 'Feed item',
+        productName: transaction.productName || product?.name || 'Feed item',
         quantity,
-        unit: product?.unit || transaction.unit || 'units',
+        unit: transaction.unit || product?.unit || 'units',
         category: transaction.category || product?.category || 'Feed',
         unitPrice: quantity > 0 ? lineTotal / quantity : 0,
         lineTotal,
@@ -291,6 +291,8 @@ const purchaseFeed = async (data, session) => {
       collectedBy: collectorName,
       status: 'completed',
       category,
+      productName: product.name,
+      unit: product.unit || 'units',
       product_id: productId,
       timestamp_server: new Date(),
       timestamp_local: new Date(),
