@@ -65,6 +65,7 @@ const purchaseFeed = async (data, session) => {
     adminId,
     cooperativeId,
     paymentMethod = 'balance',
+    collectedBy,
     clientIdempotencyKey,
   } = data;
 
@@ -122,6 +123,44 @@ const purchaseFeed = async (data, session) => {
     }
 
     const totalCost = related.reduce((sum, t) => sum + (t.cost || 0), 0);
+    const productIds = related.map((t) => t.product_id).filter(Boolean);
+    const inventoryProducts = productIds.length
+      ? await Inventory.find({ _id: { $in: productIds }, cooperativeId })
+          .session(session)
+          .lean()
+      : [];
+    const productsById = new Map(
+      inventoryProducts.map((product) => [String(product._id), product])
+    );
+    const receiptItems = related.map((transaction) => {
+      const productId = String(transaction.product_id?._id || transaction.product_id || '');
+      const product = productsById.get(productId);
+      const quantity = Number(transaction.quantity || 0);
+      const lineTotal = Number(transaction.cost || 0);
+      return {
+        productName: product?.name || transaction.productName || 'Feed item',
+        quantity,
+        unit: product?.unit || transaction.unit || 'units',
+        category: transaction.category || product?.category || 'Feed',
+        unitPrice: quantity > 0 ? lineTotal / quantity : 0,
+        lineTotal,
+      };
+    });
+    const cooperativeDoc = await Cooperative.findById(cooperativeId).session(session);
+    const collectedByName =
+      existing.collectedBy || related.find((transaction) => transaction.collectedBy)?.collectedBy || '';
+    const receipt = formatFeedReceipt({
+      cooperativeName: cooperativeDoc?.name,
+      receiptNumber: existing.receipt_num,
+      farmerName: farmerDoc?.name,
+      farmerCode: farmerDoc?.farmer_code || farmerDoc?.code || '',
+      items: receiptItems,
+      total: totalCost,
+      walletBalance: balanceAfter,
+      paymentMethod: existing.paymentMethod || 'balance',
+      collectedBy: collectedByName,
+      issuedAt: existing.timestamp_server || existing.createdAt,
+    });
 
     return {
       success: true,
@@ -129,6 +168,9 @@ const purchaseFeed = async (data, session) => {
       farmerId,
       farmerName: farmerDoc?.name,
       transactions: related,
+      purchaseId: existing.purchaseId ? existing.purchaseId.toString() : null,
+      receiptNumber: existing.receipt_num,
+      collectedBy: collectedByName,
       totalCost,
       paymentMethod: existing.paymentMethod,
       balanceBefore,
@@ -139,9 +181,13 @@ const purchaseFeed = async (data, session) => {
         balanceAdjusted: existing.paymentMethod === 'balance',
         newBalance: balanceAfter,
       },
-      receipt: null,
+      receipt,
     };
   }
+
+  const collectorName = typeof collectedBy === 'string' ? collectedBy.trim() : '';
+  if (!collectorName) throw new Error('Collected by is required');
+  if (collectorName.length > 120) throw new Error('Collected by must be 120 characters or fewer');
 
   const cooperative = await Cooperative.findById(cooperativeId).session(session);
   if (!cooperative) throw new Error('Cooperative not found');
@@ -242,6 +288,7 @@ const purchaseFeed = async (data, session) => {
       farmer_id: farmerId,
       cooperativeId: cooperative._id,
       admin_id: adminId,
+      collectedBy: collectorName,
       status: 'completed',
       category,
       product_id: productId,
@@ -407,6 +454,9 @@ const purchaseFeed = async (data, session) => {
     items: receiptItems,
     total: totalCost,
     walletBalance: balanceAfter,
+    paymentMethod,
+    collectedBy: collectorName,
+    issuedAt: transactions[0]?.timestamp_server || new Date(),
   });
 
   // SMS is intentionally NOT sent here: the caller commits the Mongo session
@@ -445,6 +495,9 @@ const purchaseFeed = async (data, session) => {
     farmerId,
     farmerName: farmer.name,
     transactions,
+    purchaseId: purchaseId.toString(),
+    receiptNumber: purchaseReceiptNum,
+    collectedBy: collectorName,
     totalCost,
     paymentMethod,
     balanceBefore,

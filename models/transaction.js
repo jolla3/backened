@@ -61,6 +61,10 @@ const transactionSchema = new mongoose.Schema({
   },
   balanceAdjusted: { type: Boolean, default: false },
 
+  // Person who physically received the feed; distinct from the sale operator.
+  // Optional on the schema for backwards compatibility with historical rows.
+  collectedBy: { type: String, trim: true, maxlength: 120 },
+
   // Groups multi-product feed purchases
   purchaseId: {
     type: mongoose.Schema.Types.ObjectId,

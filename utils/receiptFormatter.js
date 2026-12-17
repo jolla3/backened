@@ -304,10 +304,14 @@ const formatFeedReceipt = ({
   items = [],
   total,
   walletBalance,
+  paymentMethod = 'balance',
+  collectedBy,
+  issuedAt,
 }) => {
   const shortName = getCooperativeShortName(cooperativeName);
   const farmerLine = buildFarmerLine(farmerName, farmerCode);
 
+  // Keep the SMS representation unchanged for existing Celcom notifications.
   const itemLines = (items || []).map((item) => {
     const name = compactProductName(item.productName || item.name);
     const qtyLabel = formatQuantity(item.quantity, item.unit);
@@ -325,7 +329,43 @@ const formatFeedReceipt = ({
     .filter(Boolean)
     .join('\n');
 
-  return { sms, smsLength: sms.length };
+  const printableItemLines = (items || []).flatMap((item, index) => {
+    const name = compactProductName(item.productName || item.name, 28);
+    const quantity = formatQuantity(item.quantity, item.unit);
+    const quantityNumber = Number(item.quantity || 0);
+    const unitPrice = Number(item.unitPrice || 0);
+    const lineTotal = Number(
+      item.lineTotal != null ? item.lineTotal : quantityNumber * unitPrice
+    );
+    return [
+      `${index + 1}. ${name}`,
+      `   Qty: ${quantity}`,
+      `   Unit price: ${formatCurrency(unitPrice)}`,
+      `   Line total: ${formatCurrency(lineTotal)}`,
+    ];
+  });
+
+  const printable = [
+    shortName,
+    'FEED PURCHASE RECEIPT',
+    '',
+    `Receipt: ${receiptNumber || 'N/A'}`,
+    `Date: ${issuedAt ? formatDate(issuedAt) : 'Not recorded'}`,
+    `Farmer: ${farmerName || 'N/A'}`,
+    `Code: ${farmerCode || 'N/A'}`,
+    SEPARATOR,
+    ...printableItemLines,
+    SEPARATOR,
+    `TOTAL: ${formatCurrency(total)}`,
+    `Payment: ${paymentMethod === 'cash' ? 'CASH' : 'FARMER BALANCE'}`,
+    `Wallet after: ${formatCurrency(walletBalance)}`,
+    `Collected by: ${String(collectedBy || '').trim() || 'Not captured'}`,
+    SEPARATOR,
+    'Thank you.',
+    SEPARATOR,
+  ].join('\n');
+
+  return { sms, printable, smsLength: sms.length };
 };
 
 // ─── Deduction receipt ──────────────────────────────────────
