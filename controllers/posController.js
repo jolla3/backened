@@ -142,6 +142,7 @@ const recordMilkTransaction = async (req, res) => {
       },
       receipt: {
         thermalData: result.receipt?.thermalReceipt || null,
+        printable: result.receipt?.printable || null,
         qrImage: result.qrImage || null,
         preview: result.receipt?.preview || result.receipt?.sms || null,
         receiptNum: result.receiptNum,
