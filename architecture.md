@@ -575,3 +575,18 @@ The integrated V2 backend is the base. Roadmap work remains additive and keeps e
 ## Broadcast SMS result contract
 
 `notificationService.sendBroadcast` resolves recipients from authoritative farmer records before queueing. Return one human-readable result entry per resolved recipient: `name`, optional `farmerCode`, `phone`, and `status` (`queued` or `failed`), with a safe failure reason where one exists. Keep raw farmer ObjectIds and database internals out of the response `details` array. `total`, `queued`, and `failed` must reconcile with the returned entries. Queue acceptance is not provider delivery; API and UI wording must retain that distinction. This is a response contract, not a persistent schema or SMS worker change.
+
+
+## 2026-12 feed receipt and collector attribution contract
+
+### Authoritative data
+Reuse the existing `Transaction` model. Feed line items remain individual `type: 'feed'` transactions grouped by the existing `purchaseId` and common `receipt_num`. Add `collectedBy` (string, trimmed, length-bounded) to the schema and persist the same value on each line created by one purchase. Keep this separate from authenticated `adminId`/`admin_id` and `createdBy`, which identify the staff account that recorded the sale. Do not automatically map it to `porter_id`. Existing historical feed transactions remain valid with `collectedBy: null`.
+
+### Receipt response and idempotency
+Extend `formatFeedReceipt` to return both the unchanged `sms` representation and a new deterministic `printable` representation. The printable document is an aggregate over the complete grouped purchase, not a single line item. Include receipt number, purchase ID, timestamp, cooperative, farmer/code, all product lines, quantities/units, unit and line prices, grand total, payment method, collected-by name, and relevant balance/payment summary. Return the receipt document from `/feed/purchase` only after the existing Mongo transaction commits. A duplicate-key replay should rebuild the same print document from existing transaction lines rather than returning `receipt: null` or creating new financial effects.
+
+### SMS/provider separation
+`services/smsService.js` queues normal receipt messages with `deliveryRoute: 'celcom'`; `workers/smsWorker.js` instantiates `CelcomSmsProvider` and claims/sends the direct Celcom queue. This is independent of the Android SIM gateway path (`deliveryRoute: 'gateway'`). Keep Celcom intact. Treat server gateway endpoints/models as legacy until all other clients and pending gateway jobs are checked; Android runtime removal alone does not authorize deleting backend legacy support.
+
+### Transaction safety and tests
+The printable receipt is a read-only projection of committed transaction data. A failed print must not roll back the purchase or cause a re-purchase. A repeated purchase request must not decrement stock, add ledger entries, or queue duplicate SMS. Cover cash and balance methods, multi-line purchases, legacy records without `collectedBy`, and idempotent replay.

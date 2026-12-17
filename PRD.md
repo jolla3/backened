@@ -303,3 +303,20 @@ The detailed source-level findings are recorded in `AUDIT-v2.md`. The target des
 ## Broadcast SMS recipient-level results
 
 A cooperative administrator must be able to inspect the recipients selected for a broadcast without seeing internal database identifiers. The broadcast result identifies each recipient using the farmer name, farmer code when available, and phone number, and reports whether that recipient was queued or failed. Overall `total`, `queued`, and `failed` counts must reconcile with the per-recipient entries. A queued SMS is not proof of provider delivery; the API and interface must not label queue acceptance as sent or delivered. Raw MongoDB ObjectIds must not be included in admin-facing recipient details.
+
+
+## 2026-12 addendum: feed collection attribution and printable receipts
+
+- Feed sales continue to use the existing `/feed/purchase` command, `Transaction` records, shared `purchaseId`, receipt number, inventory decrement, ledger writes, and post-commit SMS queue. Do not introduce a second feed-purchase model or route for printing.
+- Add `collectedBy` as a trimmed, required human-readable name for the person physically receiving the feed on new feed purchases. Preserve it on every transaction line belonging to the same `purchaseId` so the aggregate receipt and historical detail agree. Legacy records may have no value.
+- `collectedBy` is not the sale operator. Keep authenticated `adminId`, `admin_id`, and `createdBy` semantics unchanged; do not infer `collectedBy` from a Porter relationship.
+- Extend the existing feed receipt result with a deterministic printable representation containing cooperative, receipt number, issue time, farmer, all grouped product lines (name, quantity, unit, unit price, line total), total, payment method, collected-by name, and sale operator where appropriate. Keep the existing `receipt.sms` field and its concise content backward-compatible.
+- An idempotent replay of an already-committed purchase must return/reconstruct the original receipt document and `purchaseId`, without another stock decrement, ledger movement, or SMS enqueue.
+- Printing is a client-side effect after commit; it must never be part of the financial transaction or a reason to repeat the purchase.
+- Preserve direct Celcom SMS delivery. The Android-hosted gateway is a separate legacy relay and is not required for Celcom queue delivery; do not remove the Celcom provider, Celcom worker, SMS outbox, or broadcast notifications.
+
+### Feed receipt acceptance
+- Tests prove `collectedBy` persists across all lines in a multi-product purchase and is distinct from `createdBy`.
+- Printable output contains every line in the shared purchase and reconciles line totals to the completed purchase total.
+- Duplicate/idempotent requests return the same receipt identity without changing stock, balances, ledger rows or SMS queue count.
+- Existing `receipt.sms`, Celcom delivery route, and post-commit queue behavior remain unchanged.

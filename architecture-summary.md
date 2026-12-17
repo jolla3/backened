@@ -72,3 +72,8 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 
 - Broadcast details are readable recipient records: farmer name, optional farmer code, phone and per-recipient queue status. Do not return or render MongoDB ObjectIds in admin-facing recipient details.
 - `queued` means accepted into the SMS queue, not delivered to the handset. Keep total, queued and failed counts aligned with per-recipient statuses.
+
+
+- Feed purchase receipts: reuse `Transaction.purchaseId` and `receipt_num`; `collectedBy` identifies the physical recipient and stays separate from the authenticated sale operator.
+- Feed `/feed/purchase` returns a deterministic printable aggregate while preserving `receipt.sms` and post-commit Celcom queueing.
+- Celcom is a direct backend provider/worker; Android gateway relay is a separate legacy path and must not be removed as part of Celcom delivery.
