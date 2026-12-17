@@ -253,6 +253,7 @@ describe('Batch 4 feed, budgets and inventory', () => {
     const transactionLines = Transaction.create.mock.calls.map(([docs]) => docs[0]);
     expect(transactionLines).toHaveLength(2);
     expect(transactionLines.every((line) => line.collectedBy === 'Jane Doe')).toBe(true);
+    expect(transactionLines[0]).toMatchObject({ productName: 'Product 64b000000000000000000011', unit: 'bag' });
     expect(formatFeedReceipt).toHaveBeenCalledWith(expect.objectContaining({
       collectedBy: 'Jane Doe',
       paymentMethod: 'balance',
