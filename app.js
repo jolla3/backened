@@ -15,6 +15,7 @@ const config = require('./config');
 const smsService = require('./services/smsService');
 const { startSmsWorker, stopSmsWorker } = require('./scheduler/smsWorkerScheduler');
 const { runStartupTask } = require('./utils/startupTask');
+const { ensureCooperativeSmsDefaults } = require('./services/cooperativeSmsMigration');
 
 const app = express();
 const server = http.createServer(app);
@@ -77,6 +78,22 @@ const getStartupTimeoutMs = (envName, fallbackMs) => {
  * "false" disables the existing worker on this service.
  */
 const initializeSmsRuntime = async () => {
+  const smsDefaults = await runStartupTask({
+    name: 'Cooperative SMS defaults migration',
+    timeoutMs: getStartupTimeoutMs(
+      'SMS_DEFAULTS_MIGRATION_STARTUP_TIMEOUT_MS',
+      DEFAULT_SMS_RECOVERY_STARTUP_TIMEOUT_MS
+    ),
+    logger,
+    task: () => ensureCooperativeSmsDefaults()
+  });
+
+  if (!smsDefaults.ok) {
+    logger.error('Cooperative SMS defaults migration did not complete; SMS queue requests will retry it before sending', {
+      timedOut: Boolean(smsDefaults.timedOut)
+    });
+  }
+
   if (process.env.SMS_WORKER_ENABLED === 'false') {
     logger.info('SMS worker disabled by SMS_WORKER_ENABLED=false');
     return;

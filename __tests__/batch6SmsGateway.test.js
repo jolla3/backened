@@ -1,6 +1,9 @@
 jest.mock('../models/cooperative', () => ({
   findById: jest.fn(),
 }));
+jest.mock('../services/cooperativeSmsMigration', () => ({
+  ensureCooperativeSmsDefaults: jest.fn().mockResolvedValue({ alreadyApplied: true }),
+}));
 jest.mock('../models/OutboundSms', () => {
   const OutboundSmsMock = jest.fn(function OutboundSmsMock(doc) {
     Object.assign(this, doc);
@@ -88,6 +91,24 @@ describe('Batch 6 SMS and gateway hardening', () => {
     });
     expect(result).toMatchObject({ jobId: 'job-existing', duplicate: true });
     expect(OutboundSms.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it('allows SMS for legacy cooperatives when the SMS flag is absent', async () => {
+    Cooperative.findById.mockReturnValue(chain({ _id: COOP_ID, name: 'Legacy Coop' }, { lean: true }));
+    OutboundSms.findOne.mockReturnValue(chain(null, { lean: true }));
+
+    const result = await smsService.queueSMS({
+      to: '0712345678',
+      message: 'Hello',
+      cooperativeId: COOP_ID,
+      idempotencyKey: 'legacy-receipt-1',
+    });
+
+    expect(result).toMatchObject({ jobId: 'job-new', queued: true, duplicate: false });
+    expect(OutboundSms.findOne).toHaveBeenCalledWith({
+      cooperativeId: COOP_ID,
+      idempotencyKey: 'legacy-receipt-1',
+    });
   });
 
   it('refuses to queue SMS for a cooperative with the capability disabled', async () => {
@@ -286,6 +307,6 @@ describe('Batch 6 SMS and gateway hardening', () => {
 
     const ActualCoop = jest.requireActual('../models/cooperative');
     expect(ActualCoop.schema.paths.smsEnabled).toBeDefined();
-    expect(ActualCoop.schema.paths.smsEnabled.defaultValue).toBe(false);
+    expect(ActualCoop.schema.paths.smsEnabled.defaultValue).toBe(true);
   });
 });

@@ -8,8 +8,9 @@
  *
  * Safe properties:
  *  - Never deletes business records.
- *  - Enables SMS for cooperatives that predate the feature flag, preserving
- *    current delivery behaviour; new cooperatives default to disabled.
+ *  - Backfills legacy cooperative SMS flags. Current deployments also run
+ *    an idempotent startup migration that enables SMS by default for all
+ *    existing cooperatives; new cooperatives default to enabled.
  *  - Removes only the retired plaintext gateway secret fields (the hashes stay).
  *  - Creates the shared SMS rate-window TTL index if missing.
  */

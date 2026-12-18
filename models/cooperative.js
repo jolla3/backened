@@ -7,9 +7,9 @@ const cooperativeSchema = new mongoose.Schema({
     trim: true
   },
   allowNegativeBalances: { type: Boolean, default: false },
-  // Optional per-cooperative SMS capability. New cooperatives opt in; the
-  // batch 6 migration enables it for cooperatives that already send SMS.
-  smsEnabled: { type: Boolean, default: false },
+  // SMS receipts are enabled by default for every cooperative. An explicit
+  // false remains an administrator-controlled opt-out.
+  smsEnabled: { type: Boolean, default: true },
   registrationNumber: {
     type: String,
     unique: true,
