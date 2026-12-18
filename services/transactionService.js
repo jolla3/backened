@@ -471,6 +471,9 @@ const recordMilkTransaction = async (data) => {
 
     logger.info('Milk transaction complete', {
       transactionId: transaction._id,
+      farmerId: farmer._id,
+      farmerCode: farmer.farmer_code || farmer.code || '',
+      farmerName: farmer.name,
       receiptNum,
       litres: litresNum,
       payout,

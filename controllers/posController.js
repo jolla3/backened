@@ -20,6 +20,7 @@ const {
 } = require('../services/posService');
 const { milkTransactionSchema, farmerCodeSchema } = require('../validators/posValidator');
 const logger = require('../utils/logger');
+const { resolvePosFarmer } = require('../services/posFarmerIdentity');
 
 // ── Validation schemas ──────────────────────────────────
 
@@ -73,6 +74,7 @@ const recordMilkTransaction = async (req, res) => {
     if (error) return res.status(400).json({ error: error.details[0].message });
 
     const {
+      farmer_id,
       farmer_code,
       litres,
       porter_id,
@@ -97,13 +99,15 @@ const recordMilkTransaction = async (req, res) => {
       return res.status(403).json({ error: 'Device branch mismatch' });
     }
 
-    const farmer = await Farmer.findOne({
-      farmer_code,
-      cooperativeId: cooperativeId
-    }).select('_id name').lean();
-
-    if (!farmer) {
-      return res.status(404).json({ error: 'Farmer not found in this cooperative' });
+    let farmer;
+    try {
+      farmer = await resolvePosFarmer({ farmerId: farmer_id, farmerCode: farmer_code, cooperativeId });
+    } catch (identityError) {
+      return res.status(identityError.statusCode || 400).json({
+        success: false,
+        code: identityError.code || 'FARMER_IDENTITY_INVALID',
+        error: identityError.message,
+      });
     }
 
     const userId = req.user?.id;
@@ -112,7 +116,7 @@ const recordMilkTransaction = async (req, res) => {
     }
 
     const result = await recordMilkTxService({
-      farmer_code,
+      farmer_code: farmer.farmer_code || farmer_code || '',
       farmer_id: farmer._id,
       litres,
       porter_id,
@@ -252,7 +256,28 @@ const getFarmerHistory = async (req, res) => {
     res.json({ success: true, ...result });
   } catch (error) {
     logger.error('History failed', { error: error.message });
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ success: false, code: error.code, error: error.message });
+  }
+};
+
+
+// Preferred history endpoint: immutable farmer database ID, scoped to the token cooperative.
+const getFarmerHistoryById = async (req, res) => {
+  try {
+    const { farmerId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(farmerId)) {
+      return res.status(400).json({ success: false, error: 'Invalid farmer ID' });
+    }
+    const { error, value } = Joi.object({ limit: limitSchema, offset: offsetSchema }).validate(req.query);
+    if (error) return res.status(400).json({ error: error.details[0].message });
+    const coopId = getCooperativeId(req);
+    if (!coopId) return res.status(400).json({ error: 'Cooperative ID missing from token' });
+    const finalLimit = value.limit === 0 ? 50 : value.limit;
+    const result = await getFarmerHistoryService(farmerId, finalLimit, value.offset, coopId, { byId: true });
+    res.json({ success: true, ...result });
+  } catch (error) {
+    logger.error('History by farmer ID failed', { error: error.message });
+    res.status(error.statusCode || 500).json({ success: false, code: error.code, error: error.message });
   }
 };
 
@@ -440,6 +465,7 @@ module.exports = {
   getDailySummary,
   syncOfflineTransactions,
   getFarmerHistory,
+  getFarmerHistoryById,
   getFarmersCollectedByPorter,
   getPerformanceChartData,
   getTopFarmers,
