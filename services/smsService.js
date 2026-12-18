@@ -8,6 +8,7 @@ const smsConfig = require('../config/smsConfig');
 const { normalizePhone } = require('../utils/phoneUtils');
 const logger = require('../utils/logger');
 const SMS_PRIORITY = require('../constants/smsPriorities');
+const { ensureCooperativeSmsDefaults } = require('./cooperativeSmsMigration');
 
 const PROCESSING_TIMEOUT_MINUTES = 5;
 
@@ -39,11 +40,13 @@ const queueSMS = async ({
   if (!to || !message) throw new Error('Phone number and message are required');
   if (!cooperativeId) throw new Error('cooperativeId is required');
 
+  await ensureCooperativeSmsDefaults();
+
   const cooperative = await Cooperative.findById(cooperativeId)
     .select('smsEnabled name')
     .lean();
   if (!cooperative) throw new Error('Cooperative not found');
-  if (cooperative.smsEnabled !== true) {
+  if (cooperative.smsEnabled === false) {
     const disabled = new Error('SMS is disabled for this cooperative');
     disabled.code = 'SMS_DISABLED';
     throw disabled;
