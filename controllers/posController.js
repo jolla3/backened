@@ -142,6 +142,11 @@ const recordMilkTransaction = async (req, res) => {
       },
       receipt: {
         thermalData: result.receipt?.thermalReceipt || null,
+        // The POS printer consumes text; normalize legacy escaped line breaks
+        // so the H10S bridge receives actual lines rather than literal "\n".
+        printable: typeof result.receipt?.printable === 'string'
+          ? result.receipt.printable.replace(/\\n/g, '\n')
+          : null,
         qrImage: result.qrImage || null,
         preview: result.receipt?.preview || result.receipt?.sms || null,
         receiptNum: result.receiptNum,
