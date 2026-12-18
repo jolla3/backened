@@ -17,7 +17,7 @@ const resolvePosFarmer = async ({ farmerId = null, farmerCode = null, cooperativ
       throw identityError('Invalid farmer ID', 400, 'INVALID_FARMER_ID');
     }
     const farmer = await Farmer.findOne({ _id: farmerId, cooperativeId })
-      .select('_id name farmer_code').lean();
+      .select('_id name farmer_code phone cooperativeId').lean();
     if (!farmer) throw identityError('Farmer not found in this cooperative', 404, 'FARMER_NOT_FOUND');
 
     const canonicalCode = String(farmer.farmer_code || '').trim();
@@ -30,7 +30,7 @@ const resolvePosFarmer = async ({ farmerId = null, farmerCode = null, cooperativ
   // Legacy clients may send a code only. Never guess when that code is ambiguous.
   if (!normalizedCode) throw identityError('A farmer ID or farmer code is required', 400, 'FARMER_IDENTITY_REQUIRED');
   const matches = await Farmer.find({ farmer_code: normalizedCode, cooperativeId })
-    .select('_id name farmer_code').limit(2).lean();
+    .select('_id name farmer_code phone cooperativeId').limit(2).lean();
   if (!matches || matches.length === 0) {
     throw identityError('Farmer not found in this cooperative', 404, 'FARMER_NOT_FOUND');
   }
