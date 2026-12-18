@@ -5,6 +5,7 @@ const Farmer = require('../models/farmer');
 const Porter = require('../models/porter');
 const Ledger = require('../models/ledger');
 const logger = require('../utils/logger');
+const { resolvePosFarmer } = require('./posFarmerIdentity');
 
 // ── HMAC helper ──────────────────────────────────────────
 function generateHMAC(data) {
@@ -292,12 +293,13 @@ class POSAnalytics {
   }
 
   // ─── 3. FARMER HISTORY ──────────────────────────────────
-  async getFarmerHistory(farmerCode, limit = 50, offset = 0, cooperativeId = null) {
-    const farmerFilter = { farmer_code: farmerCode };
-    if (this.baseMatch.cooperativeId) farmerFilter.cooperativeId = this.baseMatch.cooperativeId;
-    else if (cooperativeId) farmerFilter.cooperativeId = cooperativeId;
-    const farmer = await Farmer.findOne(farmerFilter).lean();
-    if (!farmer) throw new Error('Farmer not found');
+  async getFarmerHistory(farmerIdentity, limit = 50, offset = 0, cooperativeId = null, { byId = false } = {}) {
+    const tenantId = this.baseMatch.cooperativeId || cooperativeId;
+    const farmer = await resolvePosFarmer({
+      farmerId: byId ? farmerIdentity : null,
+      farmerCode: byId ? null : farmerIdentity,
+      cooperativeId: tenantId,
+    });
 
     const lastLedger = await Ledger.findOne({
       cooperativeId: farmer.cooperativeId,
@@ -791,9 +793,9 @@ module.exports = {
   syncOfflineTransactions: origSync,
 
   // Enhanced functions
-  getFarmerHistory: async (farmerCode, limit, offset, cooperativeId) => {
+  getFarmerHistory: async (farmerIdentity, limit, offset, cooperativeId, options = {}) => {
     const analytics = createAnalytics(cooperativeId);
-    return analytics.getFarmerHistory(farmerCode, limit, offset, cooperativeId);
+    return analytics.getFarmerHistory(farmerIdentity, limit, offset, cooperativeId, options);
   },
 
   getPorterPerformance: async (porterId, period, cooperativeId) => {
