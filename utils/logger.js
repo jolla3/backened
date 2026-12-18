@@ -14,21 +14,14 @@ const logger = winston.createLogger({
       filename: path.join(__dirname, '../../logs/error.log'),
       level: 'error'
     }),
-    // Always log combined to file
+    // Always log combined output to file
     new winston.transports.File({
       filename: path.join(__dirname, '../../logs/combined.log')
-    })
+    }),
+    // Render collects stdout/stderr. Keep console logging enabled in production
+    // so startup failures and runtime errors are visible in the service log stream.
+    new winston.transports.Console()
   ]
 });
-
-// ✅ If in development, also log to console
-if (process.env.NODE_ENV !== 'production') {
-  logger.add(new winston.transports.Console({
-    format: winston.format.combine(
-      winston.format.colorize(),
-      winston.format.simple()
-    )
-  }));
-}
 
 module.exports = logger;
