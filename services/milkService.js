@@ -441,6 +441,9 @@ const addManualMilkEntryBatch = async ({
     const idempotencyKeys = normalizedEntries.map((entry) =>
       `manual:${cooperativeId}:${farmerId}:${entry.collectionDate}:${entry.collectionShift}`
     );
+    for (const idempotencyKey of idempotencyKeys) {
+      await assertNotPurgedIdempotencyKey(cooperative._id, idempotencyKey, session);
+    }
     const existing = await Transaction.find({
       cooperativeId: cooperative._id,
       idempotency_key: { $in: idempotencyKeys },
