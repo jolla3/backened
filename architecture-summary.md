@@ -19,6 +19,8 @@ Dairy Hub is a multi-tenant dairy cooperative operations and accounting platform
 
 Version 2 covers cooperative settings, users, farmers, porters, zones, milk collection and corrections, POS and device operations, feed and feed budgets, inventory, farmer ledger/deductions, settlements, payments, dashboards, analytics, order monitoring, operational tasks, reports, exports, SMS/gateway and multi-instance runtime readiness.
 
+Missed collections use `POST /api/milk/manual/batch`: one farmer/porter submission with individual date/shift/litres rows, separate historical-rate transactions and ledger credits, one atomic balance/porter/outbox commit, and one cumulative idempotent SMS. `manualBatchId` and `manualBatchSize` group rows without changing the established `entryMethod` enum or Android POS contract.
+
 ## Broadcast SMS audience
 
 The existing broadcast flow supports **All active farmers** and **Farmers who delivered milk this month**. The latter is resolved server-side from distinct farmers with at least one completed milk transaction in the current `Africa/Nairobi` calendar month. The frontend defaults to milk deliverers but keeps the all-farmers option. The existing queue and delivery behavior remain unchanged.

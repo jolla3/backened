@@ -6,6 +6,7 @@ const {
   getDailyTotal,
   getMonthlySummary,
   addManualMilkEntry,
+  addManualMilkEntryBatch,
   listFarmerMilkEntries,
   correctFarmerMilkEntry,
 } = require('../controllers/milkController');
@@ -18,6 +19,7 @@ router.get('/daily-total', getDailyTotal);
 router.get('/monthly-summary', getMonthlySummary);
 
 // ✅ NEW: Manual milk entry (admin / back-office)
+router.post('/manual/batch', addManualMilkEntryBatch);
 router.post('/manual', addManualMilkEntry);
 
 router.get('/farmer/:farmerId/entries', listFarmerMilkEntries);

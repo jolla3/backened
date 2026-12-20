@@ -298,6 +298,58 @@ const formatMilkReceipt = ({
   return { sms, printable, smsLength: sms.length };
 };
 
+// ─── Missed-collection batch receipt ────────────────────────
+
+const formatMilkBatchReceipt = ({
+  cooperativeName,
+  receiptNumber,
+  farmerName,
+  farmerCode,
+  entries = [],
+  totalLitres,
+  totalPayout,
+  walletBalance,
+  startDate,
+  endDate,
+}) => {
+  const shortName = getCooperativeShortName(cooperativeName);
+  const farmerLine = buildFarmerLine(farmerName, farmerCode);
+  const litres = Number(totalLitres || 0);
+  const payout = Number(totalPayout || 0);
+  const sms = [
+    shortName,
+    farmerLine,
+    `Missed collections ${startDate} to ${endDate}`,
+    `${entries.length} deliveries: ${formatMilkQuantity(litres)}L`,
+    `Earned ${formatSmsCurrency(payout)}`,
+    `Wallet ${formatSmsCurrency(walletBalance)}`,
+    receiptNumber ? `Batch ${receiptNumber}` : '',
+  ].filter(Boolean).join('\n');
+
+  const detailLines = entries.map((entry) =>
+    `${entry.collectionDate} ${entry.collectionShift}: ${formatMilkQuantity(entry.litres)} L — ${formatCurrency(entry.payout)}`
+  );
+  const printable = [
+    shortName,
+    'MISSED COLLECTION SUMMARY',
+    '',
+    `Farmer: ${farmerName || ''}`,
+    `Code: ${farmerCode || ''}`,
+    `Batch reference: ${receiptNumber || 'N/A'}`,
+    `Period: ${startDate} to ${endDate}`,
+    SEPARATOR,
+    ...detailLines,
+    SEPARATOR,
+    `Total milk: ${formatMilkQuantity(litres)} L`,
+    `Total earned: ${formatCurrency(payout)}`,
+    `Wallet balance: ${formatCurrency(walletBalance)}`,
+    SEPARATOR,
+    'Thank you.',
+  ].join('\n');
+
+  return { sms, printable, smsLength: sms.length };
+};
+
 // ─── Feed purchase receipt ──────────────────────────────────
 
 const formatFeedReceipt = ({
@@ -401,6 +453,7 @@ module.exports = {
   formatSmsDate,
   formatSmsTime,
   formatMilkReceipt,
+  formatMilkBatchReceipt,
   formatFeedReceipt,
   formatDeductionReceipt,
   compactProductName,
