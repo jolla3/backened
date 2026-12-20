@@ -295,8 +295,8 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
       if (removableSmsIds.length) {
         const smsDeleted = await OutboundSms.deleteMany({ _id: { $in: removableSmsIds },
           cooperativeId: plan.transaction.cooperativeId, farmerId: plan.transaction.farmer_id,
-          status: 'queued', retryCount: 0, processingStartedAt: { $exists: false },
-          sentAt: { $exists: false }, providerMessageId: { $exists: false } }, { session });
+          status: 'queued', retryCount: 0, processingStartedAt: null,
+          sentAt: null, providerMessageId: null, providerResponse: null }, { session });
         deletedSmsCount = smsDeleted.deletedCount;
         if (deletedSmsCount !== removableSmsIds.length) {
           const error = new Error('SMS queue changed during purge.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
