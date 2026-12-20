@@ -55,6 +55,7 @@ const reconciliationSchema = new mongoose.Schema({
     litres: { type: Number, default: 0 },
     amountCredited: { type: Number, default: 0 },
   },
+  lastError: { type: String, trim: true, maxlength: 1000 },
   failedGroups: {
     type: [{
       farmerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Farmer' },

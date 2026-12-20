@@ -25,7 +25,11 @@ const updateMilkRate = async (rate, adminId, cooperativeId, effectiveDate, notes
 
   const effectiveDateTime = parseKenyaDate(effectiveDate);
 
-  const previousVersion = await RateVersion.findOne({ type: 'milk', cooperativeId: cooperative._id })
+  const previousVersion = await RateVersion.findOne({
+    type: 'milk',
+    cooperativeId: cooperative._id,
+    effective_date: { $lte: effectiveDateTime },
+  })
     .sort({ effective_date: -1, _id: -1 })
     .lean();
 

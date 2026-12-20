@@ -85,6 +85,7 @@ const buildSnapshot = async ({ cooperativeId, targetRateVersion, startDate, endD
   const candidates = [];
   const sourceBreakdown = new Map();
   let excludedMissingRateCount = 0;
+  let excludedInvalidTransactionCount = 0;
   let excludedMissingFarmerCount = 0;
   let skippedRateNotHigherCount = 0;
   let alreadyFullyCreditedCount = 0;
@@ -114,8 +115,12 @@ const buildSnapshot = async ({ cooperativeId, targetRateVersion, startDate, endD
       previouslyCredited: prior,
     });
 
-    if (!Number.isFinite(sourceRate) || !Number.isFinite(litres) || litres <= 0 || !Number.isFinite(payout)) {
+    if (!Number.isFinite(sourceRate)) {
       excludedMissingRateCount += 1;
+      continue;
+    }
+    if (!Number.isFinite(litres) || litres <= 0 || !Number.isFinite(payout) || payout < 0) {
+      excludedInvalidTransactionCount += 1;
       continue;
     }
     if (!farmerId) {
@@ -172,6 +177,7 @@ const buildSnapshot = async ({ cooperativeId, targetRateVersion, startDate, endD
       transactionId: tx._id,
       farmerId: tx.farmer_id,
       sourceRateVersionId: tx.rate_version_id,
+      collectionDate: tx.collectionDate,
       sourceRate,
       targetRate,
       litres,
@@ -220,6 +226,7 @@ const buildSnapshot = async ({ cooperativeId, targetRateVersion, startDate, endD
     previouslyCredited,
     amountToCredit: roundSum(candidates.reduce((sum, row) => sum + row.amountToCredit, 0)),
     excludedMissingRateCount,
+    excludedInvalidTransactionCount,
     excludedMissingFarmerCount,
     skippedRateNotHigherCount,
     alreadyFullyCreditedCount,
@@ -330,18 +337,17 @@ const applyFarmerGroup = async ({ reconciliation, farmerId, candidates, develope
       if (!farmer) throw new Error('Farmer no longer exists in the selected cooperative');
 
       const transactionIds = candidates.map((row) => row.transactionId);
-      const [transactions, priorItems] = await Promise.all([
-        Transaction.find({
-          _id: { $in: transactionIds },
-          cooperativeId: reconciliation.cooperativeId,
-          type: 'milk',
-          status: 'completed',
-        }).select('_id farmer_id litres payout').session(session).lean(),
-        MilkRateAdjustment.find({
-          cooperativeId: reconciliation.cooperativeId,
-          transactionId: { $in: transactionIds },
-        }).select('transactionId amount').session(session).lean(),
-      ]);
+      // Do not run parallel operations on the same MongoDB session.
+      const transactions = await Transaction.find({
+        _id: { $in: transactionIds },
+        cooperativeId: reconciliation.cooperativeId,
+        type: 'milk',
+        status: 'completed',
+      }).select('_id farmer_id litres payout rate_version_id collectionDate').session(session).lean();
+      const priorItems = await MilkRateAdjustment.find({
+        cooperativeId: reconciliation.cooperativeId,
+        transactionId: { $in: transactionIds },
+      }).select('transactionId amount').session(session).lean();
 
       const transactionsById = new Map(transactions.map((tx) => [asId(tx._id), tx]));
       const priorById = new Map();
@@ -353,7 +359,17 @@ const applyFarmerGroup = async ({ reconciliation, farmerId, candidates, develope
       const newItems = [];
       for (const candidate of candidates) {
         const tx = transactionsById.get(asId(candidate.transactionId));
-        if (!tx || asId(tx.farmer_id) !== asId(farmerId)) continue;
+        if (!tx || asId(tx.farmer_id) !== asId(farmerId)) {
+          throw new Error('A previewed milk transaction is no longer available for this farmer');
+        }
+        const sourceChanged =
+          asId(tx.rate_version_id) !== asId(candidate.sourceRateVersionId) ||
+          tx.collectionDate !== candidate.collectionDate ||
+          Number(tx.litres) !== candidate.litres ||
+          roundPayout(tx.payout) !== candidate.originalPayout;
+        if (sourceChanged) {
+          throw new Error('A previewed milk transaction changed after preview; create a fresh reconciliation preview');
+        }
         const calculation = calculateRemainingCredit({
           litres: tx.litres,
           sourceRate: candidate.sourceRate,
