@@ -145,6 +145,7 @@ Existing feed purchases support cash and farmer-balance payment methods. Product
 - Deduction reason/type, product lines, actor, reference, date and balance delta must be recorded atomically.
 - Feed purchases, deductions, milk credits, reversals, settlements and payments must use one consistent balance update/concurrency strategy.
 - Shared ledger validation middleware must follow the deployed Mongoose 9 hook contract; financial writes must not depend on the removed callback-style `next` argument. Cover developer and user ledger actors with validation regression tests.
+- When a Mongoose `Model.create()` call writes multiple documents inside a MongoDB session, it must explicitly use `{ session, ordered: true }`. Multi-delivery reconciliation adjustments and multi-line feed ledger writes remain part of their enclosing atomic transaction.
 - No client may supply authoritative actor identity, final amount, unit price or running balance.
 
 ### 4.8 Settlements and payments

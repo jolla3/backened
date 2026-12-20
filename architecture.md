@@ -188,6 +188,7 @@ This illustrates required semantics; it need not be adopted literally without co
 - Every financial movement has a stable cooperative-scoped idempotency key and immutable reference.
 - Running balance updates use optimistic concurrency with an exact snapshot and fail on conflict; never silently force-update after losing the concurrency check.
 - The deployed persistence runtime is Mongoose 9. Schema `pre` middleware must use synchronous, promise-based or async semantics; do not declare or call the legacy `next` callback. Shared Ledger validation is exercised for both USER and DEVELOPER actors without a database connection.
+- For Mongoose 9, `Model.create(documents, { session })` is not sufficient when `documents` contains multiple records: explicitly pass `{ session, ordered: true }`. Apply this to batched ledger entries and transaction-level adjustment evidence. Ordered inserts run sequentially; any failure must abort the enclosing farmer/purchase transaction so ledger entries, balance projections and evidence cannot diverge.
 - Settlement period activity, opening balance, closing balance, amount payable, amount owed by farmer and actual payment are distinct properties.
 - Money representation must be consistent across all writes, aggregations, exports and formulas. Choose integer minor units or Decimal128 once; do not mix Number and decimal formats halfway.
 
