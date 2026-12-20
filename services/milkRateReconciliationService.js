@@ -490,7 +490,7 @@ const applyReconciliation = async ({ id, developerId, ipAddress, userAgent }) =>
   if (!mongoose.isValidObjectId(id)) throw new Error('Invalid reconciliation ID');
   // Ensure the transaction/version unique key exists even where production
   // disables automatic Mongoose index creation.
-  await MilkRateAdjustment.init();
+  await MilkRateAdjustment.createIndexes();
   const existing = await MilkRateReconciliation.findById(id);
   if (!existing) throw new Error('Milk rate reconciliation was not found');
   if (existing.status !== 'PREVIEWED') {
