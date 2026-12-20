@@ -78,3 +78,8 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 
 Android farmer history uses the ID-based `GET /api/pos/farmer/id/:farmerId/history` route with explicit limit/offset/cooperative options. Results include stable transaction/receipt IDs, collection date/shift, status and `pagination.hasMore`; ledger data remains separate.
 Porter shift printing reads `GET /pos/porter/my-shift-summary?date=&shift=` and includes only completed server transactions attributed to the authenticated porter and selected collection date/AM-PM shift.
+
+## Milk-rate reconciliation (developer-only)
+
+The Developer Portal can preview and apply a retroactive credit for completed milk collections in an explicit cooperative/date range against a selected higher milk RateVersion. Apply adds idempotent MANUAL_ADJUSTMENT credits to farmer wallets; it preserves original milk transactions and MILK_CREDIT entries, updates the balance projection atomically, and sends no SMS. Transaction-level adjustment records and a stale-preview hash prevent duplicate or stale application. Positive adjustments flow into the existing settlement calculation in the posting period. Original payouts keep the current two-decimal calculation, so fractional litres can yield fractional KES amounts even when the entered rate is a whole shilling value. No Android client/API change.
+

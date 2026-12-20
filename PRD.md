@@ -308,3 +308,26 @@ The detailed source-level findings are recorded in `AUDIT-v2.md`. The target des
 ## Broadcast SMS recipient-level results
 
 A cooperative administrator must be able to inspect the recipients selected for a broadcast without seeing internal database identifiers. The broadcast result identifies each recipient using the farmer name, farmer code when available, and phone number, and reports whether that recipient was queued or failed. Overall `total`, `queued`, and `failed` counts must reconcile with the per-recipient entries. A queued SMS is not proof of provider delivery; the API and interface must not label queue acceptance as sent or delivered. Raw MongoDB ObjectIds must not be included in admin-facing recipient details.
+
+### 4.3.1 Platform-developer milk-rate reconciliation
+
+A platform developer can reconcile a cooperative's completed milk collections when a rate increase is made effective after the affected collection dates. This capability exists only in the Developer Portal and uses the developer API-key boundary; it is not a cooperative-staff workflow.
+
+- The developer selects the cooperative, a target milk RateVersion, and an explicit inclusive collectionDate range. Only a positive difference between the target rate and the source rate can be credited.
+- Preview considers completed milk transactions only, using each transaction's stored litres, original payout and source rate version. Target payout uses the same two-decimal monetary rounding as normal milk entry.
+- Previously posted rate-reconciliation credits are deducted from the remaining top-up. Repeated or overlapping runs must never credit the same transaction twice for the same target rate version.
+- Apply posts positive wallet credits as MANUAL_ADJUSTMENT ledger movements, updates Farmer.currentBalance / lastLedgerId atomically, and records transaction-level adjustment evidence linked to the reconciliation and farmer ledger credit.
+- Original milk transactions, original MILK_CREDIT ledger entries, receipt numbers, porter totals and collection volumes are not rewritten. Reconciliation does not send SMS, issue receipts or change the effective rate version.
+- Every run records cooperative, target rate/version, inclusive date range, reason, developer identity, timestamps, preview totals, applied totals and status. Preview data is revalidated before application; stale previews are rejected.
+- Each farmer's ledger update and associated adjustment items commit in one MongoDB transaction. Partial runs report completed and failed farmer groups and can be safely previewed again for remaining amounts.
+- Positive MANUAL_ADJUSTMENT movements participate in existing settlement calculations in the period they are posted. This workflow does not automatically claw back money after a rate decrease.
+
+Acceptance criteria:
+- MILK-RATE-REC-01: only developer-authenticated routes can preview or apply.
+- MILK-RATE-REC-02: preview is read-only with respect to farmer balances and ledger data.
+- MILK-RATE-REC-03: apply is idempotent per cooperative, completed milk transaction and target rate version.
+- MILK-RATE-REC-04: original milk transaction and MILK_CREDIT history remain unchanged.
+- MILK-RATE-REC-05: farmer balance and ledger movement update atomically with optimistic concurrency protection.
+- MILK-RATE-REC-06: reconciliation never queues SMS or creates receipt events.
+- MILK-RATE-REC-07: source rates, target rate, date range, developer actor, reason and totals remain auditable.
+

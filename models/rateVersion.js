@@ -15,6 +15,7 @@ const rateVersionSchema = new mongoose.Schema({
     
     index: true
   },
+  notes: { type: String, trim: true, maxlength: 500 },
   admin_id: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',

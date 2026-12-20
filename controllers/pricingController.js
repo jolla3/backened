@@ -3,7 +3,7 @@ const logger = require('../utils/logger');
 
 const updateMilkRate = async (req, res) => {
   try {
-    const { rate, effectiveDate } = req.body;
+    const { rate, effectiveDate, notes } = req.body;
     const adminId = req.user.id;
     const cooperativeId = req.user.cooperativeId;
 
@@ -11,7 +11,9 @@ const updateMilkRate = async (req, res) => {
       Number(rate),
       adminId,
       cooperativeId,
-      effectiveDate   // now required
+      effectiveDate,
+      notes,
+      { ipAddress: req.ip, userAgent: req.headers['user-agent'] || 'unknown' }
     );
 
     res.json(rateVersion);
