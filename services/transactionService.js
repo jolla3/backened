@@ -16,6 +16,7 @@ const { formatMilkReceipt } = require('../utils/receiptFormatter');
 const { generateReceiptNum } = require('../utils/receiptNumberGenerator'); // ← new
 const Cooperative = require('../models/cooperative');
 const smsService = require('./smsService');
+const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
 
 const {
   parseKenyaDate,
@@ -155,6 +156,7 @@ const recordMilkTransaction = async (data) => {
         : null);
 
     if (requestIdempotencyKey) {
+      await assertNotPurgedIdempotencyKey(cooperativeId, requestIdempotencyKey, session);
       const existing = await Transaction.findOne({
         cooperativeId,
         idempotency_key: requestIdempotencyKey,

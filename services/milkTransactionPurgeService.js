@@ -175,7 +175,7 @@ const buildPlan = async (selector, session = null) => {
     transaction: { id: idOf(transaction._id), receipt: transaction.receipt_num, cooperativeId: idOf(cooperativeId),
       farmerId: idOf(farmerId), porterId: idOf(transaction.porter_id), type: transaction.type, status: transaction.status,
       litres: transaction.litres, payout: transaction.payout, date: transaction.collectionDate, shift: transaction.collectionShift,
-      batchId: transaction.manualBatchId || null, batchSize: transaction.manualBatchSize || null },
+      batchId: transaction.manualBatchId || null, batchSize: transaction.manualBatchSize || null, idempotencyKey: transaction.idempotency_key || null },
     farmer: farmer ? { id: idOf(farmer._id), balance: farmer.currentBalance, lastLedgerId: idOf(farmer.lastLedgerId) } : null,
     porter: porter ? { id: idOf(porter._id), litres: porterTotals.litresCollected || 0, count: porterTotals.transactionsCount || 0 } : null,
     linkedLedger: linkedLedgerRows.map((row) => ({ id: idOf(row._id), type: row.type, amount: row.amount,
@@ -202,7 +202,6 @@ const buildPlan = async (selector, session = null) => {
 const presentPlan = (plan) => ({
   eligible: plan.blockers.length === 0,
   previewHash: plan.previewHash,
-  expiresInSeconds: 300,
   target: {
     transactionId: idOf(plan.transaction._id), receiptNumber: plan.transaction.receipt_num,
     cooperativeId: idOf(plan.transaction.cooperativeId),
@@ -309,6 +308,7 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
           developerActorId: String(developerId || 'unknown'), transactionId: idOf(plan.transaction._id),
           receiptNumber: plan.transaction.receipt_num, cooperativeId: idOf(plan.transaction.cooperativeId),
           farmerId: idOf(plan.transaction.farmer_id), porterId: idOf(plan.transaction.porter_id), reason: reason.trim(),
+          idempotencyKey: plan.transaction.idempotency_key || null,
           deletedLedgerEntryIds: plan.linkedLedgerRows.map((row) => idOf(row._id)),
           deletedUnsentSmsJobIds: removableSmsIds.map((id) => idOf(id)),
           before: { farmerBalance: oldBalance, porterLitresCollected: oldPorterLitres, porterTransactionsCount: oldPorterCount },
