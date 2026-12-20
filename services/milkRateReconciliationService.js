@@ -58,7 +58,8 @@ const buildSnapshot = async ({ cooperativeId, targetRateVersion, startDate, endD
   const sourceVersionIds = [...new Set(
     transactions.map((tx) => asId(tx.rate_version_id)).filter(Boolean)
   )];
-  const [sourceVersions, previousAdjustments] = await Promise.all([
+  const farmerIds = [...new Set(transactions.map((tx) => asId(tx.farmer_id)).filter(Boolean))];
+  const [sourceVersions, previousAdjustments, validFarmers] = await Promise.all([
     sourceVersionIds.length
       ? RateVersion.find({
           _id: { $in: sourceVersionIds },
@@ -72,8 +73,12 @@ const buildSnapshot = async ({ cooperativeId, targetRateVersion, startDate, endD
           transactionId: { $in: transactions.map((tx) => tx._id) },
         }).select('transactionId amount').lean()
       : [],
+    farmerIds.length
+      ? Farmer.find({ _id: { $in: farmerIds }, cooperativeId }).select('_id').lean()
+      : [],
   ]);
 
+  const validFarmerIds = new Set(validFarmers.map((farmer) => asId(farmer._id)));
   const ratesById = new Map(sourceVersions.map((version) => [asId(version._id), Number(version.rate)]));
   const priorByTransaction = new Map();
   for (const adjustment of previousAdjustments) {
@@ -123,7 +128,7 @@ const buildSnapshot = async ({ cooperativeId, targetRateVersion, startDate, endD
       excludedInvalidTransactionCount += 1;
       continue;
     }
-    if (!farmerId) {
+    if (!farmerId || !validFarmerIds.has(farmerId)) {
       excludedMissingFarmerCount += 1;
       continue;
     }
@@ -483,6 +488,9 @@ const applyFarmerGroup = async ({ reconciliation, farmerId, candidates, develope
 
 const applyReconciliation = async ({ id, developerId, ipAddress, userAgent }) => {
   if (!mongoose.isValidObjectId(id)) throw new Error('Invalid reconciliation ID');
+  // Ensure the transaction/version unique key exists even where production
+  // disables automatic Mongoose index creation.
+  await MilkRateAdjustment.init();
   const existing = await MilkRateReconciliation.findById(id);
   if (!existing) throw new Error('Milk rate reconciliation was not found');
   if (existing.status !== 'PREVIEWED') {
