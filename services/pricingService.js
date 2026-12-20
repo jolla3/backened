@@ -7,7 +7,7 @@ const logger = require('../utils/logger');
 const { parseKenyaDate, isValidDateString } = require('../utils/dateUtils');
 
 // ─── Update milk rate with effective date ────────────────────
-const updateMilkRate = async (rate, adminId, cooperativeId, effectiveDate) => {
+const updateMilkRate = async (rate, adminId, cooperativeId, effectiveDate, notes = '', auditContext = {}) => {
   const cooperative = await Cooperative.findById(cooperativeId);
   if (!cooperative) throw new Error('Cooperative not found');
 
@@ -25,13 +25,40 @@ const updateMilkRate = async (rate, adminId, cooperativeId, effectiveDate) => {
 
   const effectiveDateTime = parseKenyaDate(effectiveDate);
 
+  const previousVersion = await RateVersion.findOne({ type: 'milk', cooperativeId: cooperative._id })
+    .sort({ effective_date: -1, _id: -1 })
+    .lean();
+
+  const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 500) : '';
   const newVersion = await RateVersion.create({
     type: 'milk',
     rate: Number(rate),
     effective_date: effectiveDateTime,
     admin_id: adminId,
-    cooperativeId: cooperative._id
+    cooperativeId: cooperative._id,
+    ...(cleanNotes ? { notes: cleanNotes } : {}),
   });
+
+  try {
+    await AuditLog.create({
+      userId: adminId,
+      action: 'MILK_RATE_UPDATED',
+      metadata: {
+        cooperativeId: cooperative._id,
+        previousRate: previousVersion?.rate ?? null,
+        previousRateVersionId: previousVersion?._id ?? null,
+        newRate: newVersion.rate,
+        rateVersionId: newVersion._id,
+        effectiveDate,
+        notes: cleanNotes,
+      },
+      ipAddress: auditContext.ipAddress,
+      userAgent: auditContext.userAgent,
+      timestamp: new Date(),
+    });
+  } catch (auditError) {
+    logger.warn('Milk rate update audit failed', { error: auditError.message, cooperativeId });
+  }
 
   return newVersion;
 };
