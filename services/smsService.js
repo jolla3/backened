@@ -619,16 +619,38 @@ const sendMonthlyMilkSummary = async (
   litresDelivered,
   totalPayout,
   totalDeductions,
-  cooperativeId
+  cooperativeId,
+  options = {}
 ) => {
   if (!cooperativeId) throw new Error('cooperativeId required');
-  const netPayout = totalPayout - totalDeductions;
-  const message = `Dear ${farmerName}, Monthly: ${litresDelivered}L, Payout:${totalPayout}, Deduct:${totalDeductions}, Net:${netPayout}`;
+
+  const {
+    farmerId = null,
+    idempotencyKey = null,
+    metadata = {},
+    period = '',
+  } = options || {};
+  const litres = Number(litresDelivered);
+  const payout = Number(totalPayout);
+  const deductions = Number(totalDeductions);
+  const netPayout = payout - deductions;
+
+  const periodMatch = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(period));
+  const periodLabel = periodMatch
+    ? new Intl.DateTimeFormat('en-KE', { month: 'short', year: 'numeric', timeZone: 'UTC' })
+      .format(new Date(Date.UTC(Number(periodMatch[1]), Number(periodMatch[2]) - 1, 1)))
+    : (period || 'monthly');
+
+  const message = `Hello ${farmerName || 'Farmer'}, your ${periodLabel} milk summary: ${litres.toFixed(2)} L delivered. Payout KES ${payout.toFixed(2)}; deductions KES ${deductions.toFixed(2)}; net KES ${netPayout.toFixed(2)}. Thank you.`;
+
   return queueSMS({
     to: farmerPhone,
     message,
     type: 'monthly_summary',
     cooperativeId,
+    farmerId,
+    idempotencyKey,
+    metadata: { ...metadata, period },
     priority: SMS_PRIORITY.MONTHLY_SUMMARY,
   });
 };

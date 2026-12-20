@@ -213,6 +213,7 @@ When enabled:
 - send only committed business-event outbox records;
 - retain explicit queued/processing/sent/failed/unknown/expired states;
 - use cooperative-scoped idempotency;
+- monthly farmer summaries must name the selected reporting month, display litres and monetary values to two decimal places, show gross payout/deductions/net clearly, and suppress a duplicate send for the same cooperative/farmer/month. SMS content must remain a concise, farmer-readable notice; values supplied by the administrator are not recalculated or changed by the notification service.
 - apply permissions, quotas and provider rate limiting;
 - protect gateway tokens and delivery metadata;
 - avoid blind retry when provider outcome is unknown.

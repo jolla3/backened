@@ -278,6 +278,8 @@ Offline/device synchronisation is an existing Android-facing workflow and its cl
 
 ### 6.5 SMS / gateway outbox
 
+Monthly summary notifications use the existing outbox (`type: monthly_summary`). The service includes the selected `YYYY-MM` period in the farmer-facing message, formats litres and KES amounts to two decimals, and passes `monthly_summary:{cooperativeId}:{farmerId}:{period}` as the queue idempotency key. The entered litres, gross payout and deductions remain administrator-supplied; net is gross payout minus deductions. A repeated request for the same farmer and month is suppressed by the outbox.
+
 The business transaction writes an OutboundSms/outbox record inside the same MongoDB transaction. A dedicated worker claims only committed jobs, observes cooperative feature settings, and records provider response. Unknown delivery state is not blindly retried without provider reconciliation. Gateway routing is only available where enabled and provisioned.
 
 ### 6.6 Administrator broadcast audience resolution
