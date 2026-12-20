@@ -586,3 +586,18 @@ The integrated V2 backend is the base. Roadmap work remains additive and keeps e
 ## Broadcast SMS result contract
 
 `notificationService.sendBroadcast` resolves recipients from authoritative farmer records before queueing. Return one human-readable result entry per resolved recipient: `name`, optional `farmerCode`, `phone`, and `status` (`queued` or `failed`), with a safe failure reason where one exists. Keep raw farmer ObjectIds and database internals out of the response `details` array. `total`, `queued`, and `failed` must reconcile with the returned entries. Queue acceptance is not provider delivery; API and UI wording must retain that distinction. This is a response contract, not a persistent schema or SMS worker change.
+
+### Android farmer-history contract
+
+- `GET /api/pos/farmer/id/:farmerId/history?limit=&offset=` is the preferred device-authenticated history route. The legacy farmer-code route remains supported.
+- Both controllers pass an explicit options object containing `limit`, `offset` and token-derived `cooperativeId`; the ID route additionally sets `byId: true`. The service resolves the farmer using the requested identifier and verifies cooperative ownership.
+- The operational transaction query applies `$skip` and `$limit`, sorts by collection business date then server timestamp, and returns `pagination: { limit, offset, total, hasMore }`.
+- Each transaction exposes stable `id`, `receiptNum`, `timestamp`, `collectionDate`, `collectionShift`, `status`, `litres`, `porter` and `zone` fields. Financial history and balances remain sourced from the ledger.
+
+### Porter AM/PM shift summary
+
+- `GET /api/pos/porter/my-shift-summary?date=YYYY-MM-DD&shift=AM|PM` is device-authenticated. Porter identity and cooperative scope come from the verified token, not query parameters.
+- The query includes only completed milk transactions for the authenticated porter, exact `collectionDate`, and exact `collectionShift`.
+- The response contains the individual farmer/receipt/quantity rows, total litres, total stored payout, and a printer-ready summary. Empty shifts return no printable document.
+- This is a read-only report. It does not close a shift, mutate transactions, send SMS, or include locally queued/unconfirmed entries.
+

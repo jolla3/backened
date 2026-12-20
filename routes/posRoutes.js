@@ -11,6 +11,8 @@ router.get('/search', authMiddleware, posController.searchFarmers);
 
 // Milk Transaction Recording (Requires Device Auth)
 router.post('/milk', deviceMiddleware, posController.recordMilkTransaction);
+router.post('/milk/manual/batch', deviceMiddleware, posController.addPorterMissedMilkEntryBatch);
+router.get('/porter/my-shift-summary', deviceMiddleware, posController.getMyShiftSummary);
 
 // Transaction Verification (Public - for QR scanning, intentionally limited payload)
 router.get(
