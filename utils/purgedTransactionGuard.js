@@ -1,21 +1,34 @@
 const AuditLog = require('../models/auditLog');
 
 /**
- * Prevent an offline/client retry from recreating an operational transaction
- * that a platform developer permanently purged. The audit tombstone retains
- * only the idempotency key and target receipt/IDs, not the removed transaction.
+ * Reject a replay of a permanently purged POS/manual request. The audit record
+ * retains only the idempotency/device tombstone and receipt identity, not the
+ * deleted operational transaction.
  */
-const assertNotPurgedIdempotencyKey = async (cooperativeId, idempotencyKey, session = null) => {
-  if (!cooperativeId || !idempotencyKey) return;
+const assertNotPurgedIdempotencyKey = async (
+  cooperativeId,
+  idempotencyKey,
+  session = null,
+  { deviceId = null, deviceSeqNum = null } = {},
+) => {
+  if (!cooperativeId) return;
+  const matchers = [];
+  if (idempotencyKey) matchers.push({ 'metadata.idempotencyKey': String(idempotencyKey) });
+  if (deviceId && deviceSeqNum != null) {
+    matchers.push({
+      'metadata.deviceId': String(deviceId),
+      'metadata.deviceSeqNum': Number(deviceSeqNum),
+    });
+  }
+  if (!matchers.length) return;
 
   let query = AuditLog.findOne({
     action: 'MILK_TRANSACTION_PURGED',
     'metadata.cooperativeId': String(cooperativeId),
-    'metadata.idempotencyKey': String(idempotencyKey),
+    $or: matchers,
   }).select('_id metadata.receiptNumber');
   if (session) query = query.session(session);
   const tombstone = await query.lean();
-
   if (tombstone) {
     const error = new Error(`This transaction request was permanently purged (receipt ${tombstone.metadata?.receiptNumber || 'unknown'}). Do not replay it.`);
     error.code = 'PURGED_TRANSACTION_REPLAY';

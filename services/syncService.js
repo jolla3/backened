@@ -80,9 +80,12 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
 
     // ── 2. Reject replay of a developer-purged request, then check duplicates.
     try {
-      await assertNotPurgedIdempotencyKey(cooperative._id, idempotencyKey, session);
+      await assertNotPurgedIdempotencyKey(cooperative._id, idempotencyKey, session, {
+        deviceId: deltaDevice, deviceSeqNum: delta.device_seq_num,
+      });
     } catch (error) {
-      conflicts.push({ idempotency_key: idempotencyKey, reason: error.code || 'purged_transaction_replay' });
+      if (error.code !== 'PURGED_TRANSACTION_REPLAY') throw error;
+      conflicts.push({ idempotency_key: idempotencyKey, reason: error.code });
       continue;
     }
     const existing = await Transaction.findOne({

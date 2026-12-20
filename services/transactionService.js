@@ -156,7 +156,9 @@ const recordMilkTransaction = async (data) => {
         : null);
 
     if (requestIdempotencyKey) {
-      await assertNotPurgedIdempotencyKey(cooperativeId, requestIdempotencyKey, session);
+      await assertNotPurgedIdempotencyKey(cooperativeId, requestIdempotencyKey, session, {
+        deviceId: device_id, deviceSeqNum: device_seq_num,
+      });
       const existing = await Transaction.findOne({
         cooperativeId,
         idempotency_key: requestIdempotencyKey,
