@@ -642,3 +642,46 @@ Preserve current milk payout rounding to two decimal places. Rates are whole-KES
 
 No automatic source-history rewrite, SMS, notification, porter volume update, Android API change, automatic negative clawback, new worker, microservice or event-sourcing layer. Keep the existing Node/Express/Mongoose modular monolith.
 
+## Platform developer workflow: permanent milk transaction purge
+
+### Ownership and endpoints
+
+This is a platform maintenance operation, not a cooperative feature. Implement it behind the existing `router.use(developerAuth)` in `routes/developerRoutes.js`; do not add it to `milkRoutes`, cooperative services, normal farmer services, or Android POS endpoints. The expected admin-only contract is:
+
+- `POST /api/dev/milk-transaction-purges/preview` with exactly one of `{ transactionId }` or `{ receiptNumber }`.
+- `POST /api/dev/milk-transaction-purges/:transactionId/execute` with `{ previewHash, receiptNumber, confirmReceiptNumber, reason }`.
+
+The controller obtains the developer actor from `req.user`, and IP/user-agent from the request. It does not accept actor, cooperative, farmer, payout, balance, or porter identity from the client. The service owns all target resolution and dependency checks.
+
+### Preview and dependency model
+
+`milkTransactionPurgeService` resolves one exact `Transaction` in a single cooperative, requires `type: milk` and `status: completed`, then validates that its `farmer_id` and `porter_id` exist in that same cooperative. The preview contains a bounded, human-readable impact summary and a deterministic fingerprint over the target, linked ledger rows, farmer balance/last-ledger projection, porter totals, relevant settlement records/batch status, milk-rate adjustment evidence, manual-batch siblings, outbound SMS jobs and SMS usage records. The preview must not mutate data.
+
+The original manual and POS collection paths create a `MILK_CREDIT` linked by `transactionId`; the farmer milk-correction path can additionally create signed `REVERSAL` rows linked to the same transaction. The service therefore requires exactly one original credit, permits only valid linked reversals, and checks that their signed sum equals the current transaction payout. It queries the latest N ledger rows (where N is the number of linked rows) and requires that set to be exactly the linked rows. It verifies the farmer `currentBalance` and `lastLedgerId` against the current latest row and recomputes the linked running-balance suffix from the prior surviving balance. Any later ledger row, missing/extra linked entry, unexpected ledger type, amount mismatch or projection mismatch is a hard blocker. This intentionally avoids replaying or rewriting later wallet history.
+
+The transaction's collection business date determines the Nairobi accounting year/month. A non-failed/non-cancelled settlement batch for that cooperative/month, a settlement snapshot for that farmer/month, payment records or settlement ledger dependencies block purge. Applied `MilkRateAdjustment` rows referencing the transaction also block it. A multi-entry `manualBatchId` is not individually purgeable because its one summary receipt and SMS cover several independent deliveries; a single-row batch can be handled as one transaction.
+
+SMS jobs are found through their persisted receipt/transaction/batch metadata. Jobs with `processing`, `unknown`, `sent`, `delivered`, `undelivered`, `sentAt`, provider message IDs, or an SMS usage-ledger record are irreversible/uncertain and block purge. Only a queued, never-claimed job with no provider/usage evidence may be removed or cancelled. Keep SMS provider logs, usage/billing evidence and confirmed delivery history; never claim that a sent SMS or printed receipt can be recalled. QR/receipt fields stored on the transaction disappear with that transaction. Do not rewind receipt counters, server sequence counters or device sequence state.
+
+Porter correction logic currently adjusts litres but does not decrement the transaction count. The purge uses the transaction's current litres and requires sufficient persisted `totals.litresCollected` and `totals.transactionsCount` before applying a guarded decrement. A mismatch is a blocker, not a reason to run a broad aggregate repair.
+
+### Atomic execution and audit
+
+Execution runs in a MongoDB session transaction. It re-resolves the same target and rebuilds the entire preview fingerprint within the session; a changed fingerprint or any blocker rejects the operation. The client must confirm the exact receipt number and supply a meaningful reason. Apply guarded updates using the observed farmer balance/lastLedgerId and porter totals. Delete only the exact target transaction, the validated linked ledger suffix, and eligible unsent outbox records. Restore `Farmer.currentBalance`/`lastLedgerId` to the surviving prior ledger position through the canonical balance-update path. Do not alter other transaction rows or any later ledger rows.
+
+Append `MILK_TRANSACTION_PURGED` to the developer audit action enum. Insert the audit record inside the same transaction and make it mandatory: record developer actor, target transaction ID, receipt, cooperative/farmer/porter IDs, reason, timestamp, deleted ledger/outbox IDs and before/after balance/porter aggregates. Do not copy sensitive phone numbers or message content into the audit. If the audit write fails, abort the purge. The audit record is the retained evidence; the operational transaction and its validated direct accounting rows are removed.
+
+### Build order and verification
+
+1. Add the requirements and this design before implementation.
+2. Implement the purge service and its pure dependency/fingerprint helpers; test missing/ambiguous IDs, wrong transaction type/status, tenant mismatch, missing credit, extra linked ledger type, amount mismatch, non-tail ledger rows, stale farmer projection, porter underflow, settlement snapshots/locks/payments, milk-rate adjustments, multi-row batches, each SMS state and usage-ledger dependency.
+3. Test successful tail deletion, corrected milk transaction deletion with a linked reversal, exact counter restoration, no sequence-counter rewind, mandatory audit rollback, stale-preview rejection, optimistic concurrency conflict and full transaction rollback on injected failure.
+4. Add controller/routes only inside the developer boundary and verify missing/wrong developer key is rejected.
+5. Add the Developer Portal preview/confirmation UI using its dedicated `developerService` Axios client and `X-Developer-Key`; verify no cooperative JWT or normal `/milk` UI can invoke the operation.
+6. Run targeted backend tests and the frontend production build. Do not delete the historical Peter Karani record as part of implementation or test against production data. A real purge requires a separate, reviewed execution after the feature and its safety checks are deployed.
+### Purged-request replay protection
+
+The transaction is deleted, so its ordinary unique `idempotency_key` index no longer prevents an offline retry from recreating it. The mandatory `MILK_TRANSACTION_PURGED` audit metadata therefore retains the old idempotency key plus the POS device ID/sequence when available. `utils/purgedTransactionGuard.js` checks that tombstone before the normal duplicate lookup in online POS, offline delta reconciliation, manual single entry and manual batch entry. Offline reconciliation converts only `PURGED_TRANSACTION_REPLAY` into a per-delta conflict; database errors are not swallowed. This audit metadata is a minimal replay tombstone, not an operational transaction record.
+
+
+Porter collection volume is persisted and displayed with three-decimal precision. The purge uses three-decimal arithmetic for porter litres and two-decimal arithmetic only for monetary ledger amounts. A recorded volume such as `20.567` litres must be reversed as `20.567`, not rounded to `20.57`.

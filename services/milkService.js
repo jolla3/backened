@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
 const crypto = require('crypto');
 const Transaction = require('../models/transaction');
 const Cooperative = require('../models/cooperative');
@@ -167,6 +168,7 @@ const addManualMilkEntry = async ({
       `manual:${cooperativeId}:${farmerId}:${collectionDate}:${collectionShift}`;
 
     // ── 8. Duplicate check ──────────────────────────────────
+    await assertNotPurgedIdempotencyKey(cooperative._id, idempotencyKey, session);
     const existing = await Transaction.findOne({
       idempotency_key: idempotencyKey,
       cooperativeId: cooperative._id,
@@ -439,6 +441,9 @@ const addManualMilkEntryBatch = async ({
     const idempotencyKeys = normalizedEntries.map((entry) =>
       `manual:${cooperativeId}:${farmerId}:${entry.collectionDate}:${entry.collectionShift}`
     );
+    for (const idempotencyKey of idempotencyKeys) {
+      await assertNotPurgedIdempotencyKey(cooperative._id, idempotencyKey, session);
+    }
     const existing = await Transaction.find({
       cooperativeId: cooperative._id,
       idempotency_key: { $in: idempotencyKeys },

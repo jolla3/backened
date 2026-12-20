@@ -333,3 +333,33 @@ Acceptance criteria:
 - MILK-RATE-REC-06: reconciliation never queues SMS or creates receipt events.
 - MILK-RATE-REC-07: source rates, target rate, date range, developer actor, reason and totals remain auditable.
 
+## Platform developer: permanent milk transaction purge
+
+A platform developer needs a controlled way to permanently remove a milk transaction that was created by mistake and should never have existed. This is a data-removal operation, not a correction, reversal, void, or cooperative workflow. It is available only inside the platform Developer Portal and only through the existing developer-authenticated `/api/dev` route boundary. Cooperative administrators, accountants, managers, porters, POS users, and farmer-facing screens must not see or invoke it.
+
+The operator must identify one exact transaction by its immutable transaction ID or exact receipt number. Farmer codes and names are not valid purge selectors. The tool must show a read-only impact preview before the operator can proceed. The preview identifies the cooperative, farmer, porter, collection date/shift, receipt, litres, payout, linked ledger movements, resulting farmer balance, porter-total changes, SMS state, batch relationships, and accounting-period dependencies. The operator must enter a reason and re-confirm the exact receipt number before execution.
+
+The purge removes the selected completed milk transaction and its directly linked milk-credit/correction-reversal ledger rows, reverses the corresponding farmer balance projection and porter aggregate counters, and cancels/removes an unsent outbox job only when the provider boundary has not been crossed. It must not delete a farmer or porter, alter unrelated transactions, rewind receipt or device sequence counters, or erase provider billing and delivery evidence. A permanent developer audit record remains after the operational transaction is removed.
+
+**Hard safety gates:**
+- The record must be one completed milk transaction with coherent farmer, porter and cooperative relationships. Ambiguous, missing, non-milk, pending or failed targets are rejected.
+- All ledger rows linked to the transaction must be accounted for: exactly one original `MILK_CREDIT`, with only valid transaction-linked `REVERSAL` rows in addition. Their signed total must reconcile to the transaction payout.
+- Those linked ledger rows must form the complete latest suffix of the farmer's ledger. Any later unrelated wallet movement blocks purge. The farmer's `currentBalance` and `lastLedgerId` must agree with the current latest ledger row, and the surviving prior balance must be reproducible. The system must not rewrite later running balances or receipts to make a purge appear safe.
+- A generated or otherwise active settlement snapshot for the affected cooperative accounting month, a settlement for the farmer/month, a settlement/payment ledger dependency, or any confirmed/externally initiated payout blocks purge. A locked, settling, partially settled, settled or closed period is never purged.
+- A transaction with a milk-rate reconciliation adjustment is blocked. A multi-entry missed-collection batch is blocked as an individual target because its shared receipt/SMS summarises multiple entries.
+- An SMS that is processing, sent, delivered, of unknown provider outcome, or has provider-acceptance evidence blocks purge. An unsent queued job may be cancelled/removed only after its usage/provider records are checked. Provider usage and delivery history must never be erased to conceal a charge or message.
+- Porter totals and ledger/balance projections must be sufficient and internally consistent to apply exact reverse deltas. Any mismatch blocks purge rather than allowing negative or silently corrected aggregates.
+
+Preview is read-only and returns explicit blockers, not a misleading green result. Execution re-reads and revalidates all dependencies inside one MongoDB transaction, rejects a changed/expired preview, performs all operational deletions and counter changes atomically, and writes the mandatory developer audit record in that same commit. Any failure, concurrency conflict, or audit-write failure rolls the entire operation back.
+
+Acceptance criteria:
+- `MILK-PURGE-01`: only developer-authenticated endpoints can preview or execute a purge.
+- `MILK-PURGE-02`: lookup accepts exactly one transaction ID or exact receipt number; it never resolves a farmer code.
+- `MILK-PURGE-03`: preview is read-only and lists all impacted records and explicit blockers.
+- `MILK-PURGE-04`: execution requires a fresh preview fingerprint, a reason, and exact receipt-number confirmation.
+- `MILK-PURGE-05`: transaction, linked ledger rows, farmer balance projection, porter totals, eligible unsent outbox jobs and audit record commit atomically.
+- `MILK-PURGE-06`: later ledger activity, inconsistent balances/totals, settlement/payment dependencies, applied milk-rate adjustments, multi-entry batch relationships or externally sent/uncertain SMS cause a refusal.
+- `MILK-PURGE-07`: existing cooperative farmer-milk correction behavior remains unchanged and available for genuine deliveries with wrong details.
+- `MILK-PURGE-08`: audit evidence remains after purge; unrelated farmer, porter, transaction, receipt-counter, device-sequence, provider-usage and settlement records are preserved.
+The permanent audit tombstone also retains the purged request idempotency key and, when present, the POS device ID/sequence pair. Online POS, offline sync, manual entry and singleton manual-batch retries must reject a matching replay so the deleted operational transaction cannot be recreated by an old queued request.
+
