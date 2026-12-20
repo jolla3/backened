@@ -1,7 +1,7 @@
 # Dairy Cooperative Platform — Version 2 Architecture Summary
 
 **Backend:** `jolla3/backened`  
-**Source baseline:** `main` at `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**Source baseline:** `main` at `8099cd7b148fab6ede3d029b747e6e6950c5a30f`  
 **Status:** Integrated product and backend architecture plan. This is not a claim that implementation or production verification is complete.
 
 ## Read this first
@@ -90,10 +90,11 @@ The Developer Portal can preview and apply a retroactive credit for completed mi
 - New platform-only capability; separate from cooperative milk correction and from the farmer-facing correction modal.
 - Exact target is a completed milk transaction selected by transaction ObjectId or exact receipt number. Never search by farmer code.
 - Developer API stays under `routes/developerRoutes.js`, which already applies `developerAuth` to the entire router. Preview is read-only; execution requires a fresh preview fingerprint, reason and exact receipt confirmation.
-- The service validates the target-linked `MILK_CREDIT`/`REVERSAL` movements, the full chronological farmer ledger, farmer projection, porter counters, settlement/payment state, transaction-level milk-rate adjustments, missed-entry batch membership and SMS provider/outbox state.
+- The service validates the target-linked `MILK_CREDIT`/`REVERSAL` movements, the full chronological farmer ledger, farmer projection, porter counters, settlement/payment state, transaction-level milk-rate adjustments, missed-entry batch membership and linked SMS queue state. Only a linked job currently `processing` blocks while its provider request is in flight.
 - Later wallet activity is allowed. The service removes only the target's financial movements, safely reduces any verified shared milk-rate reconciliation credit, and replays surviving wallet movements in `(timestamp, _id)` order while preserving `FEED_CASH_SALE` as a non-wallet reporting event that does not own `Farmer.lastLedgerId`, to recalculate downstream `runningBalance` values. It does not change unrelated transaction or receipt snapshots. A pre-existing chain mismatch, non-replayable ledger or mismatched farmer projection still blocks; purge does not silently repair unrelated accounting drift.
-- Execute in one MongoDB transaction: delete the target transaction and its validated linked movements/adjustment evidence, update or remove the exact shared rate-adjustment ledger credit, rebase affected ledger balances, update the farmer's final balance/last-ledger pointer, decrement porter litres/count, remove only eligible untouched outbox work, and write a mandatory permanent `AuditLog` record. Audit failure aborts the purge.
-- Receipt/device counters and SMS provider billing/delivery history are not rewound or erased. Existing correction workflow and Android POS wire contracts remain untouched.
+- Execute in one MongoDB transaction: delete the target transaction and its validated linked movements/adjustment evidence, update or remove the exact shared rate-adjustment ledger credit, rebase affected ledger balances, update the farmer's final balance/last-ledger pointer, decrement porter litres/count, change linked `queued` SMS jobs to `cancelled` in place, and write a mandatory permanent `AuditLog` record. Never delete OutboundSms or SmsUsageLedger rows. Audit failure aborts the purge.
+- Sent/delivered/failed/unknown SMS jobs and all provider-usage/billing records are retained unchanged and do not block purge. Only active `processing` jobs block until resolved; queued jobs are cancelled atomically so the worker (which claims only `queued`) cannot send them after purge. SMS messages, provider response, provider message IDs, usage records and delivery history are never erased. Receipt/device counters are not rewound. Existing correction workflow and Android POS wire contracts remain untouched.
+- Each linked SMS job is marked with `metadata.purgeDisposition`; this prevents failed historical jobs from being re-queued by administrator retry or low-credit recovery after the operational milk transaction is gone.
 - The audit tombstone stores the original request idempotency key and available device ID/sequence pair. POS, offline sync, and manual entry paths reject matching retries, preventing a late replay from recreating the purged transaction.
 
 

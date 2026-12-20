@@ -178,6 +178,38 @@ describe('Batch 6 SMS and gateway hardening', () => {
     expect(job.status).toBe('queued');
   });
 
+  it('never retries an SMS retained for a purged milk transaction', async () => {
+    OutboundSms.findOneAndUpdate.mockResolvedValue(null);
+    OutboundSms.findOne.mockReturnValue(chain({
+      _id: 'job-purged', status: 'failed', cooperativeId: COOP_ID,
+      metadata: { purgeDisposition: { transactionId: 'tx-1', disposition: 'retained_historical' } },
+    }, { lean: true }));
+
+    await expect(smsService.retryFailedJob('job-purged', COOP_ID))
+      .rejects.toThrow(/retained as historical evidence/i);
+    const [filter] = OutboundSms.findOneAndUpdate.mock.calls[0];
+    expect(filter['metadata.purgeDisposition']).toEqual({ $exists: false });
+  });
+
+  it('excludes purged historical SMS jobs from automatic low-credit recovery', async () => {
+    OutboundSms.updateMany.mockResolvedValue({ modifiedCount: 0 });
+
+    await smsService.recoverLowCreditJobs();
+
+    const [filter] = OutboundSms.updateMany.mock.calls[0];
+    expect(filter['metadata.purgeDisposition']).toEqual({ $exists: false });
+  });
+
+  it('worker claims queued jobs only, so a cancelled purge-history job cannot be sent', async () => {
+    OutboundSms.findOneAndUpdate.mockResolvedValue(null);
+
+    const jobs = await smsService.claimJobsForWorker(5);
+
+    expect(jobs).toEqual([]);
+    const [filter] = OutboundSms.findOneAndUpdate.mock.calls[0];
+    expect(filter.status).toBe('queued');
+  });
+
   it('defers a claimed job without consuming a retry', async () => {
     OutboundSms.findOneAndUpdate.mockResolvedValue({ _id: 'job-3', status: 'queued' });
 
