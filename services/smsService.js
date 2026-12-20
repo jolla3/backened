@@ -409,6 +409,7 @@ const recoverLowCreditJobs = async () => {
   const result = await OutboundSms.updateMany(
     {
       status: 'failed',
+      'metadata.purgeDisposition': { $exists: false },
       $and: [
         {
           $or: [
@@ -467,6 +468,8 @@ const retryFailedJob = async (jobId, cooperativeId = null) => {
   const filter = {
     _id: jobId,
     status: 'failed',
+    // A retained job linked to a purged transaction is historical evidence, not retryable work.
+    'metadata.purgeDisposition': { $exists: false },
     // Never replay a job that may have reached the provider.
     $or: [
       { providerMessageId: null },
@@ -499,6 +502,9 @@ const retryFailedJob = async (jobId, cooperativeId = null) => {
       ...(cooperativeId ? { cooperativeId } : {}),
     }).lean();
     if (!existing) throw new Error('SMS job not found');
+    if (existing.metadata?.purgeDisposition) {
+      throw new Error('SMS job is retained as historical evidence for a purged milk transaction and cannot be retried');
+    }
     if (existing.status === 'unknown') {
       throw new Error('SMS outcome is unknown; reconcile with the provider instead of retrying');
     }

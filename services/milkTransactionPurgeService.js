@@ -47,9 +47,61 @@ const getAccountingPeriod = (date) => {
   return { year: Number(match[1]), month: Number(match[2]) };
 };
 
-const isRemovableUnsentSms = (job) => Boolean(job && job.status === 'queued' &&
-  Number(job.retryCount || 0) === 0 && !job.processingStartedAt && !job.sentAt &&
-  !job.providerMessageId && !job.providerResponse);
+// SMS history is immutable evidence. Purge only changes queued jobs to
+// cancelled so the worker (which claims status=queued only) cannot send them
+// after the linked milk transaction is removed. Provider usage is retained.
+const isQueuedSmsToCancel = (job) => Boolean(job && job.status === 'queued');
+const isSmsProcessingInFlight = (job) => Boolean(job && job.status === 'processing');
+
+const buildSmsRetentionPlan = ({ smsJobs = [], smsUsage = [] } = {}) => {
+  const queuedJobsToCancel = smsJobs.filter(isQueuedSmsToCancel);
+  const processingJobs = smsJobs.filter(isSmsProcessingInFlight);
+  const blockers = processingJobs.length ? [{
+    code: 'SMS_PROCESSING_IN_PROGRESS',
+    message: 'A linked SMS is actively processing at the provider boundary. Retry the purge after its outcome is recorded.',
+  }] : [];
+  return {
+    queuedJobsToCancel,
+    processingJobs,
+    retainedJobs: smsJobs,
+    retainedUsage: smsUsage,
+    blockers,
+  };
+};
+
+const buildSmsRetentionOperations = ({ jobs = [], cooperativeId, farmerId,
+  transactionId, receiptNumber, developerId, reason, now = new Date() } = {}) =>
+  jobs.map((job) => {
+    const queued = isQueuedSmsToCancel(job);
+    const existingMetadata = job.metadata && typeof job.metadata === 'object' ? job.metadata : {};
+    const set = {
+      updatedAt: now,
+      metadata: {
+        ...existingMetadata,
+        purgeDisposition: {
+          transactionId: idOf(transactionId),
+          receiptNumber: receiptNumber || null,
+          developerId: developerId ? String(developerId) : null,
+          reason: String(reason || '').trim(),
+          disposition: queued ? 'cancelled_queued' : 'retained_historical',
+          markedAt: now.toISOString(),
+        },
+      },
+    };
+    if (queued) {
+      set.status = 'cancelled';
+      set.cancelledAt = now;
+      set.cancellationReason = 'Linked milk transaction was permanently purged by a platform developer.';
+    }
+    return {
+      updateOne: {
+        // This status predicate races safely with the worker's atomic queued->processing claim.
+        filter: { _id: job._id, cooperativeId, farmerId, status: job.status },
+        update: { $set: set },
+      },
+    };
+  });
+
 
 const compareLedgerRows = (a, b) => {
   const aTime = new Date(a.timestamp).getTime();
@@ -338,14 +390,12 @@ const buildPlan = async (selector, session = null) => {
   ];
   if (transaction.manualBatchId) smsOr.push({ 'metadata.missedCollectionBatchId': transaction.manualBatchId });
   const smsJobs = await withSession(OutboundSms.find({ cooperativeId, farmerId, $or: smsOr })
-    .select('_id status retryCount processingStartedAt sentAt providerMessageId providerResponse'), session).lean();
+    .select('_id status retryCount processingStartedAt sentAt providerMessageId providerResponse metadata'), session).lean();
   const smsIds = smsJobs.map((row) => row._id);
   const smsUsage = smsIds.length ? await withSession(SmsUsageLedger.find({ smsJobId: { $in: smsIds } })
     .select('_id smsJobId status providerMessageId totalCost'), session).lean() : [];
-  if (smsUsage.length) addBlocker(blockers, 'SMS_PROVIDER_USAGE_EXISTS', 'SMS provider usage/billing evidence exists and must be retained.');
-  if (smsJobs.some((row) => !isRemovableUnsentSms(row))) {
-    addBlocker(blockers, 'SMS_NOT_PROVABLY_UNSENT', 'A linked SMS is not demonstrably queued and untouched by the provider.');
-  }
+  const smsRetention = buildSmsRetentionPlan({ smsJobs, smsUsage });
+  for (const item of smsRetention.blockers) addBlocker(blockers, item.code, item.message);
 
   const snapshot = {
     transaction: { id: idOf(transaction._id), receipt: transaction.receipt_num, cooperativeId: idOf(cooperativeId),
@@ -378,16 +428,21 @@ const buildPlan = async (selector, session = null) => {
     rateAdjustmentLedgerChanges,
     siblings: siblings.map((row) => ({ id: idOf(row._id), receipt: row.receipt_num })),
     sms: smsJobs.map((row) => ({ id: idOf(row._id), status: row.status, retryCount: row.retryCount,
-      processingStartedAt: iso(row.processingStartedAt), sentAt: iso(row.sentAt), providerMessageId: row.providerMessageId || null })),
+      processingStartedAt: iso(row.processingStartedAt), sentAt: iso(row.sentAt),
+      providerMessageId: row.providerMessageId || null, providerResponse: row.providerResponse || null,
+      metadata: row.metadata || {} })),
     smsUsage: smsUsage.map((row) => ({ id: idOf(row._id), smsJobId: idOf(row.smsJobId), status: row.status, totalCost: row.totalCost })),
     blockers: blockers.map((row) => row.code).sort(),
   };
   const previewHash = crypto.createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
-  const warnings = [];
+  const warnings = smsJobs.length || smsUsage.length ? [{
+    code: 'SMS_HISTORY_RETAINED',
+    message: 'All linked SMS job and provider-usage records are retained. Queued jobs will be cancelled; an actively processing job must finish first.',
+  }] : [];
   return { transaction, farmer, porter, linkedLedgerRows, farmerLedgerRows, ledgerReplay,
     ledgerRowsToDelete: uniqueDeleteRows, adjustmentsToDelete: targetAdjustments,
     rateAdjustmentLedgerChanges, settlementBatches, settlements, payments,
-    targetAdjustments, adjustmentPeers, siblings, smsJobs, smsUsage, blockers, warnings, previewHash,
+    targetAdjustments, adjustmentPeers, siblings, smsJobs, smsUsage, smsRetention, blockers, warnings, previewHash,
     currentPorterLitres, currentPorterCount, transactionLitres };
 };
 
@@ -413,7 +468,10 @@ const presentPlan = (plan) => ({
     porterTotalsBefore: plan.porter ? { litresCollected: plan.currentPorterLitres, transactionsCount: plan.currentPorterCount } : null,
     porterTotalsAfter: plan.porter ? { litresCollected: round3(plan.currentPorterLitres - plan.transactionLitres), transactionsCount: plan.currentPorterCount - 1 } : null,
     smsJobs: plan.smsJobs.map((row) => ({ id: idOf(row._id), status: row.status })),
-    smsJobsToRemove: plan.smsJobs.filter(isRemovableUnsentSms).map((row) => idOf(row._id)),
+    smsJobsToCancel: plan.smsRetention.queuedJobsToCancel.map((row) => idOf(row._id)),
+    smsProcessingJobCount: plan.smsRetention.processingJobs.length,
+    smsJobRecordsToRetainCount: plan.smsRetention.retainedJobs.length,
+    smsUsageRecordsToRetainCount: plan.smsRetention.retainedUsage.length,
     settlementBatch: plan.settlementBatches[0] ? { id: idOf(plan.settlementBatches[0]._id), status: plan.settlementBatches[0].status,
       year: plan.settlementBatches[0].year, month: plan.settlementBatches[0].month } : null,
     settlementBatchCount: plan.settlementBatches.length,
@@ -519,16 +577,25 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
         }
       }
 
-      const removableSmsIds = plan.smsJobs.filter(isRemovableUnsentSms).map((row) => row._id);
-      let deletedSmsCount = 0;
-      if (removableSmsIds.length) {
-        const smsDeleted = await OutboundSms.deleteMany({ _id: { $in: removableSmsIds },
-          cooperativeId: plan.transaction.cooperativeId, farmerId: plan.transaction.farmer_id,
-          status: 'queued', retryCount: 0, processingStartedAt: null,
-          sentAt: null, providerMessageId: null, providerResponse: null }, { session });
-        deletedSmsCount = smsDeleted.deletedCount;
-        if (deletedSmsCount !== removableSmsIds.length) {
-          const error = new Error('SMS queue changed during purge.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
+      const queuedSmsJobs = plan.smsRetention.queuedJobsToCancel;
+      const cancellationAt = new Date();
+      const smsRetentionOps = buildSmsRetentionOperations({
+        jobs: plan.smsJobs,
+        cooperativeId: plan.transaction.cooperativeId,
+        farmerId: plan.transaction.farmer_id,
+        transactionId: plan.transaction._id,
+        receiptNumber: plan.transaction.receipt_num,
+        developerId,
+        reason,
+        now: cancellationAt,
+      });
+      let cancelledSmsCount = 0;
+      if (smsRetentionOps.length) {
+        const smsUpdated = await OutboundSms.bulkWrite(smsRetentionOps, { session, ordered: true });
+        cancelledSmsCount = queuedSmsJobs.length;
+        if (smsUpdated.modifiedCount !== smsRetentionOps.length || smsUpdated.matchedCount !== smsRetentionOps.length) {
+          const error = new Error('A linked SMS job changed during purge. Refresh the preview after its delivery state is stable.');
+          error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
         }
       }
 
@@ -550,7 +617,9 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
           ledgerReplay: { openingBalance: plan.ledgerReplay.openingBalance,
             originalChainMismatchCount: plan.ledgerReplay.originalChainMismatchCount,
             updatedRowCount: plan.ledgerReplay.rowsToUpdate.length },
-          deletedUnsentSmsJobIds: removableSmsIds.map((id) => idOf(id)),
+          cancelledQueuedSmsJobIds: queuedSmsJobs.map((row) => idOf(row._id)),
+          retainedSmsJobIds: plan.smsJobs.map((row) => idOf(row._id)),
+          retainedSmsUsageRecordIds: plan.smsUsage.map((row) => idOf(row._id)),
           before: { farmerBalance: oldBalance, porterLitresCollected: oldPorterLitres, porterTransactionsCount: oldPorterCount },
           after: { farmerBalance: plan.ledgerReplay.finalBalance, farmerLastLedgerId: idOf(plan.ledgerReplay.finalLedgerId),
             porterLitresCollected: plan.porter ? round3(oldPorterLitres - plan.transactionLitres) : null,
@@ -565,7 +634,10 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
       }
       result = { purged: true, transactionId: idOf(plan.transaction._id), receiptNumber: plan.transaction.receipt_num,
         deletedLedgerEntryCount: ledgerDeleted.deletedCount, deletedMilkRateAdjustmentCount: adjustmentsDeleted.deletedCount,
-        rebalancedLedgerRowCount: plan.ledgerReplay.rowsToUpdate.length, deletedUnsentSmsJobCount: deletedSmsCount,
+        rebalancedLedgerRowCount: plan.ledgerReplay.rowsToUpdate.length,
+        cancelledQueuedSmsJobCount: cancelledSmsCount,
+        retainedSmsJobCount: plan.smsRetention.retainedJobs.length,
+        retainedSmsUsageRecordCount: plan.smsRetention.retainedUsage.length,
         farmerBalanceBefore: oldBalance, farmerBalanceAfter: plan.ledgerReplay.finalBalance,
         porterTotalsBefore: plan.porter ? { litresCollected: oldPorterLitres, transactionsCount: oldPorterCount } : null,
         porterTotalsAfter: plan.porter ? { litresCollected: round3(oldPorterLitres - plan.transactionLitres), transactionsCount: oldPorterCount - 1 } : null,
@@ -578,5 +650,6 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
 };
 
 module.exports = { previewMilkTransactionPurge, executeMilkTransactionPurge,
-  normalizeSelector, getAccountingPeriod, isRemovableUnsentSms, buildLedgerReplay,
+  normalizeSelector, getAccountingPeriod, isQueuedSmsToCancel, isSmsProcessingInFlight,
+  buildSmsRetentionPlan, buildSmsRetentionOperations, buildLedgerReplay,
   planMilkRateAdjustmentReversal, getWalletMovementAmount, round3 };
