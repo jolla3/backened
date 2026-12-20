@@ -42,6 +42,7 @@ const reconciliationSchema = new mongoose.Schema({
     previouslyCredited: { type: Number, default: 0 },
     amountToCredit: { type: Number, default: 0 },
     excludedMissingRateCount: { type: Number, default: 0 },
+    excludedInvalidTransactionCount: { type: Number, default: 0 },
     excludedMissingFarmerCount: { type: Number, default: 0 },
     skippedRateNotHigherCount: { type: Number, default: 0 },
     alreadyFullyCreditedCount: { type: Number, default: 0 },
