@@ -187,6 +187,7 @@ This illustrates required semantics; it need not be adopted literally without co
 - Every balance mutation is a ledger movement and is committed in the same MongoDB transaction as the business operation.
 - Every financial movement has a stable cooperative-scoped idempotency key and immutable reference.
 - Running balance updates use optimistic concurrency with an exact snapshot and fail on conflict; never silently force-update after losing the concurrency check.
+- The deployed persistence runtime is Mongoose 9. Schema `pre` middleware must use synchronous, promise-based or async semantics; do not declare or call the legacy `next` callback. Shared Ledger validation is exercised for both USER and DEVELOPER actors without a database connection.
 - Settlement period activity, opening balance, closing balance, amount payable, amount owed by farmer and actual payment are distinct properties.
 - Money representation must be consistent across all writes, aggregations, exports and formulas. Choose integer minor units or Decimal128 once; do not mix Number and decimal formats halfway.
 
