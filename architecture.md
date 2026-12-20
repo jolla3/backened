@@ -679,4 +679,7 @@ Append `MILK_TRANSACTION_PURGED` to the developer audit action enum. Insert the 
 4. Add controller/routes only inside the developer boundary and verify missing/wrong developer key is rejected.
 5. Add the Developer Portal preview/confirmation UI using its dedicated `developerService` Axios client and `X-Developer-Key`; verify no cooperative JWT or normal `/milk` UI can invoke the operation.
 6. Run targeted backend tests and the frontend production build. Do not delete the historical Peter Karani record as part of implementation or test against production data. A real purge requires a separate, reviewed execution after the feature and its safety checks are deployed.
+### Purged-request replay protection
+
+The transaction is deleted, so its ordinary unique `idempotency_key` index no longer prevents an offline retry from recreating it. The mandatory `MILK_TRANSACTION_PURGED` audit metadata therefore retains the old idempotency key plus the POS device ID/sequence when available. `utils/purgedTransactionGuard.js` checks that tombstone before the normal duplicate lookup in online POS, offline delta reconciliation, manual single entry and manual batch entry. Offline reconciliation converts only `PURGED_TRANSACTION_REPLAY` into a per-delta conflict; database errors are not swallowed. This audit metadata is a minimal replay tombstone, not an operational transaction record.
 

@@ -361,4 +361,5 @@ Acceptance criteria:
 - `MILK-PURGE-06`: later ledger activity, inconsistent balances/totals, settlement/payment dependencies, applied milk-rate adjustments, multi-entry batch relationships or externally sent/uncertain SMS cause a refusal.
 - `MILK-PURGE-07`: existing cooperative farmer-milk correction behavior remains unchanged and available for genuine deliveries with wrong details.
 - `MILK-PURGE-08`: audit evidence remains after purge; unrelated farmer, porter, transaction, receipt-counter, device-sequence, provider-usage and settlement records are preserved.
+The permanent audit tombstone also retains the purged request idempotency key and, when present, the POS device ID/sequence pair. Online POS, offline sync, manual entry and singleton manual-batch retries must reject a matching replay so the deleted operational transaction cannot be recreated by an old queued request.
 

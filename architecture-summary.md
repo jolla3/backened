@@ -94,4 +94,5 @@ The Developer Portal can preview and apply a retroactive credit for completed mi
 - Conservative rule: only a fully reconcilable latest ledger suffix may be deleted. Any later wallet movement or irreversible downstream dependency blocks purge. Do not recalculate/rewrite later balances.
 - Execute in one MongoDB transaction: delete the target transaction and its validated `MILK_CREDIT`/`REVERSAL` rows, restore the farmer projection to the surviving prior ledger, decrement porter litres/count, remove only eligible unsent outbox work, and write a mandatory permanent `AuditLog` record. Audit failure aborts the purge.
 - Receipt/device counters and SMS provider billing/delivery history are not rewound or erased. Existing correction workflow and Android POS wire contracts remain untouched.
+- The audit tombstone stores the original request idempotency key and available device ID/sequence pair. POS, offline sync, and manual entry paths reject matching retries, preventing a late replay from recreating the purged transaction.
 
