@@ -51,37 +51,180 @@ const isRemovableUnsentSms = (job) => Boolean(job && job.status === 'queued' &&
   Number(job.retryCount || 0) === 0 && !job.processingStartedAt && !job.sentAt &&
   !job.providerMessageId && !job.providerResponse);
 
-const evaluateLedgerTail = ({ linkedLedgerRows = [], latestLedgerRows = [], priorLedger = null, farmer = {}, transactionPayout = 0 }) => {
+const compareLedgerRows = (a, b) => {
+  const aTime = new Date(a.timestamp).getTime();
+  const bTime = new Date(b.timestamp).getTime();
+  return (aTime - bTime) || idOf(a._id).localeCompare(idOf(b._id));
+};
+
+// FEED_CASH_SALE is a reporting/revenue record, not a wallet debit. Its
+// runningBalance intentionally remains unchanged when it is written.
+const isWalletBalanceEntry = (row) => row?.type !== 'FEED_CASH_SALE';
+const getWalletMovementAmount = (row) => isWalletBalanceEntry(row)
+  ? Number(row?.amount || 0)
+  : 0;
+
+/**
+ * Rebuild a farmer's running balances from the signed ledger movements.
+ * The first persisted row supplies the opening balance (stored balance minus
+ * its signed amount); all later rows are replayed chronologically.
+ */
+const buildLedgerReplay = ({ ledgerRows = [], removeLedgerIds = [], amountOverrides = new Map(), farmer = null }) => {
   const blockers = [];
-  if (!linkedLedgerRows.length) {
-    addBlocker(blockers, 'LEDGER_MISSING', 'No farmer ledger rows are linked to this transaction.');
-    return { blockers, rollbackBalance: null, rollbackLedgerId: null };
+  const sortedRows = [...ledgerRows].sort(compareLedgerRows);
+  const removeIds = new Set(removeLedgerIds.map(idOf));
+  const foundIds = new Set(sortedRows.map((row) => idOf(row._id)));
+  for (const id of removeIds) {
+    if (!foundIds.has(id)) addBlocker(blockers, 'LEDGER_ROW_MISSING', 'A ledger row selected for removal is missing from the farmer ledger.');
   }
-  const credits = linkedLedgerRows.filter((row) => row.type === 'MILK_CREDIT');
-  if (credits.length !== 1) addBlocker(blockers, 'LEDGER_CREDIT_COUNT', 'Exactly one original MILK_CREDIT entry is required.');
-  if (linkedLedgerRows.some((row) => !['MILK_CREDIT', 'REVERSAL'].includes(row.type))) {
-    addBlocker(blockers, 'LEDGER_UNSUPPORTED_TYPE', 'Unsupported linked ledger rows prevent a safe purge.');
+
+  if (!sortedRows.length) {
+    addBlocker(blockers, 'LEDGER_MISSING', 'The farmer has no ledger history from which to rebuild the balance.');
+    return {
+      blockers, openingBalance: null, existingFinalBalance: null, finalBalance: null,
+      finalLedgerId: null, originalChainMismatchCount: 0, rowsToUpdate: [],
+      survivingRowCount: 0,
+    };
   }
-  const total = round2(linkedLedgerRows.reduce((sum, row) => sum + Number(row.amount || 0), 0));
-  if (!sameMoney(total, transactionPayout)) addBlocker(blockers, 'LEDGER_PAYOUT_MISMATCH', 'Linked ledger movements do not reconcile to the transaction payout.');
-  const linkedIds = linkedLedgerRows.map((row) => idOf(row._id));
-  const latestIds = [...latestLedgerRows].reverse().map((row) => idOf(row._id));
-  if (linkedIds.length !== latestIds.length || linkedIds.some((id, index) => id !== latestIds[index])) {
-    addBlocker(blockers, 'LATER_LEDGER_ACTIVITY', 'Later or interleaved farmer wallet activity exists; downstream running balances will not be rewritten.');
-  }
-  let expected = round2(priorLedger?.runningBalance || 0);
-  for (const row of linkedLedgerRows) {
-    expected = round2(expected + Number(row.amount || 0));
-    if (!sameMoney(expected, row.runningBalance)) {
-      addBlocker(blockers, 'LEDGER_CHAIN_MISMATCH', 'The linked ledger running-balance chain is inconsistent.');
-      break;
+
+  for (const row of sortedRows) {
+    if (row.amount === null || row.amount === undefined || row.runningBalance === null || row.runningBalance === undefined ||
+      !row.timestamp || !Number.isFinite(Number(row.amount)) || !Number.isFinite(Number(row.runningBalance)) ||
+      !Number.isFinite(new Date(row.timestamp).getTime())) {
+      addBlocker(blockers, 'LEDGER_MOVEMENT_INVALID', 'A farmer ledger row has an invalid amount, balance, or timestamp and cannot be replayed safely.');
     }
   }
-  const latest = latestLedgerRows[0];
-  if (latest && (!sameMoney(farmer.currentBalance, latest.runningBalance) || idOf(farmer.lastLedgerId) !== idOf(latest._id))) {
-    addBlocker(blockers, 'FARMER_BALANCE_PROJECTION_MISMATCH', 'Farmer currentBalance or lastLedgerId disagrees with the latest ledger row.');
+  if (blockers.some((item) => item.code === 'LEDGER_MOVEMENT_INVALID')) {
+    return {
+      blockers, openingBalance: null, existingFinalBalance: null, finalBalance: null,
+      finalLedgerId: null, originalChainMismatchCount: 0, rowsToUpdate: [],
+      survivingRowCount: 0,
+    };
   }
-  return { blockers, rollbackBalance: round2(priorLedger?.runningBalance || 0), rollbackLedgerId: priorLedger?._id || null };
+
+  const first = sortedRows[0];
+  const openingBalance = round2(Number(first.runningBalance) - getWalletMovementAmount(first));
+  let originalExpected = openingBalance;
+  let originalChainMismatchCount = 0;
+  for (const row of sortedRows) {
+    originalExpected = round2(originalExpected + getWalletMovementAmount(row));
+    if (!sameMoney(originalExpected, row.runningBalance)) originalChainMismatchCount += 1;
+  }
+  if (originalChainMismatchCount > 0) {
+    addBlocker(blockers, 'LEDGER_CHAIN_MISMATCH',
+      `${originalChainMismatchCount} existing ledger running-balance value(s) do not reconcile to the signed movements. Resolve the discrepancy before purging.`);
+  }
+
+  const existingLast = [...sortedRows].reverse().find(isWalletBalanceEntry) || null;
+  const existingFinalBalance = existingLast
+    ? round2(existingLast.runningBalance)
+    : openingBalance;
+  const expectedLastLedgerId = existingLast ? idOf(existingLast._id) : null;
+  if (farmer && (!sameMoney(farmer.currentBalance, existingFinalBalance) ||
+    idOf(farmer.lastLedgerId) !== expectedLastLedgerId)) {
+    addBlocker(blockers, 'FARMER_BALANCE_PROJECTION_MISMATCH', 'Farmer currentBalance or lastLedgerId disagrees with the existing final ledger row.');
+  }
+
+  let projectedBalance = openingBalance;
+  let finalLedgerId = null;
+  let survivingRowCount = 0;
+  const rowsToUpdate = [];
+  for (const row of sortedRows) {
+    const rowId = idOf(row._id);
+    if (removeIds.has(rowId)) continue;
+    const override = amountOverrides.get(rowId) || null;
+    const nextAmount = override ? round2(override.amount) : round2(row.amount);
+    const nextMovementAmount = override ? nextAmount : getWalletMovementAmount(row);
+    projectedBalance = round2(projectedBalance + nextMovementAmount);
+    const nextMetadataTransactionCount = override?.transactionCount;
+    const amountChanged = !sameMoney(nextAmount, row.amount);
+    const balanceChanged = !sameMoney(projectedBalance, row.runningBalance);
+    const countChanged = Number.isInteger(nextMetadataTransactionCount) &&
+      Number(row.metadata?.transactionCount) !== nextMetadataTransactionCount;
+    if (amountChanged || balanceChanged || countChanged) {
+      rowsToUpdate.push({
+        _id: row._id,
+        id: rowId,
+        type: row.type,
+        oldAmount: Number(row.amount),
+        newAmount: nextAmount,
+        oldRunningBalance: Number(row.runningBalance),
+        newRunningBalance: projectedBalance,
+        oldTransactionCount: Number.isInteger(Number(row.metadata?.transactionCount))
+          ? Number(row.metadata.transactionCount) : null,
+        newTransactionCount: Number.isInteger(nextMetadataTransactionCount) ? nextMetadataTransactionCount : null,
+        updateAmount: amountChanged,
+        updateTransactionCount: countChanged,
+      });
+    }
+    if (isWalletBalanceEntry(row)) finalLedgerId = row._id;
+    survivingRowCount += 1;
+  }
+
+  return {
+    blockers, openingBalance, existingFinalBalance,
+    finalBalance: round2(projectedBalance), finalLedgerId,
+    originalChainMismatchCount, rowsToUpdate, survivingRowCount,
+  };
+};
+
+
+const planMilkRateAdjustmentReversal = ({ targetAdjustments = [], adjustmentPeers = [],
+  farmerLedgerRows = [], linkedLedgerRows = [], cooperativeId, farmerId }) => {
+  const blockers = [];
+  const adjustmentLedgerIds = [...new Set(targetAdjustments.map((row) => idOf(row.ledgerId)).filter(Boolean))];
+  const amountOverrides = new Map();
+  const ledgerRowsToDelete = [];
+  const ledgerChanges = [];
+  const targetIds = new Set(targetAdjustments.map((row) => idOf(row._id)));
+
+  for (const adjustment of targetAdjustments) {
+    if (!adjustment.ledgerId || !Number.isFinite(Number(adjustment.amount)) || Number(adjustment.amount) <= 0 ||
+      idOf(adjustment.farmerId) !== idOf(farmerId) || idOf(adjustment.cooperativeId) !== idOf(cooperativeId) ||
+      !adjustment.reconciliationId) {
+      addBlocker(blockers, 'MILK_RATE_ADJUSTMENT_INVALID', 'A transaction rate-adjustment record has invalid amount or ownership references.');
+    }
+  }
+
+  for (const ledgerId of adjustmentLedgerIds) {
+    const ledgerRow = farmerLedgerRows.find((row) => idOf(row._id) === ledgerId);
+    const allForLedger = adjustmentPeers.filter((row) => idOf(row.ledgerId) === ledgerId);
+    const selectedForLedger = targetAdjustments.filter((row) => idOf(row.ledgerId) === ledgerId);
+    const allAmount = round2(allForLedger.reduce((sum, row) => sum + Number(row.amount || 0), 0));
+    const removedAmount = round2(selectedForLedger.reduce((sum, row) => sum + Number(row.amount || 0), 0));
+    const remainingRows = allForLedger.filter((row) => !targetIds.has(idOf(row._id)));
+    const remainingAmount = round2(remainingRows.reduce((sum, row) => sum + Number(row.amount || 0), 0));
+    const referencesValid = allForLedger.every((row) => idOf(row.farmerId) === idOf(farmerId) &&
+      idOf(row.cooperativeId) === idOf(cooperativeId) && Number.isFinite(Number(row.amount)) && Number(row.amount) > 0 &&
+      idOf(row.reconciliationId) === idOf(ledgerRow?.metadata?.reconciliationId));
+    if (!ledgerRow || idOf(ledgerRow.farmerId) !== idOf(farmerId) || idOf(ledgerRow.cooperativeId) !== idOf(cooperativeId) ||
+      ledgerRow.type !== 'MANUAL_ADJUSTMENT' || ledgerRow.metadata?.source !== 'MILK_RATE_RECONCILIATION' ||
+      !referencesValid || allForLedger.length !== Number(ledgerRow.metadata?.transactionCount) ||
+      !sameMoney(ledgerRow.amount, allAmount) || selectedForLedger.length === 0 ||
+      linkedLedgerRows.some((row) => idOf(row._id) === ledgerId)) {
+      addBlocker(blockers, 'MILK_RATE_ADJUSTMENT_LEDGER_MISMATCH', 'A shared milk-rate adjustment credit cannot be reconciled exactly to its transaction-level adjustment records.');
+      continue;
+    }
+
+    ledgerChanges.push({
+      ledgerId,
+      reconciliationId: idOf(selectedForLedger[0]?.reconciliationId),
+      removedAmount,
+      oldAmount: Number(ledgerRow.amount),
+      newAmount: remainingRows.length ? remainingAmount : 0,
+      oldTransactionCount: allForLedger.length,
+      newTransactionCount: remainingRows.length,
+    });
+    if (!remainingRows.length) {
+      ledgerRowsToDelete.push(ledgerRow);
+    } else if (remainingAmount > 0) {
+      amountOverrides.set(ledgerId, { amount: remainingAmount, transactionCount: remainingRows.length });
+    } else {
+      addBlocker(blockers, 'MILK_RATE_ADJUSTMENT_LEDGER_MISMATCH', 'Remaining rate-adjustment records do not produce a positive shared ledger credit.');
+    }
+  }
+
+  return { blockers, adjustmentLedgerIds, amountOverrides, ledgerRowsToDelete, ledgerChanges };
 };
 
 const buildPlan = async (selector, session = null) => {
@@ -103,15 +246,24 @@ const buildPlan = async (selector, session = null) => {
   if (!farmer) addBlocker(blockers, 'FARMER_RELATIONSHIP_MISSING', 'The linked farmer is missing or belongs to another cooperative.');
   if (transaction.porter_id && !porter) addBlocker(blockers, 'PORTER_RELATIONSHIP_MISSING', 'The linked porter is missing or belongs to another cooperative.');
 
-  const linkedLedgerRows = farmer ? await withSession(Ledger.find({ cooperativeId, farmerId, transactionId: transaction._id })
+  const farmerLedgerRows = farmer ? await withSession(Ledger.find({ cooperativeId, farmerId })
     .sort({ timestamp: 1, _id: 1 }), session).lean() : [];
-  const latestLedgerRows = farmer && linkedLedgerRows.length ? await withSession(Ledger.find({ cooperativeId, farmerId })
-    .sort({ timestamp: -1, _id: -1 }).limit(linkedLedgerRows.length), session).lean() : [];
-  const priorLedger = farmer && linkedLedgerRows.length ? await withSession(Ledger.findOne({
-    cooperativeId, farmerId, _id: { $nin: linkedLedgerRows.map((row) => row._id) },
-  }).sort({ timestamp: -1, _id: -1 }), session).lean() : null;
-  const ledgerCheck = evaluateLedgerTail({ linkedLedgerRows, latestLedgerRows, priorLedger, farmer: farmer || {}, transactionPayout: transaction.payout });
-  for (const item of ledgerCheck.blockers) addBlocker(blockers, item.code, item.message);
+  const linkedLedgerRows = farmerLedgerRows.filter((row) => idOf(row.transactionId) === idOf(transaction._id));
+  if (!linkedLedgerRows.length) {
+    addBlocker(blockers, 'LEDGER_MISSING', 'No farmer ledger rows are linked to this transaction.');
+  }
+  const linkedCredits = linkedLedgerRows.filter((row) => row.type === 'MILK_CREDIT');
+  if (linkedCredits.length !== 1) addBlocker(blockers, 'LEDGER_CREDIT_COUNT', 'Exactly one original MILK_CREDIT entry is required.');
+  if (linkedLedgerRows.some((row) => !['MILK_CREDIT', 'REVERSAL'].includes(row.type))) {
+    addBlocker(blockers, 'LEDGER_UNSUPPORTED_TYPE', 'Unsupported linked ledger rows prevent a safe purge.');
+  }
+  const linkedTotal = round2(linkedLedgerRows.reduce((sum, row) => sum + Number(row.amount || 0), 0));
+  if (!sameMoney(linkedTotal, transaction.payout)) {
+    addBlocker(blockers, 'LEDGER_PAYOUT_MISMATCH', 'Linked ledger movements do not reconcile to the transaction payout.');
+  }
+  if (linkedLedgerRows.some((row) => row.settlementId || row.batchId)) {
+    addBlocker(blockers, 'LEDGER_SETTLEMENT_LINK', 'A linked ledger row references settlement or batch state.');
+  }
 
   const porterTotals = porter?.totals || {};
   const currentPorterLitres = round3(porterTotals.litresCollected || 0);
@@ -133,29 +285,52 @@ const buildPlan = async (selector, session = null) => {
   const periodMatch = /^([0-9]{4})-([0-9]{2})-[0-9]{2}$/.exec(String(transaction.collectionDate || ''));
   const period = periodMatch && Number(periodMatch[2]) >= 1 && Number(periodMatch[2]) <= 12
     ? { year: Number(periodMatch[1]), month: Number(periodMatch[2]) } : null;
-  let settlementBatch = null;
-  let settlement = null;
+  let settlementBatches = [];
+  let settlements = [];
   let payments = [];
   if (!period) addBlocker(blockers, 'INVALID_COLLECTION_PERIOD', 'The collection business date is not a valid accounting month.');
   else {
-    settlementBatch = await withSession(SettlementBatch.findOne({ cooperativeId, year: period.year, month: period.month,
+    const affectedPeriodFilter = { $or: [
+      { year: { $gt: period.year } },
+      { year: period.year, month: { $gte: period.month } },
+    ] };
+    settlementBatches = await withSession(SettlementBatch.find({ cooperativeId, ...affectedPeriodFilter,
       status: { $nin: ['FAILED', 'CANCELLED'] } }).select('_id status year month'), session).lean();
-    settlement = farmer ? await withSession(Settlement.findOne({ cooperativeId, farmerId, year: period.year, month: period.month })
-      .select('_id batchId status paymentStatus amountPaid ledgerEntryId'), session).lean() : null;
-    if (settlement) {
-      payments = await withSession(Payment.find({ cooperativeId, settlementId: settlement._id })
-        .select('_id status method externalReference amount'), session).lean();
-      addBlocker(blockers, 'FARMER_SETTLEMENT_SNAPSHOT_EXISTS', 'A farmer settlement snapshot exists for this accounting month.');
+    settlements = farmer ? await withSession(Settlement.find({ cooperativeId, farmerId, ...affectedPeriodFilter })
+      .select('_id batchId year month status paymentStatus amountPaid ledgerEntryId'), session).lean() : [];
+    if (settlements.length) {
+      payments = await withSession(Payment.find({ cooperativeId, settlementId: { $in: settlements.map((row) => row._id) } })
+        .select('_id settlementId batchId status method externalReference amount'), session).lean();
+      addBlocker(blockers, 'FARMER_SETTLEMENT_SNAPSHOT_EXISTS', 'A farmer settlement snapshot exists for this or a later accounting period.');
     }
-    if (settlementBatch) addBlocker(blockers, 'SETTLEMENT_BATCH_EXISTS', 'A settlement batch exists for this accounting month; its snapshot must not be made stale.');
+    if (settlementBatches.length) addBlocker(blockers, 'SETTLEMENT_BATCH_EXISTS', 'An active settlement batch exists for this or a later accounting period; its snapshot must not be made stale.');
   }
-  if (linkedLedgerRows.some((row) => row.settlementId || row.batchId)) {
-    addBlocker(blockers, 'LEDGER_SETTLEMENT_LINK', 'A linked ledger row references settlement or batch state.');
+  const firstLinkedLedgerIndex = linkedLedgerRows.length
+    ? farmerLedgerRows.findIndex((row) => idOf(row._id) === idOf(linkedLedgerRows[0]._id)) : -1;
+  if (firstLinkedLedgerIndex >= 0 && farmerLedgerRows.slice(firstLinkedLedgerIndex + 1).some((row) => row.settlementId || row.batchId)) {
+    addBlocker(blockers, 'LATER_SETTLEMENT_LEDGER_ACTIVITY', 'A later ledger movement is linked to settlement or batch state and cannot be rebased.');
   }
-
-  const adjustment = await withSession(MilkRateAdjustment.findOne({ cooperativeId, transactionId: transaction._id })
-    .select('_id reconciliationId ledgerId amount'), session).lean();
-  if (adjustment) addBlocker(blockers, 'MILK_RATE_ADJUSTMENT_EXISTS', 'A milk-rate reconciliation adjustment references this transaction.');
+  const targetAdjustments = farmer ? await withSession(MilkRateAdjustment.find({ cooperativeId, transactionId: transaction._id })
+    .select('_id reconciliationId ledgerId amount farmerId cooperativeId').sort({ createdAt: 1, _id: 1 }), session).lean() : [];
+  const adjustmentLedgerIds = [...new Set(targetAdjustments.map((row) => idOf(row.ledgerId)).filter(Boolean))];
+  const adjustmentPeers = adjustmentLedgerIds.length
+    ? await withSession(MilkRateAdjustment.find({ cooperativeId, ledgerId: { $in: adjustmentLedgerIds } })
+      .select('_id reconciliationId ledgerId amount farmerId cooperativeId transactionId').sort({ createdAt: 1, _id: 1 }), session).lean()
+    : [];
+  const adjustmentPlan = planMilkRateAdjustmentReversal({ targetAdjustments, adjustmentPeers,
+    farmerLedgerRows, linkedLedgerRows, cooperativeId, farmerId });
+  for (const item of adjustmentPlan.blockers) addBlocker(blockers, item.code, item.message);
+  const ledgerRowsToDelete = [...linkedLedgerRows, ...adjustmentPlan.ledgerRowsToDelete];
+  const amountOverrides = adjustmentPlan.amountOverrides;
+  const rateAdjustmentLedgerChanges = adjustmentPlan.ledgerChanges;
+  const uniqueDeleteRows = [...new Map(ledgerRowsToDelete.map((row) => [idOf(row._id), row])).values()];
+  const ledgerReplay = buildLedgerReplay({
+    ledgerRows: farmerLedgerRows,
+    removeLedgerIds: uniqueDeleteRows.map((row) => row._id),
+    amountOverrides,
+    farmer: farmer || null,
+  });
+  for (const item of ledgerReplay.blockers) addBlocker(blockers, item.code, item.message);
 
   const smsOr = [
     { 'metadata.transactionId': String(transaction._id) },
@@ -182,12 +357,25 @@ const buildPlan = async (selector, session = null) => {
     porter: porter ? { id: idOf(porter._id), litres: porterTotals.litresCollected || 0, count: porterTotals.transactionsCount || 0 } : null,
     linkedLedger: linkedLedgerRows.map((row) => ({ id: idOf(row._id), type: row.type, amount: row.amount,
       runningBalance: row.runningBalance, timestamp: iso(row.timestamp), settlementId: idOf(row.settlementId), batchId: idOf(row.batchId) })),
-    latestLedger: latestLedgerRows.map((row) => idOf(row._id)),
-    priorLedger: priorLedger ? { id: idOf(priorLedger._id), balance: priorLedger.runningBalance } : null,
-    settlementBatch: settlementBatch ? { id: idOf(settlementBatch._id), status: settlementBatch.status } : null,
-    settlement: settlement ? { id: idOf(settlement._id), status: settlement.status, paymentStatus: settlement.paymentStatus, amountPaid: settlement.amountPaid } : null,
+    ledgerTimeline: farmerLedgerRows.map((row) => ({ id: idOf(row._id), type: row.type, amount: row.amount,
+      runningBalance: row.runningBalance, timestamp: iso(row.timestamp), transactionId: idOf(row.transactionId),
+      settlementId: idOf(row.settlementId), batchId: idOf(row.batchId) })),
+    ledgerReplay: { openingBalance: ledgerReplay.openingBalance, existingFinalBalance: ledgerReplay.existingFinalBalance,
+      finalBalance: ledgerReplay.finalBalance, finalLedgerId: idOf(ledgerReplay.finalLedgerId),
+      originalChainMismatchCount: ledgerReplay.originalChainMismatchCount,
+      rowsToUpdate: ledgerReplay.rowsToUpdate.map((row) => ({ id: row.id, oldAmount: row.oldAmount,
+        newAmount: row.newAmount, oldRunningBalance: row.oldRunningBalance, newRunningBalance: row.newRunningBalance,
+        newTransactionCount: row.newTransactionCount })) },
+    settlementBatches: settlementBatches.map((row) => ({ id: idOf(row._id), status: row.status, year: row.year, month: row.month })),
+    settlements: settlements.map((row) => ({ id: idOf(row._id), batchId: idOf(row.batchId), year: row.year, month: row.month,
+      status: row.status, paymentStatus: row.paymentStatus, amountPaid: row.amountPaid, ledgerEntryId: idOf(row.ledgerEntryId) })),
     payments: payments.map((row) => ({ id: idOf(row._id), status: row.status, method: row.method, externalReference: row.externalReference, amount: row.amount })),
-    adjustment: adjustment ? { id: idOf(adjustment._id), ledgerId: idOf(adjustment.ledgerId) } : null,
+    targetAdjustments: targetAdjustments.map((row) => ({ id: idOf(row._id), ledgerId: idOf(row.ledgerId), amount: row.amount,
+      reconciliationId: idOf(row.reconciliationId) })),
+    adjustmentPeers: adjustmentPeers.map((row) => ({ id: idOf(row._id), ledgerId: idOf(row.ledgerId),
+      reconciliationId: idOf(row.reconciliationId), transactionId: idOf(row.transactionId),
+      amount: row.amount, farmerId: idOf(row.farmerId), cooperativeId: idOf(row.cooperativeId) })),
+    rateAdjustmentLedgerChanges,
     siblings: siblings.map((row) => ({ id: idOf(row._id), receipt: row.receipt_num })),
     sms: smsJobs.map((row) => ({ id: idOf(row._id), status: row.status, retryCount: row.retryCount,
       processingStartedAt: iso(row.processingStartedAt), sentAt: iso(row.sentAt), providerMessageId: row.providerMessageId || null })),
@@ -195,10 +383,12 @@ const buildPlan = async (selector, session = null) => {
     blockers: blockers.map((row) => row.code).sort(),
   };
   const previewHash = crypto.createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
-  return { transaction, farmer, porter, linkedLedgerRows, priorLedger, ledgerCheck, settlementBatch,
-    settlement, payments, adjustment, siblings, smsJobs, smsUsage, blockers, previewHash,
-    currentPorterLitres, currentPorterCount, transactionLitres,
-    rollbackBalance: ledgerCheck.rollbackBalance, rollbackLedgerId: ledgerCheck.rollbackLedgerId };
+  const warnings = [];
+  return { transaction, farmer, porter, linkedLedgerRows, farmerLedgerRows, ledgerReplay,
+    ledgerRowsToDelete: uniqueDeleteRows, adjustmentsToDelete: targetAdjustments,
+    rateAdjustmentLedgerChanges, settlementBatches, settlements, payments,
+    targetAdjustments, adjustmentPeers, siblings, smsJobs, smsUsage, blockers, warnings, previewHash,
+    currentPorterLitres, currentPorterCount, transactionLitres };
 };
 
 const presentPlan = (plan) => ({
@@ -213,17 +403,30 @@ const presentPlan = (plan) => ({
     litres: plan.transaction.litres, payout: plan.transaction.payout, entryMethod: plan.transaction.entryMethod || null,
   },
   impact: {
-    ledgerRowsToDelete: plan.linkedLedgerRows.map((row) => ({ id: idOf(row._id), type: row.type, amount: row.amount, runningBalance: row.runningBalance })),
-    farmerBalanceBefore: Number(plan.farmer?.currentBalance || 0), farmerBalanceAfter: plan.rollbackBalance,
+    ledgerRowsToDelete: plan.ledgerRowsToDelete.map((row) => ({ id: idOf(row._id), type: row.type, amount: row.amount, runningBalance: row.runningBalance })),
+    ledgerRowsToRecalculate: plan.ledgerReplay.rowsToUpdate.map((row) => ({ id: row.id, type: row.type,
+      oldRunningBalance: row.oldRunningBalance, newRunningBalance: row.newRunningBalance,
+      oldAmount: row.updateAmount ? row.oldAmount : undefined, newAmount: row.updateAmount ? row.newAmount : undefined })),
+    ledgerRowsToRecalculateCount: plan.ledgerReplay.rowsToUpdate.length,
+    originalLedgerChainMismatchCount: plan.ledgerReplay.originalChainMismatchCount,
+    farmerBalanceBefore: Number(plan.farmer?.currentBalance || 0), farmerBalanceAfter: plan.ledgerReplay.finalBalance,
     porterTotalsBefore: plan.porter ? { litresCollected: plan.currentPorterLitres, transactionsCount: plan.currentPorterCount } : null,
     porterTotalsAfter: plan.porter ? { litresCollected: round3(plan.currentPorterLitres - plan.transactionLitres), transactionsCount: plan.currentPorterCount - 1 } : null,
     smsJobs: plan.smsJobs.map((row) => ({ id: idOf(row._id), status: row.status })),
     smsJobsToRemove: plan.smsJobs.filter(isRemovableUnsentSms).map((row) => idOf(row._id)),
-    settlementBatch: plan.settlementBatch ? { id: idOf(plan.settlementBatch._id), status: plan.settlementBatch.status } : null,
-    settlement: plan.settlement ? { id: idOf(plan.settlement._id), status: plan.settlement.status, paymentStatus: plan.settlement.paymentStatus } : null,
-    paymentCount: plan.payments.length, milkRateAdjustment: plan.adjustment ? idOf(plan.adjustment._id) : null,
+    settlementBatch: plan.settlementBatches[0] ? { id: idOf(plan.settlementBatches[0]._id), status: plan.settlementBatches[0].status,
+      year: plan.settlementBatches[0].year, month: plan.settlementBatches[0].month } : null,
+    settlementBatchCount: plan.settlementBatches.length,
+    settlement: plan.settlements[0] ? { id: idOf(plan.settlements[0]._id), status: plan.settlements[0].status,
+      paymentStatus: plan.settlements[0].paymentStatus, year: plan.settlements[0].year, month: plan.settlements[0].month } : null,
+    settlements: plan.settlements.map((row) => ({ id: idOf(row._id), year: row.year, month: row.month, status: row.status, paymentStatus: row.paymentStatus })),
+    paymentCount: plan.payments.length,
+    milkRateAdjustment: plan.adjustmentsToDelete[0] ? idOf(plan.adjustmentsToDelete[0]._id) : null,
+    milkRateAdjustmentsToRemove: plan.adjustmentsToDelete.map((row) => ({ id: idOf(row._id), amount: row.amount })),
+    milkRateAdjustmentLedgerChanges: plan.rateAdjustmentLedgerChanges,
     manualBatchEntryCount: plan.siblings.length,
   },
+  warnings: plan.warnings,
   blockers: plan.blockers,
 });
 
@@ -266,17 +469,42 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
       if (txDeleted.deletedCount !== 1) {
         const error = new Error('Transaction changed during purge.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
       }
-      const ledgerDeleted = await Ledger.deleteMany({ _id: { $in: plan.linkedLedgerRows.map((row) => row._id) },
-        transactionId: plan.transaction._id, cooperativeId: plan.transaction.cooperativeId,
-        farmerId: plan.transaction.farmer_id }, { session });
-      if (ledgerDeleted.deletedCount !== plan.linkedLedgerRows.length) {
-        const error = new Error('Linked ledger rows changed during purge.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
-      }
-
-      const farmerUpdated = await updateFarmerBalance(plan.farmer._id, plan.rollbackBalance,
-        plan.rollbackLedgerId, session, { currentBalance: plan.farmer.currentBalance, lastLedgerId: plan.farmer.lastLedgerId || null });
+      const farmerUpdated = await updateFarmerBalance(plan.farmer._id, plan.ledgerReplay.finalBalance,
+        plan.ledgerReplay.finalLedgerId, session, { currentBalance: plan.farmer.currentBalance, lastLedgerId: plan.farmer.lastLedgerId || null });
       if (!farmerUpdated) {
         const error = new Error('Farmer wallet changed during purge.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
+      }
+
+      const ledgerDeleteIds = plan.ledgerRowsToDelete.map((row) => row._id);
+      const ledgerDeleted = ledgerDeleteIds.length ? await Ledger.deleteMany({ _id: { $in: ledgerDeleteIds },
+        cooperativeId: plan.transaction.cooperativeId, farmerId: plan.transaction.farmer_id }, { session }) : { deletedCount: 0 };
+      if (ledgerDeleted.deletedCount !== ledgerDeleteIds.length) {
+        const error = new Error('A selected linked ledger row changed during purge.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
+      }
+
+      const ledgerUpdates = plan.ledgerReplay.rowsToUpdate.map((row) => {
+        const set = { runningBalance: row.newRunningBalance };
+        const filter = { _id: row._id, cooperativeId: plan.transaction.cooperativeId,
+          farmerId: plan.transaction.farmer_id, amount: row.oldAmount, runningBalance: row.oldRunningBalance };
+        if (row.updateAmount) set.amount = row.newAmount;
+        if (row.updateTransactionCount) {
+          set['metadata.transactionCount'] = row.newTransactionCount;
+          filter['metadata.transactionCount'] = row.oldTransactionCount;
+        }
+        return { updateOne: { filter, update: { $set: set } } };
+      });
+      if (ledgerUpdates.length) {
+        const updated = await Ledger.bulkWrite(ledgerUpdates, { session, ordered: true });
+        if (updated.matchedCount !== ledgerUpdates.length) {
+          const error = new Error('Farmer ledger changed during balance replay.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
+        }
+      }
+
+      const adjustmentIds = plan.adjustmentsToDelete.map((row) => row._id);
+      const adjustmentsDeleted = adjustmentIds.length ? await MilkRateAdjustment.deleteMany({ _id: { $in: adjustmentIds },
+        cooperativeId: plan.transaction.cooperativeId, transactionId: plan.transaction._id }, { session }) : { deletedCount: 0 };
+      if (adjustmentsDeleted.deletedCount !== adjustmentIds.length) {
+        const error = new Error('Milk-rate adjustment evidence changed during purge.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
       }
 
       if (plan.porter) {
@@ -313,10 +541,18 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
           idempotencyKey: plan.transaction.idempotency_key || null,
           deviceId: plan.transaction.device_id || null,
           deviceSeqNum: plan.transaction.device_seq_num ?? null,
-          deletedLedgerEntryIds: plan.linkedLedgerRows.map((row) => idOf(row._id)),
+          deletedLedgerEntryIds: ledgerDeleteIds.map((id) => idOf(id)),
+          deletedMilkRateAdjustmentIds: adjustmentIds.map((id) => idOf(id)),
+          rateAdjustmentLedgerChanges: plan.rateAdjustmentLedgerChanges,
+          rebasedLedgerEntries: plan.ledgerReplay.rowsToUpdate.map((row) => ({ id: row.id,
+            oldAmount: row.updateAmount ? row.oldAmount : null, newAmount: row.updateAmount ? row.newAmount : null,
+            oldRunningBalance: row.oldRunningBalance, newRunningBalance: row.newRunningBalance })),
+          ledgerReplay: { openingBalance: plan.ledgerReplay.openingBalance,
+            originalChainMismatchCount: plan.ledgerReplay.originalChainMismatchCount,
+            updatedRowCount: plan.ledgerReplay.rowsToUpdate.length },
           deletedUnsentSmsJobIds: removableSmsIds.map((id) => idOf(id)),
           before: { farmerBalance: oldBalance, porterLitresCollected: oldPorterLitres, porterTransactionsCount: oldPorterCount },
-          after: { farmerBalance: plan.rollbackBalance, farmerLastLedgerId: idOf(plan.rollbackLedgerId),
+          after: { farmerBalance: plan.ledgerReplay.finalBalance, farmerLastLedgerId: idOf(plan.ledgerReplay.finalLedgerId),
             porterLitresCollected: plan.porter ? round3(oldPorterLitres - plan.transactionLitres) : null,
             porterTransactionsCount: plan.porter ? oldPorterCount - 1 : null },
         },
@@ -328,8 +564,9 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
         const error = new Error('Developer audit record failed; purge was rolled back.'); error.code = 'PURGE_AUDIT_FAILED'; error.statusCode = 500; throw error;
       }
       result = { purged: true, transactionId: idOf(plan.transaction._id), receiptNumber: plan.transaction.receipt_num,
-        deletedLedgerEntryCount: ledgerDeleted.deletedCount, deletedUnsentSmsJobCount: deletedSmsCount,
-        farmerBalanceBefore: oldBalance, farmerBalanceAfter: plan.rollbackBalance,
+        deletedLedgerEntryCount: ledgerDeleted.deletedCount, deletedMilkRateAdjustmentCount: adjustmentsDeleted.deletedCount,
+        rebalancedLedgerRowCount: plan.ledgerReplay.rowsToUpdate.length, deletedUnsentSmsJobCount: deletedSmsCount,
+        farmerBalanceBefore: oldBalance, farmerBalanceAfter: plan.ledgerReplay.finalBalance,
         porterTotalsBefore: plan.porter ? { litresCollected: oldPorterLitres, transactionsCount: oldPorterCount } : null,
         porterTotalsAfter: plan.porter ? { litresCollected: round3(oldPorterLitres - plan.transactionLitres), transactionsCount: oldPorterCount - 1 } : null,
         auditId: idOf(auditRows[0]._id) };
@@ -341,4 +578,5 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
 };
 
 module.exports = { previewMilkTransactionPurge, executeMilkTransactionPurge,
-  normalizeSelector, getAccountingPeriod, isRemovableUnsentSms, evaluateLedgerTail, round3 };
+  normalizeSelector, getAccountingPeriod, isRemovableUnsentSms, buildLedgerReplay,
+  planMilkRateAdjustmentReversal, getWalletMovementAmount, round3 };
