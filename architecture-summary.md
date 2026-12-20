@@ -85,3 +85,13 @@ Porter shift printing reads `GET /pos/porter/my-shift-summary?date=&shift=` and 
 
 The Developer Portal can preview and apply a retroactive credit for completed milk collections in an explicit cooperative/date range against a selected higher milk RateVersion. Apply adds idempotent MANUAL_ADJUSTMENT credits to farmer wallets; it preserves original milk transactions and MILK_CREDIT entries, updates the balance projection atomically, and sends no SMS. Transaction-level adjustment records and a stale-preview hash prevent duplicate or stale application. Positive adjustments flow into the existing settlement calculation in the posting period. Original payouts keep the current two-decimal calculation, so fractional litres can yield fractional KES amounts even when the entered rate is a whole shilling value. No Android client/API change.
 
+## Developer Portal — permanent milk transaction purge
+
+- New platform-only capability; separate from cooperative milk correction and from the farmer-facing correction modal.
+- Exact target is a completed milk transaction selected by transaction ObjectId or exact receipt number. Never search by farmer code.
+- Developer API stays under `routes/developerRoutes.js`, which already applies `developerAuth` to the entire router. Preview is read-only; execution requires a fresh preview fingerprint, reason and exact receipt confirmation.
+- The service validates the complete target-linked ledger tail, farmer balance/last-ledger projection, porter aggregate counters, settlement/payment state, milk-rate adjustments, missed-entry batch membership and SMS provider/outbox state.
+- Conservative rule: only a fully reconcilable latest ledger suffix may be deleted. Any later wallet movement or irreversible downstream dependency blocks purge. Do not recalculate/rewrite later balances.
+- Execute in one MongoDB transaction: delete the target transaction and its validated `MILK_CREDIT`/`REVERSAL` rows, restore the farmer projection to the surviving prior ledger, decrement porter litres/count, remove only eligible unsent outbox work, and write a mandatory permanent `AuditLog` record. Audit failure aborts the purge.
+- Receipt/device counters and SMS provider billing/delivery history are not rewound or erased. Existing correction workflow and Android POS wire contracts remain untouched.
+
