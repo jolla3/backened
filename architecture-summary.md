@@ -76,3 +76,4 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 - `queued` means accepted into the SMS queue, not delivered to the handset. Keep total, queued and failed counts aligned with per-recipient statuses.
 
 Android farmer history uses the ID-based `GET /api/pos/farmer/id/:farmerId/history` route with explicit limit/offset/cooperative options. Results include stable transaction/receipt IDs, collection date/shift, status and `pagination.hasMore`; ledger data remains separate.
+Porter shift printing reads `GET /pos/porter/my-shift-summary?date=&shift=` and includes only completed server transactions attributed to the authenticated porter and selected collection date/AM-PM shift.

@@ -178,9 +178,6 @@ const addPorterMissedMilkEntryBatch = async (req, res) => {
     if (!device || device.revoked || !device.approved) {
       return res.status(403).json({ success: false, error: 'Device not authorized' });
     }
-    if (device.branch && device.branch !== req.branch_id) {
-      return res.status(403).json({ success: false, error: 'Device branch mismatch' });
-    }
 
     const farmerIdentity = await resolvePosFarmer({
       farmerId: req.body.farmerId || req.body.farmer_id,
@@ -197,7 +194,7 @@ const addPorterMissedMilkEntryBatch = async (req, res) => {
       zoneId: req.body.zoneId || farmerIdentity.zoneId || null,
       zone: req.body.zone || farmerIdentity.zoneName || farmerIdentity.zone || '',
       deviceId: device.uuid,
-      branchId: req.branch_id,
+      branchId: req.branch_id || device.branch_id || null,
     });
     return res.status(201).json(result);
   } catch (error) {
@@ -219,6 +216,87 @@ const addPorterMissedMilkEntryBatch = async (req, res) => {
     }
     logger.error('POS missed milk batch failed', { error: error.message, cooperativeId: req.user?.cooperativeId });
     return res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+};
+
+// ─── Porter AM/PM Shift Summary (completed server records only) ──
+const getMyShiftSummary = async (req, res) => {
+  try {
+    const { error, value } = Joi.object({
+      date: dateSchema.required(),
+      shift: Joi.string().valid('AM', 'PM').required(),
+    }).validate(req.query);
+    if (error) return res.status(400).json({ success: false, error: error.details[0].message });
+
+    const cooperativeId = getCooperativeId(req);
+    const porterId = req.user?.id;
+    const device = req.device;
+    if (!cooperativeId || !porterId) {
+      return res.status(403).json({ success: false, error: 'Porter and cooperative identity are required' });
+    }
+    if (String(req.user?.role || '').toLowerCase() !== 'porter') {
+      return res.status(403).json({ success: false, error: 'Only the authenticated porter can request this shift summary' });
+    }
+    if (!device || device.revoked || !device.approved) {
+      return res.status(403).json({ success: false, error: 'Device not authorized' });
+    }
+
+    const coopObjectId = new mongoose.Types.ObjectId(cooperativeId);
+    const porterObjectId = new mongoose.Types.ObjectId(porterId);
+    const [porter, records] = await Promise.all([
+      Porter.findOne({ _id: porterObjectId, cooperativeId: coopObjectId }).select('name').lean(),
+      Transaction.aggregate([
+        {
+          $match: {
+            type: 'milk', status: 'completed', cooperativeId: coopObjectId,
+            porter_id: porterObjectId, collectionDate: value.date, collectionShift: value.shift,
+          },
+        },
+        { $sort: { timestamp_server: 1, _id: 1 } },
+        {
+          $lookup: {
+            from: 'farmers', localField: 'farmer_id', foreignField: '_id', as: 'farmerInfo',
+          },
+        },
+        { $unwind: { path: '$farmerInfo', preserveNullAndEmptyArrays: true } },
+        {
+          $project: {
+            _id: 1,
+            receiptNum: '$receipt_num',
+            farmerName: { $ifNull: ['$farmerInfo.name', 'Unknown farmer'] },
+            farmerCode: { $ifNull: ['$farmerInfo.farmer_code', ''] },
+            litres: 1, payout: 1, zone: 1, timestamp: '$timestamp_server',
+          },
+        },
+      ]),
+    ]);
+
+    if (!porter) return res.status(404).json({ success: false, error: 'Porter not found in this cooperative' });
+    const totalLitres = records.reduce((sum, row) => sum + (Number(row.litres) || 0), 0);
+    const totalPayout = records.reduce((sum, row) => sum + (Number(row.payout) || 0), 0);
+    const separator = '--------------------------------';
+    const lines = [
+      'DAIRY COOPERATIVE', 'PORTER COLLECTION SUMMARY', separator,
+      `Porter: ${porter.name}`, `Date: ${value.date}`, `Shift: ${value.shift}`,
+      `Farmers/entries: ${records.length}`, separator,
+      ...records.map((row, index) =>
+        `${index + 1}. ${row.farmerName}${row.farmerCode ? ` (${row.farmerCode})` : ''}\n   ${Number(row.litres || 0).toFixed(2)} L  ${row.receiptNum || ''}`
+      ),
+      separator, `Total milk: ${totalLitres.toFixed(2)} L`,
+      `Total payout: KES ${totalPayout.toFixed(2)}`, separator,
+      'Completed server records only.',
+    ];
+
+    return res.json({
+      success: true, date: value.date, shift: value.shift, porterName: porter.name,
+      entryCount: records.length,
+      totalLitres: Math.round((totalLitres + Number.EPSILON) * 100) / 100,
+      totalPayout: Math.round((totalPayout + Number.EPSILON) * 100) / 100,
+      records, printable: records.length ? lines.join('\n') : null,
+    });
+  } catch (error) {
+    logger.error('Porter shift summary failed', { error: error.message });
+    return res.status(500).json({ success: false, error: 'Could not load the porter shift summary' });
   }
 };
 
@@ -544,6 +622,7 @@ module.exports = {
   searchFarmers,
   recordMilkTransaction,
   addPorterMissedMilkEntryBatch,
+  getMyShiftSummary,
   verifyTransaction,
   getPorterPerformance,
   getDailySummary,

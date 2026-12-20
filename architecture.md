@@ -594,3 +594,10 @@ The integrated V2 backend is the base. Roadmap work remains additive and keeps e
 - The operational transaction query applies `$skip` and `$limit`, sorts by collection business date then server timestamp, and returns `pagination: { limit, offset, total, hasMore }`.
 - Each transaction exposes stable `id`, `receiptNum`, `timestamp`, `collectionDate`, `collectionShift`, `status`, `litres`, `porter` and `zone` fields. Financial history and balances remain sourced from the ledger.
 
+### Porter AM/PM shift summary
+
+- `GET /api/pos/porter/my-shift-summary?date=YYYY-MM-DD&shift=AM|PM` is device-authenticated. Porter identity and cooperative scope come from the verified token, not query parameters.
+- The query includes only completed milk transactions for the authenticated porter, exact `collectionDate`, and exact `collectionShift`.
+- The response contains the individual farmer/receipt/quantity rows, total litres, total stored payout, and a printer-ready summary. Empty shifts return no printable document.
+- This is a read-only report. It does not close a shift, mutate transactions, send SMS, or include locally queued/unconfirmed entries.
+
