@@ -15,6 +15,7 @@ const { updateFarmerBalance } = require('../utils/ledgerUtils');
 
 const idOf = (value) => value == null ? null : String(value._id || value);
 const round2 = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
+const round3 = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 1000) / 1000;
 const sameMoney = (a, b) => Math.abs(round2(a) - round2(b)) < 0.01;
 const withSession = (query, session) => session ? query.session(session) : query;
 const iso = (value) => value ? new Date(value).toISOString() : null;
@@ -113,9 +114,9 @@ const buildPlan = async (selector, session = null) => {
   for (const item of ledgerCheck.blockers) addBlocker(blockers, item.code, item.message);
 
   const porterTotals = porter?.totals || {};
-  const currentPorterLitres = round2(porterTotals.litresCollected || 0);
+  const currentPorterLitres = round3(porterTotals.litresCollected || 0);
   const currentPorterCount = Number(porterTotals.transactionsCount || 0);
-  const transactionLitres = round2(transaction.litres || 0);
+  const transactionLitres = round3(transaction.litres || 0);
   if (porter && (currentPorterLitres + 0.0001 < transactionLitres || currentPorterCount < 1)) {
     addBlocker(blockers, 'PORTER_TOTALS_INSUFFICIENT', 'Porter aggregate counters cannot be reduced without becoming negative.');
   }
@@ -215,7 +216,7 @@ const presentPlan = (plan) => ({
     ledgerRowsToDelete: plan.linkedLedgerRows.map((row) => ({ id: idOf(row._id), type: row.type, amount: row.amount, runningBalance: row.runningBalance })),
     farmerBalanceBefore: Number(plan.farmer?.currentBalance || 0), farmerBalanceAfter: plan.rollbackBalance,
     porterTotalsBefore: plan.porter ? { litresCollected: plan.currentPorterLitres, transactionsCount: plan.currentPorterCount } : null,
-    porterTotalsAfter: plan.porter ? { litresCollected: round2(plan.currentPorterLitres - plan.transactionLitres), transactionsCount: plan.currentPorterCount - 1 } : null,
+    porterTotalsAfter: plan.porter ? { litresCollected: round3(plan.currentPorterLitres - plan.transactionLitres), transactionsCount: plan.currentPorterCount - 1 } : null,
     smsJobs: plan.smsJobs.map((row) => ({ id: idOf(row._id), status: row.status })),
     smsJobsToRemove: plan.smsJobs.filter(isRemovableUnsentSms).map((row) => idOf(row._id)),
     settlementBatch: plan.settlementBatch ? { id: idOf(plan.settlementBatch._id), status: plan.settlementBatch.status } : null,
@@ -316,7 +317,7 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
           deletedUnsentSmsJobIds: removableSmsIds.map((id) => idOf(id)),
           before: { farmerBalance: oldBalance, porterLitresCollected: oldPorterLitres, porterTransactionsCount: oldPorterCount },
           after: { farmerBalance: plan.rollbackBalance, farmerLastLedgerId: idOf(plan.rollbackLedgerId),
-            porterLitresCollected: plan.porter ? round2(oldPorterLitres - plan.transactionLitres) : null,
+            porterLitresCollected: plan.porter ? round3(oldPorterLitres - plan.transactionLitres) : null,
             porterTransactionsCount: plan.porter ? oldPorterCount - 1 : null },
         },
         ipAddress: ipAddress || 'unknown', userAgent: userAgent || 'unknown', timestamp: new Date(),
@@ -330,7 +331,7 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
         deletedLedgerEntryCount: ledgerDeleted.deletedCount, deletedUnsentSmsJobCount: deletedSmsCount,
         farmerBalanceBefore: oldBalance, farmerBalanceAfter: plan.rollbackBalance,
         porterTotalsBefore: plan.porter ? { litresCollected: oldPorterLitres, transactionsCount: oldPorterCount } : null,
-        porterTotalsAfter: plan.porter ? { litresCollected: round2(oldPorterLitres - plan.transactionLitres), transactionsCount: oldPorterCount - 1 } : null,
+        porterTotalsAfter: plan.porter ? { litresCollected: round3(oldPorterLitres - plan.transactionLitres), transactionsCount: oldPorterCount - 1 } : null,
         auditId: idOf(auditRows[0]._id) };
     });
     return result;
@@ -340,4 +341,4 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
 };
 
 module.exports = { previewMilkTransactionPurge, executeMilkTransactionPurge,
-  normalizeSelector, getAccountingPeriod, isRemovableUnsentSms, evaluateLedgerTail };
+  normalizeSelector, getAccountingPeriod, isRemovableUnsentSms, evaluateLedgerTail, round3 };
