@@ -52,6 +52,7 @@ const auditLogSchema = new mongoose.Schema({
       'MILK_RATE_RECONCILIATION_PREVIEWED',
       'MILK_RATE_RECONCILIATION_APPLIED',
       'MILK_RATE_RECONCILIATION_PARTIAL',
+      'MILK_TRANSACTION_PURGED',
     ],
     required: true,
   },
