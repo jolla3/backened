@@ -443,7 +443,7 @@ const applyFarmerGroup = async ({ reconciliation, farmerId, candidates, develope
           litres,
         },
         timestamp: new Date(),
-      }], { session });
+      }], { session, ordered: true });
 
       const balanceCondition = farmer.currentBalance === undefined
         ? { currentBalance: { $in: [null, 0] } }
@@ -463,7 +463,7 @@ const applyFarmerGroup = async ({ reconciliation, farmerId, candidates, develope
 
       await MilkRateAdjustment.create(
         newItems.map((item) => ({ ...item, ledgerId: ledgerEntry._id })),
-        { session },
+        { session, ordered: true },
       );
 
       result = {
@@ -647,4 +647,6 @@ module.exports = {
   createPreview,
   applyReconciliation,
   listRuns,
+  // Exported for focused service-level regression coverage of transactional writes.
+  applyFarmerGroup,
 };
