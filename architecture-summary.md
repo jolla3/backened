@@ -39,6 +39,7 @@ The existing broadcast flow supports **All active farmers** and **Farmers who de
 4. Idempotency is cooperative-scoped. Pending, failed and UNKNOWN are not completed, paid or safe to retry.
 5. Use `Africa/Nairobi` business periods, UTC event timestamps and half-open time intervals.
 6. Dashboard, admin POS monitoring, operational monitoring, reports and exports share canonical metrics.
+7. Mongoose 9 schema pre-hooks use synchronous, promise-based or async middleware; do not use callback-style `next` in pre-hooks. Shared ledger actor validation is covered by regression tests.
 7. Existing Settings, feed-budget persistence, cash-sale records and current product-price behaviour are preserved; trace and repair existing paths rather than inventing replacements.
 8. The Android POS contract is protected. Administrator POS functions remain in scope.
 9. MongoDB is the durable source of truth. Redis is used only for Socket.IO Pub/Sub in this phase.

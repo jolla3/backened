@@ -144,6 +144,7 @@ Existing feed purchases support cash and farmer-balance payment methods. Product
 - Every financial writer must update the accumulator atomically with its ledger entry and handle concurrency failures; do not replace the existing balance design.
 - Deduction reason/type, product lines, actor, reference, date and balance delta must be recorded atomically.
 - Feed purchases, deductions, milk credits, reversals, settlements and payments must use one consistent balance update/concurrency strategy.
+- Shared ledger validation middleware must follow the deployed Mongoose 9 hook contract; financial writes must not depend on the removed callback-style `next` argument. Cover developer and user ledger actors with validation regression tests.
 - No client may supply authoritative actor identity, final amount, unit price or running balance.
 
 ### 4.8 Settlements and payments
