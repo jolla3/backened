@@ -603,3 +603,40 @@ The integrated V2 backend is the base. Roadmap work remains additive and keeps e
 - The response contains the individual farmer/receipt/quantity rows, total litres, total stored payout, and a printer-ready summary. Empty shifts return no printable document.
 - This is a read-only report. It does not close a shift, mutate transactions, send SMS, or include locally queued/unconfirmed entries.
 
+## Addendum — Platform-developer milk-rate reconciliation
+
+### Ownership and access
+
+Milk-rate reconciliation is a platform operation, not a cooperative administration action. Expose it under the existing /dev router guarded by developerAuth. Tenant-owned data reads and writes must include the selected cooperativeId in every query. Do not route this capability through cooperative JWT pricing permissions or the Android POS surface.
+
+### Data and calculation
+
+Keep Transaction and its original MILK_CREDIT ledger movement as accepted historical facts. Add a reconciliation run model and transaction-level adjustment model. The run stores cooperative, target RateVersion, inclusive business-date range, reason, developer actor, preview hash, status and totals. Each adjustment item stores its source transaction, farmer, source/target rate snapshots, original and target payout, amount credited, reconciliation and associated farmer ledger ID.
+
+Add a unique compound index on cooperative + transaction + target rate version. This is the durable idempotency boundary: a transaction can receive one reconciliation credit for a given target version. For later rate increases, calculate the remaining amount against the original transaction payout minus all prior rate-reconciliation credits, not just the most recent run.
+
+The preview service validates the cooperative, target milk rate version, date range and completed milk transactions; resolves each stored source rate version; treats unresolved versions as ineligible rather than guessing; computes target payout using the normal two-decimal milk payout rule; subtracts prior reconciliation credits; and returns affected transactions/farmers, litres, source-rate breakdown, original and target payouts, remaining credit and excluded-row counts. It hashes the ordered source transaction IDs and all rate/amount inputs so apply can reject a stale preview.
+
+### Apply transaction boundary
+
+Mark a preview as applying with a conditional state transition. Recompute and compare its snapshot hash before writing. Process one farmer group per MongoDB transaction rather than opening one large transaction over an entire cooperative period. Within each farmer transaction:
+- Reload the farmer by both ID and cooperative.
+- Insert a positive MANUAL_ADJUSTMENT ledger movement with a reconciliation/farmer idempotency key and developer actor metadata.
+- Update Farmer.currentBalance and lastLedgerId through updateFarmerBalance() with an exact prior-balance condition; abort if the guarded update fails.
+- Insert one adjustment item per transaction, each linked to the aggregate farmer ledger credit. The unique adjustment index prevents duplicate credit when separate runs overlap.
+- Commit the farmer's ledger and adjustment items together.
+
+The run records completed/failed farmer groups and final COMPLETED/PARTIAL/FAILED status. Retry is performed by creating a fresh preview; already credited transactions show zero remaining. Never rewrite source transactions, original milk ledger rows or porter aggregates.
+
+### Actor and audit
+
+The current ledger schema requires createdBy to reference a cooperative User, while developer actions authenticate as a platform Developer. Do not falsely attribute this credit to a cooperative user. Extend ledger actor metadata to represent a developer actor while preserving existing user-created rows. Add milk-rate reconciliation actions to platform audit logs. Rate changes must retain the optional operator reason on RateVersion and emit a MILK_RATE_UPDATED audit event with actor, cooperative, before/after rates and effective date.
+
+### Money and settlement
+
+Preserve current milk payout rounding to two decimal places. Rates are whole-KES inputs in the existing UI, but fractional litres legitimately produce calculated amounts such as 0.5 L × KES 3/L = KES 1.50; do not round calculated credits to whole shillings. Positive MANUAL_ADJUSTMENT is already included in SETTLEABLE_TYPES, so the credit enters settlement period activity when posted. No SMS, receipt or Android client change is part of reconciliation.
+
+### Deliberately excluded
+
+No automatic source-history rewrite, SMS, notification, porter volume update, Android API change, automatic negative clawback, new worker, microservice or event-sourcing layer. Keep the existing Node/Express/Mongoose modular monolith.
+
