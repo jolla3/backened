@@ -683,3 +683,5 @@ Append `MILK_TRANSACTION_PURGED` to the developer audit action enum. Insert the 
 
 The transaction is deleted, so its ordinary unique `idempotency_key` index no longer prevents an offline retry from recreating it. The mandatory `MILK_TRANSACTION_PURGED` audit metadata therefore retains the old idempotency key plus the POS device ID/sequence when available. `utils/purgedTransactionGuard.js` checks that tombstone before the normal duplicate lookup in online POS, offline delta reconciliation, manual single entry and manual batch entry. Offline reconciliation converts only `PURGED_TRANSACTION_REPLAY` into a per-delta conflict; database errors are not swallowed. This audit metadata is a minimal replay tombstone, not an operational transaction record.
 
+
+Porter collection volume is persisted and displayed with three-decimal precision. The purge uses three-decimal arithmetic for porter litres and two-decimal arithmetic only for monetary ledger amounts. A recorded volume such as `20.567` litres must be reversed as `20.567`, not rounded to `20.57`.

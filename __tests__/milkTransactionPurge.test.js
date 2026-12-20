@@ -1,4 +1,4 @@
-const { normalizeSelector, getAccountingPeriod, isRemovableUnsentSms, evaluateLedgerTail } = require('../services/milkTransactionPurgeService');
+const { normalizeSelector, getAccountingPeriod, isRemovableUnsentSms, evaluateLedgerTail, round3 } = require('../services/milkTransactionPurgeService');
 
 describe('developer milk transaction purge helpers', () => {
   test('requires exactly one immutable selector', () => {
@@ -20,5 +20,12 @@ describe('developer milk transaction purge helpers', () => {
     const later = [{ _id: 'later', type: 'BONUS', amount: 5, runningBalance: 55 }];
     const result = evaluateLedgerTail({ linkedLedgerRows: linked, latestLedgerRows: later, priorLedger: null, farmer: { currentBalance: 55, lastLedgerId: 'later' }, transactionPayout: 50 });
     expect(result.blockers.map((row) => row.code)).toContain('LATER_LEDGER_ACTIVITY');
+  });
+});
+
+describe('porter litre precision during purge', () => {
+  test('preserves three decimal places when reversing collection volume', () => {
+    expect(round3(20.567)).toBe(20.567);
+    expect(round3(31.134 - 20.567)).toBe(10.567);
   });
 });

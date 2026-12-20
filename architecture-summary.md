@@ -96,3 +96,5 @@ The Developer Portal can preview and apply a retroactive credit for completed mi
 - Receipt/device counters and SMS provider billing/delivery history are not rewound or erased. Existing correction workflow and Android POS wire contracts remain untouched.
 - The audit tombstone stores the original request idempotency key and available device ID/sequence pair. POS, offline sync, and manual entry paths reject matching retries, preventing a late replay from recreating the purged transaction.
 
+
+- Porter litres are reversed at three decimal places; monetary ledger reconciliation remains at two decimal places. The purge must not round a recorded volume such as 20.567 L to 20.57 L.
