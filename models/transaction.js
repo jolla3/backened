@@ -137,6 +137,10 @@ const transactionSchema = new mongoose.Schema({
     index: true,
   },
 
+  // Groups independent manual milk transactions entered in one missed-collection batch.
+  manualBatchId: { type: String, index: true },
+  manualBatchSize: { type: Number, min: 1, max: 62 },
+
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },
 }, { timestamps: true });

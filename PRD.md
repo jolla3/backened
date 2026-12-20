@@ -70,6 +70,10 @@ Preserve the product's existing configuration and enablement behaviour. Do not r
 - Enforce duplicate rules and idempotency at cooperative/farmer/date/session scope.
 - Corrections must preserve original accounting history, add an auditable reversal/adjustment, update operational volume, and retain correction reason/actor/history.
 - Daily, weekly, monthly and cumulative milk summaries must use one approved date/status contract.
+- An administrator or porter may submit multiple missed collection dates/shifts for one farmer in one batch. Litres are mandatory per date/shift; the backend calculates totals and never records an aggregate-only total as one dated transaction.
+- Each batch row creates its own dated transaction, uses the effective rate for that collection date, and contributes its own ledger credit. The batch validates duplicates and commits all transaction, farmer-balance, porter-total and SMS-outbox effects atomically.
+- A batch queues one idempotent cumulative SMS after commit. Ordinary individual milk entries retain their individual receipt SMS. Queue acceptance is not proof of delivery.
+- The transaction records optional `manualBatchId` and `manualBatchSize` audit fields to link independently accounted entries from one submission.
 
 ### 4.4 Existing POS, Android client and administrator workflows
 

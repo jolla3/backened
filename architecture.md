@@ -230,6 +230,17 @@ The settlement amount paid is calculated from confirmed payments only, under a c
 6. Commit and return receipt data. Worker processes notification intent after commit.
 7. Correction creates a reversal/adjustment ledger entry and immutable correction audit history; it does not rewrite past ledger movements.
 
+
+#### Multi-date missed collection batch
+
+- Authenticated administrator workflow: `POST /api/milk/manual/batch`. The existing `POST /api/milk/manual` contract remains unchanged for individual entries.
+- The request contains one cooperative-scoped farmer, one porter, and 1–62 rows of `{ collectionDate, collectionShift, litres }`. Rows must use valid non-future Nairobi business dates, AM/PM shifts, positive quantities to two decimal places, unique date/shift pairs, and a maximum inclusive span of 31 days.
+- Validate the entire request and duplicate keys before writes. Use each row's rate version effective on its collection date. Create an individual completed milk transaction and `MILK_CREDIT` ledger row per date/shift, maintaining sequential running balances within the MongoDB session.
+- Commit all transactions, ledger credits, farmer balance projection, porter totals and the one cumulative `OutboundSms` job in the same MongoDB transaction. Any validation, duplicate, balance-conflict or outbox failure aborts the whole batch.
+- Keep `entryMethod: manual` for the existing schema/query contract. Optional `manualBatchId` and `manualBatchSize` fields group the independent transaction rows without changing Android or POS fields.
+- Queue one idempotent cumulative SMS per batch, only when the farmer has a phone and SMS is enabled. The message states period, entry count, total litres, total earned and resulting wallet balance. Single-entry SMS behavior is unchanged.
+- Return per-row receipt references and totals plus a printable date/shift breakdown. Printing is a client action and does not affect SMS queueing or accounting.
+
 ### 6.2 Feed purchase
 
 1. Validate farmer and products within the cooperative.
