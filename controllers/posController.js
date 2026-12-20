@@ -21,6 +21,7 @@ const {
 const { milkTransactionSchema, farmerCodeSchema } = require('../validators/posValidator');
 const logger = require('../utils/logger');
 const { resolvePosFarmer } = require('../services/posFarmerIdentity');
+const { addManualMilkEntryBatch } = require('../services/milkService');
 
 // ── Validation schemas ──────────────────────────────────
 
@@ -164,6 +165,63 @@ const recordMilkTransaction = async (req, res) => {
   }
 };
 
+// ─── Missed Collection Batch (device-authenticated porter) ──
+const addPorterMissedMilkEntryBatch = async (req, res) => {
+  try {
+    const cooperativeId = getCooperativeId(req);
+    if (!cooperativeId) return res.status(403).json({ success: false, error: 'Cooperative not identified' });
+    if (String(req.user?.role || '').toLowerCase() !== 'porter') {
+      return res.status(403).json({ success: false, error: 'Only the authenticated porter can submit missed collections from the POS' });
+    }
+
+    const device = req.device;
+    if (!device || device.revoked || !device.approved) {
+      return res.status(403).json({ success: false, error: 'Device not authorized' });
+    }
+    if (device.branch && device.branch !== req.branch_id) {
+      return res.status(403).json({ success: false, error: 'Device branch mismatch' });
+    }
+
+    const farmerIdentity = await resolvePosFarmer({
+      farmerId: req.body.farmerId || req.body.farmer_id,
+      farmerCode: req.body.farmerCode || req.body.farmer_code,
+      cooperativeId,
+    });
+
+    const result = await addManualMilkEntryBatch({
+      cooperativeId,
+      farmerId: farmerIdentity._id,
+      porterId: req.user.id,
+      createdBy: req.user.id,
+      entries: req.body.entries,
+      zoneId: req.body.zoneId || farmerIdentity.zoneId || null,
+      zone: req.body.zone || farmerIdentity.zoneName || farmerIdentity.zone || '',
+      deviceId: device.uuid,
+      branchId: req.branch_id,
+    });
+    return res.status(201).json(result);
+  } catch (error) {
+    if (error.code === 'DUPLICATE_MILK_ENTRY' || error.code === 'FARMER_BALANCE_CONFLICT') {
+      return res.status(error.statusCode || 409).json({ success: false, code: error.code, error: error.message, duplicates: error.duplicates || [] });
+    }
+    if (error.statusCode && error.statusCode < 500) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
+    if (error.message.includes('not found') || error.message.includes('inactive')) {
+      return res.status(404).json({ success: false, error: error.message });
+    }
+    if (error.message.includes('required') || error.message.includes('invalid')
+      || error.message.includes('must be') || error.message.includes('cannot')
+      || error.message.includes('Provide') || error.message.includes('appear only once')
+      || error.message.includes('span more than') || error.message.includes('greater than')
+      || error.message.includes('at least') || error.message.includes('rate is configured')) {
+      return res.status(400).json({ success: false, error: error.message });
+    }
+    logger.error('POS missed milk batch failed', { error: error.message, cooperativeId: req.user?.cooperativeId });
+    return res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+};
+
 // ─── 3. Verify Transaction ──────────────────────────────
 
 const verifyTransaction = async (req, res) => {
@@ -235,6 +293,8 @@ const getFarmerHistory = async (req, res) => {
     const { error, value } = Joi.object({
       limit: limitSchema,
       offset: offsetSchema,
+      startDate: dateSchema,
+      endDate: dateSchema,
     }).validate(req.query);
     if (error) return res.status(400).json({ error: error.details[0].message });
 
@@ -247,11 +307,18 @@ const getFarmerHistory = async (req, res) => {
 
     const result = await getFarmerHistoryService(
       farmer_code,
-      finalLimit,
-      value.offset,
-      coopId
+      {
+        limit: finalLimit,
+        offset: value.offset,
+        startDate: value.startDate,
+        endDate: value.endDate,
+        cooperativeId: coopId,
+      }
     );
-    if (result.error) return res.status(404).json({ error: result.error });
+    if (result.error) {
+      const status = result.error.startsWith('Unauthorized:') ? 403 : 404;
+      return res.status(status).json({ success: false, error: result.error });
+    }
 
     res.json({ success: true, ...result });
   } catch (error) {
@@ -268,12 +335,28 @@ const getFarmerHistoryById = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(farmerId)) {
       return res.status(400).json({ success: false, error: 'Invalid farmer ID' });
     }
-    const { error, value } = Joi.object({ limit: limitSchema, offset: offsetSchema }).validate(req.query);
+    const { error, value } = Joi.object({
+      limit: limitSchema,
+      offset: offsetSchema,
+      startDate: dateSchema,
+      endDate: dateSchema,
+    }).validate(req.query);
     if (error) return res.status(400).json({ error: error.details[0].message });
     const coopId = getCooperativeId(req);
     if (!coopId) return res.status(400).json({ error: 'Cooperative ID missing from token' });
     const finalLimit = value.limit === 0 ? 50 : value.limit;
-    const result = await getFarmerHistoryService(farmerId, finalLimit, value.offset, coopId, { byId: true });
+    const result = await getFarmerHistoryService(farmerId, {
+      limit: finalLimit,
+      offset: value.offset,
+      startDate: value.startDate,
+      endDate: value.endDate,
+      cooperativeId: coopId,
+      byId: true,
+    });
+    if (result.error) {
+      const status = result.error.startsWith('Unauthorized:') ? 403 : 404;
+      return res.status(status).json({ success: false, error: result.error });
+    }
     res.json({ success: true, ...result });
   } catch (error) {
     logger.error('History by farmer ID failed', { error: error.message });
@@ -460,6 +543,7 @@ const getPorterRanking = async (req, res) => {
 module.exports = {
   searchFarmers,
   recordMilkTransaction,
+  addPorterMissedMilkEntryBatch,
   verifyTransaction,
   getPorterPerformance,
   getDailySummary,

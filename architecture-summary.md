@@ -74,3 +74,5 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 
 - Broadcast details are readable recipient records: farmer name, optional farmer code, phone and per-recipient queue status. Do not return or render MongoDB ObjectIds in admin-facing recipient details.
 - `queued` means accepted into the SMS queue, not delivered to the handset. Keep total, queued and failed counts aligned with per-recipient statuses.
+
+Android farmer history uses the ID-based `GET /api/pos/farmer/id/:farmerId/history` route with explicit limit/offset/cooperative options. Results include stable transaction/receipt IDs, collection date/shift, status and `pagination.hasMore`; ledger data remains separate.

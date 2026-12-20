@@ -372,6 +372,7 @@ const addManualMilkEntry = async ({
  */
 const addManualMilkEntryBatch = async ({
   cooperativeId, farmerId, porterId, entries, zoneId, zone, createdBy,
+  deviceId = null, branchId = null,
 }) => {
   if (!cooperativeId) throw new Error('cooperativeId is required');
   if (!farmerId) throw new Error('farmerId is required');
@@ -482,6 +483,8 @@ const addManualMilkEntryBatch = async ({
         payout,
         farmer_id: farmer._id,
         porter_id: porter._id,
+        device_id: deviceId || undefined,
+        branch_id: branchId || undefined,
         rate_version_id: rateInfo.rate_version_id,
         cooperativeId: cooperative._id,
         zoneId: zoneId || farmer.zoneId || null,
