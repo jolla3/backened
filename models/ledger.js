@@ -44,13 +44,13 @@ const ledgerSchema = new mongoose.Schema({
     timestamp: { type: Date, default: Date.now, index: true },
 }, { timestamps: true });
 
-ledgerSchema.pre('validate', function validateLedgerActor(next) {
+// Mongoose 9 pre middleware is synchronous/async; it no longer supplies `next`.
+ledgerSchema.pre('validate', function validateLedgerActor() {
     if (this.createdBySource === 'DEVELOPER') {
         if (!this.createdByDeveloperId) this.invalidate('createdByDeveloperId', 'Developer actor is required');
     } else if (!this.createdBy) {
         this.invalidate('createdBy', 'User actor is required');
     }
-    next();
 });
 
 ledgerSchema.index({ cooperativeId: 1, farmerId: 1, timestamp: -1 });
