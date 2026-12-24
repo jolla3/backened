@@ -18,6 +18,7 @@ const flatten = (coop) => {
     website: c.website || '',
     senderName: c.senderName || '',
     allowNegativeBalances: c.allowNegativeBalances === true,
+    feedClosingDay: Number.isInteger(c.feedClosingDay) ? c.feedClosingDay : 22,
     smsEnabled: c.smsEnabled === true,
     isActive: c.isActive !== false,
     location: c.location || {},
@@ -53,6 +54,13 @@ const mapCooperativeUpdate = (data) => {
   }
   if (source.smsEnabled !== undefined) {
     update.smsEnabled = source.smsEnabled === true;
+  }
+  if (source.feedClosingDay !== undefined) {
+    const closingDay = Number(source.feedClosingDay);
+    if (!Number.isInteger(closingDay) || closingDay < 1 || closingDay > 28) {
+      throw new Error('feedClosingDay must be an integer between 1 and 28');
+    }
+    update.feedClosingDay = closingDay;
   }
   return update;
 };
@@ -102,6 +110,7 @@ const updateProfile = async (cooperativeId, data, actor = null) => {
           website: before.website,
           senderName: before.senderName,
           allowNegativeBalances: before.allowNegativeBalances,
+          feedClosingDay: before.feedClosingDay,
           smsEnabled: before.smsEnabled,
         },
         after: updates,

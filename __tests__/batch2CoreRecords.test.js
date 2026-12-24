@@ -61,6 +61,52 @@ describe('Batch 2 cooperative settings and core records', () => {
     });
   });
 
+  it('defaults feedClosingDay to 22 and exposes a configured closing day', async () => {
+    Cooperative.findById.mockResolvedValueOnce({
+      name: 'Coop',
+      toObject() { return this; },
+    });
+    const defaulted = await cooperativeService.getProfile('coop-1');
+    expect(defaulted.feedClosingDay).toBe(22);
+
+    Cooperative.findById.mockResolvedValueOnce({
+      name: 'Coop',
+      feedClosingDay: 25,
+      toObject() { return this; },
+    });
+    const configured = await cooperativeService.getProfile('coop-1');
+    expect(configured.feedClosingDay).toBe(25);
+  });
+
+  it('validates feedClosingDay between 1 and 28 when updating the cooperative', async () => {
+    for (const invalid of [0, 29, 1.5, 'abc', null, '']) {
+      await expect(
+        cooperativeService.updateProfile('coop-1', { feedClosingDay: invalid }, { id: 'user-1' })
+      ).rejects.toThrow(/between 1 and 28/i);
+    }
+    expect(Cooperative.findByIdAndUpdate).not.toHaveBeenCalled();
+
+    Cooperative.findById.mockReturnValue({
+      lean: jest.fn().mockResolvedValue({ name: 'Coop', feedClosingDay: 22 }),
+    });
+    Cooperative.findByIdAndUpdate.mockImplementation(async (id, update) => ({
+      _id: id,
+      ...update.$set,
+      toObject() { return this; },
+    }));
+
+    await cooperativeService.updateProfile('coop-1', { feedClosingDay: '25' }, { id: 'user-1' });
+    const update = Cooperative.findByIdAndUpdate.mock.calls[0][1].$set;
+    expect(update.feedClosingDay).toBe(25);
+    expect(AuditLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'COOPERATIVE_SETTINGS_UPDATED',
+      metadata: expect.objectContaining({
+        before: expect.objectContaining({ feedClosingDay: 22 }),
+        after: expect.objectContaining({ feedClosingDay: 25 }),
+      }),
+    }));
+  });
+
   it('writes both county representations and honours explicit false values', async () => {
     Cooperative.findById.mockReturnValue({
       lean: jest.fn().mockResolvedValue({ name: 'Coop', allowNegativeBalances: true }),

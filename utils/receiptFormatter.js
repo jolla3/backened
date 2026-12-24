@@ -5,6 +5,8 @@
 
 const THERMAL_WIDTH = 32;
 const SEPARATOR = '-'.repeat(THERMAL_WIDTH);
+const RECEIPT_SCHEMA_VERSION = 'dairyhub.receipt/v1';
+const COPY = Object.freeze({ ORIGINAL: 'ORIGINAL', REPRINT: 'REPRINT' });
 
 // ─── Cooperative helpers ────────────────────────────────────
 
@@ -276,12 +278,19 @@ function formatThermalAmount(amount) {
 function formatThermalDate(dateInput) {
   if (dateInput == null || dateInput === '') return '';
   try {
-    const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
+    let date;
+    if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput)) {
+      const [y, m, d] = dateInput.split('-').map(Number);
+      date = new Date(Date.UTC(y, m - 1, d, 9));
+    } else {
+      date = dateInput instanceof Date ? dateInput : new Date(dateInput);
+    }
     if (!isValidDate(date)) return '';
-    return new Intl.DateTimeFormat('en-KE', {
+    return new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Africa/Nairobi',
       day: '2-digit',
       month: 'short',
+      year: 'numeric',
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
@@ -321,6 +330,7 @@ const formatMilkReceipt = ({
   cumulativeMilk,          // standardised name
   collectionDate,
   collectionShift,
+  isReprint = false,
 }) => {
   const milk = Number(litres || 0);
   const cumulative = Number(cumulativeMilk || 0);
@@ -342,21 +352,150 @@ const formatMilkReceipt = ({
     .filter(Boolean)
     .join('\n');
 
-  const receiptMeta = [receiptNumber || 'N/A', when].filter(Boolean).join(' · ');
-  const printable = [
-    ...wrapThermalText(shortName),
-    'MILK RECEIPT',
-    ...wrapThermalText(receiptMeta),
-    ...wrapThermalText(farmerLine),
-    SEPARATOR,
-    'MILK ' + milk.toFixed(1) + ' L',
-    'MONTH ' + cumulative.toFixed(1) + ' L',
-    'EARNED KES ' + formatThermalAmount(payout),
-    'WALLET KES ' + formatThermalAmount(walletBalance),
-    SEPARATOR,
-    'Thank you.',
-  ].join('\n');
-  return { sms, printable, smsLength: sms.length };
+  const renderMilkText = (copy) => {
+    const receiptMeta = [receiptNumber || 'N/A', when].filter(Boolean).join(' · ');
+    return [
+      ...wrapThermalText(shortName),
+      'MILK RECEIPT',
+      `COPY: ${copy}`,
+      ...wrapThermalText(receiptMeta),
+      ...wrapThermalText(farmerLine),
+      SEPARATOR,
+      'MILK ' + milk.toFixed(1) + ' L',
+      'MONTH ' + cumulative.toFixed(1) + ' L',
+      'EARNED KES ' + formatThermalAmount(payout),
+      'WALLET KES ' + formatThermalAmount(walletBalance),
+      SEPARATOR,
+      'Thank you.',
+    ].join('\n');
+  };
+
+  const copies = {
+    original: renderMilkText(COPY.ORIGINAL),
+    reprint: renderMilkText(COPY.REPRINT),
+  };
+  const copy = isReprint ? COPY.REPRINT : COPY.ORIGINAL;
+  const printable = isReprint ? copies.reprint : copies.original;
+  const document = {
+    schemaVersion: RECEIPT_SCHEMA_VERSION,
+    receiptType: 'milk_collection',
+    copy,
+    receiptNumber: receiptNumber || null,
+    transactionReference: receiptNumber || null,
+    cooperativeName: shortName,
+    farmerName: farmerName || '',
+    farmerCode: farmerCode || '',
+    currency: 'KES',
+    litres: milk,
+    cumulativeLitres: cumulative,
+    payout: Number(payout || 0),
+    walletBalance: Number(walletBalance || 0),
+    collectionDate: collectionDate || null,
+    collectionShift: collectionShift || null,
+  };
+
+  return { sms, printable, document, copies, smsLength: sms.length, isReprint: Boolean(isReprint) };
+};
+
+// ─── Missed-collection batch receipt ────────────────────────
+
+const formatMilkBatchReceipt = ({
+  cooperativeName,
+  receiptNumber,
+  transactionReference,
+  farmerName,
+  farmerCode,
+  entries = [],
+  totalLitres,
+  totalPayout,
+  walletBalance,
+  startDate,
+  endDate,
+  issuedAt,
+  isReprint = false,
+}) => {
+  const shortName = getCooperativeShortName(cooperativeName);
+  const farmerLine = buildFarmerLine(farmerName, farmerCode);
+  const litres = Number(totalLitres || 0);
+  const payout = Number(totalPayout || 0);
+  const normalizedEntries = (entries || []).map((entry) => ({
+    collectionDate: entry.collectionDate || null,
+    collectionShift: entry.collectionShift || null,
+    litres: Number(entry.litres || 0),
+    rate: entry.rate != null ? Number(entry.rate) : null,
+    payout: Number(entry.payout || 0),
+    receiptNumber: entry.receiptNum || entry.receiptNumber || null,
+    transactionReference: entry.transactionId ? String(entry.transactionId) : null,
+  }));
+
+  const sms = [
+    shortName,
+    farmerLine,
+    `Missed collections ${startDate} to ${endDate}`,
+    `${normalizedEntries.length} deliveries: ${litres.toFixed(2)}L`,
+    `Earned ${formatSmsCurrency(payout)}`,
+    `Wallet ${formatSmsCurrency(walletBalance)}`,
+    receiptNumber ? `Batch ${receiptNumber}` : '',
+  ].filter(Boolean).join('\n');
+
+  const renderBatchText = (copy) => {
+    const detailLines = normalizedEntries.flatMap((entry) => [
+      ...wrapThermalText(`${entry.collectionDate} ${entry.collectionShift}: ${entry.litres.toFixed(2)} L`),
+      ...wrapThermalText(`Earned ${formatCurrency(entry.payout)}`),
+    ]);
+    return [
+      ...wrapThermalText(shortName),
+      'MISSED COLLECTION SUMMARY',
+      `COPY: ${copy}`,
+      ...wrapThermalText(`Farmer: ${farmerName || ''}`),
+      ...wrapThermalText(`Code: ${farmerCode || ''}`),
+      ...wrapThermalText(`Batch reference: ${receiptNumber || 'N/A'}`),
+      ...wrapThermalText(`Period: ${startDate} to ${endDate}`),
+      SEPARATOR,
+      ...detailLines,
+      SEPARATOR,
+      ...wrapThermalText(`Total milk: ${litres.toFixed(2)} L`),
+      ...wrapThermalText(`Total earned: ${formatCurrency(payout)}`),
+      ...wrapThermalText(`Wallet balance: ${formatCurrency(walletBalance)}`),
+      SEPARATOR,
+      'Thank you.',
+    ].join('\n');
+  };
+
+  const copies = {
+    original: renderBatchText(COPY.ORIGINAL),
+    reprint: renderBatchText(COPY.REPRINT),
+  };
+  const copy = isReprint ? COPY.REPRINT : COPY.ORIGINAL;
+  const printable = isReprint ? copies.reprint : copies.original;
+  const document = {
+    schemaVersion: RECEIPT_SCHEMA_VERSION,
+    receiptType: 'batch_statement',
+    copy,
+    receiptNumber: receiptNumber || null,
+    transactionReference: transactionReference ? String(transactionReference) : (receiptNumber || null),
+    issuedAt: issuedAt ? new Date(issuedAt).toISOString() : null,
+    cooperativeName: shortName,
+    farmerName: farmerName || '',
+    farmerCode: farmerCode || '',
+    currency: 'KES',
+    entries: normalizedEntries,
+    entryCount: normalizedEntries.length,
+    totalLitres: litres,
+    totalPayout: payout,
+    walletBalance: Number(walletBalance || 0),
+    startDate: startDate || null,
+    endDate: endDate || null,
+  };
+
+  return {
+    sms,
+    printable,
+    document,
+    copies,
+    smsLength: sms.length,
+    isReprint: Boolean(isReprint),
+  };
 };
 
 // ─── Feed purchase receipt ──────────────────────────────────
@@ -372,6 +511,8 @@ const formatFeedReceipt = ({
   paymentMethod = 'balance',
   collectedBy,
   issuedAt,
+  transactionReference,
+  isReprint = false,
 }) => {
   const shortName = getCooperativeShortName(cooperativeName);
   const farmerLine = buildFarmerLine(farmerName, farmerCode);
@@ -395,13 +536,18 @@ const formatFeedReceipt = ({
     .join('\n');
 
   const printableItemLines = (items || []).flatMap(formatThermalFeedItem);
-  const receiptMeta = [receiptNumber || 'N/A', formatThermalDate(issuedAt)]
-    .filter(Boolean)
-    .join(' · ');
-  const printable = [
+  const issuedLine = formatThermalDate(issuedAt);
+  const referenceLine = transactionReference
+    ? wrapThermalText('TXN: ' + String(transactionReference).trim())
+    : [];
+
+  const renderFeedText = (copy) => [
     ...wrapThermalText(shortName),
     'FEED RECEIPT',
-    ...wrapThermalText(receiptMeta),
+    `COPY: ${copy}`,
+    ...wrapThermalText('RECEIPT: ' + (receiptNumber || 'N/A')),
+    ...(issuedLine ? [issuedLine] : []),
+    ...referenceLine,
     ...wrapThermalText(farmerLine),
     SEPARATOR,
     ...printableItemLines,
@@ -412,7 +558,53 @@ const formatFeedReceipt = ({
     ...wrapThermalText('COLLECTED: ' + (String(collectedBy || '').trim() || 'Not captured')),
     'Thank you.',
   ].join('\n');
-  return { sms, printable, smsLength: sms.length };
+
+  const copies = {
+    original: renderFeedText(COPY.ORIGINAL),
+    reprint: renderFeedText(COPY.REPRINT),
+  };
+  const copy = isReprint ? COPY.REPRINT : COPY.ORIGINAL;
+  const printable = isReprint ? copies.reprint : copies.original;
+  const normalizedItems = (items || []).map((item) => {
+    const quantity = Number(item.quantity || 0);
+    const unitPrice = Number(item.unitPrice || 0);
+    const lineTotal = Number(
+      item.lineTotal != null ? item.lineTotal : quantity * unitPrice
+    );
+    return {
+      productName: String(item.productName || item.name || 'Item'),
+      quantity,
+      unit: item.unit != null ? String(item.unit) : '',
+      unitPrice,
+      lineTotal: Number.isFinite(lineTotal) ? lineTotal : 0,
+    };
+  });
+  const document = {
+    schemaVersion: RECEIPT_SCHEMA_VERSION,
+    receiptType: 'feed_purchase',
+    copy,
+    receiptNumber: receiptNumber || null,
+    transactionReference: transactionReference ? String(transactionReference) : null,
+    issuedAt: issuedAt ? new Date(issuedAt).toISOString() : null,
+    cooperativeName: shortName,
+    farmerName: farmerName || '',
+    farmerCode: farmerCode || '',
+    currency: 'KES',
+    items: normalizedItems,
+    total: Number(total || 0),
+    paymentMethod: paymentMethod === 'cash' ? 'cash' : 'balance',
+    walletBalance: paymentMethod === 'cash' ? null : Number(walletBalance || 0),
+    collectedBy: String(collectedBy || '').trim(),
+  };
+
+  return {
+    sms,
+    printable,
+    document,
+    copies,
+    smsLength: sms.length,
+    isReprint: Boolean(isReprint),
+  };
 };
 
 // ─── Deduction receipt ──────────────────────────────────────
@@ -475,6 +667,8 @@ const formatDeductionReceipt = ({
 };
 
 module.exports = {
+  RECEIPT_SCHEMA_VERSION,
+  COPY,
   getCooperativeShortName,
   getCooperativePrefix,
   formatCurrency,
@@ -484,6 +678,7 @@ module.exports = {
   formatSmsDate,
   formatSmsTime,
   formatMilkReceipt,
+  formatMilkBatchReceipt,
   formatFeedReceipt,
   formatDeductionReceipt,
   compactProductName,

@@ -230,6 +230,16 @@ The settlement amount paid is calculated from confirmed payments only, under a c
 6. Commit and return receipt data. Worker processes notification intent after commit.
 7. Correction creates a reversal/adjustment ledger entry and immutable correction audit history; it does not rewrite past ledger movements.
 
+#### Multi-date missed collection batch
+
+- Authenticated administrator workflow: `POST /api/milk/manual/batch`. The existing `POST /api/milk/manual` contract remains unchanged for individual entries.
+- The request contains one cooperative-scoped farmer, one porter, and 1–62 rows of `{ collectionDate, collectionShift, litres }`. Rows must use valid non-future Nairobi business dates, AM/PM shifts, positive quantities to two decimal places, unique date/shift pairs, and a maximum inclusive span of 31 days.
+- Validate the entire request and duplicate keys before writes. Use each row's rate version effective on its collection date. Create an individual completed milk transaction and `MILK_CREDIT` ledger row per date/shift, maintaining sequential running balances within the MongoDB session.
+- Commit all transactions, ledger credits, farmer balance projection, porter totals and the one cumulative `OutboundSms` job in the same MongoDB transaction. Any validation, duplicate, balance-conflict or outbox failure aborts the whole batch.
+- Keep `entryMethod: manual` for the existing schema/query contract. Optional `manualBatchId` and `manualBatchSize` fields group the independent transaction rows without changing Android or POS fields.
+- Queue one idempotent cumulative SMS per batch, only when the farmer has a phone and cooperative SMS is enabled. The message states period, entry count, total litres, total earned and resulting wallet balance. Single-entry SMS behavior is unchanged.
+- Return per-row receipt references and totals plus a canonical `batch_statement` receipt document and original/reprint printable date/shift breakdown. Printing is a client action and does not affect SMS queueing or accounting.
+
 ### 6.2 Feed purchase
 
 1. Validate farmer and products within the cooperative.
@@ -593,3 +603,27 @@ Milk and feed printable text targets a 32-column thermal slip. Milk output conta
 
 ### Transaction safety and tests
 The printable receipt is a read-only projection of committed transaction data. A failed print must not roll back the purchase or cause a re-purchase. A repeated purchase request must not decrement stock, add ledger entries, or queue duplicate SMS. Cover cash and balance methods, multi-line purchases, line-width limits, long product names, legacy records without `collectedBy`, and idempotent replay.
+
+
+## 17. 2026-12 workstreams: durable offline milk, post-commit SMS and feed hardening
+
+### Offline milk transaction contract
+- Backend endpoints: `GET /api/pos/offline-data` and `GET /api/pos/current-rate` are portal/porter-authenticated cooperative-scoped reads for bootstrap only. Writes and sync remain device-authenticated (`POST /api/pos/milk`, `POST /api/sync/batch`, `POST /api/sync/deltas`).
+- Milk transaction audit fields: `clientId`, `collectionDate`, `collectionShift`, `collectionTime`/`collectionDate` alignment, `clientRateSnapshot`, `clientRateVersionId`, and stored server `rate_version_id`. Invalid/mismatched audit metadata is rejected; financial calculations always use the resolved server rate.
+- Backend commits milk transaction, ledger/balance and stock changes atomically. Only after commit does `transactionService` queue the Celcom receipt job using deterministic idempotency key `milk_receipt:<transactionId>`. Sync/delta responses attach `smsQueueStatus` (queued, already queued/not duplicated, unknown, not requested); duplicate submissions return `not_duplicated` without SMS repetition. SMS queue failures are caught after commit and never abort an accepted transaction.
+- Local persistence lives in the Android client (`local_milk_transactions` + `sync_outbox` + cached bootstrap data) with explicit single-flight draining and retained rejected records; server remains source of truth.
+
+### Feed idempotency and period snapshots
+- `services/feedPurchaseService.js` validates `clientIdempotencyKey`, queries cooperative-scoped prior rows on the base key, creates per-line `Transaction` rows with deterministic keys (`base`, `base:<index>:<productId>`), checks authoritative stock via atomic inventory updates, writes balance wallet debit or cash-sale ledger (`FEED_CASH_SALE`, no wallet change), and stores `receiptSnapshot` plus `feedPeriod`.
+- `utils/feedPeriodUtils.js` computes inclusive Nairobi closing-day periods (default 22, range 1-28) with half-open boundaries and day-level period keys; `models/cooperative.js` / `services/cooperativeService.js` validate and audit `feedClosingDay`. Historical transactions keep their snapshotted period.
+- Duplicate purchase replay loads the existing purchase and related lines, returns the stored receipt snapshot (or deterministic fallback for legacy rows) with `reprint: true`, `duplicate: true`, settlement/reference metadata, and performs no stock, ledger, or SMS writes.
+- `utils/receiptFormatter.js` emits both the preserved compact SMS form and the 32-column `printable` aggregate with ORIGINAL/REPRINT copy, receipt number, transaction reference, items, totals, payment method, collector and conditional wallet balance.
+- Controller queues feed receipt SMS only after transaction commit; duplicates/replays never re-queue SMS. Web admin printing uses a browser print window after acceptance; feed printer hardware compatibility is not verified.
+
+## 18. Canonical receipt contract and printing boundary (2026-12)
+
+- `utils/receiptFormatter.js` remains the pure presentation boundary. `formatMilkReceipt`, `formatMilkBatchReceipt` and `formatFeedReceipt` now also return a `document` (`schemaVersion: dairyhub.receipt/v1`) and `copies: { original, reprint }` built from the same authoritative arguments as the preserved `sms` and `printable` strings.
+- Document fields: `receiptType` (`milk_collection`/`feed_purchase`/`batch_statement`), `receiptNumber`, `transactionReference`, `issuedAt` where supplied, cooperative short name, farmer name/code, currency, type-specific milk, batch or feed fields, and the backend-selected base `copy`. Milk document carries litres, cumulative litres, payout, wallet balance, collection date/shift. Batch statement carries the date/shift entries, totals, wallet balance and covered period. Feed document carries items (name, quantity, unit, unitPrice, lineTotal), total, payment method, collected-by and conditional wallet balance. Values are copied from authoritative transaction/snapshot inputs, never recalculated by clients.
+- `copies.original` and `copies.reprint` contain backend-rendered 32-column thermal text with `COPY: ORIGINAL` or `COPY: REPRINT`. `printable` remains the default text for backward compatibility (reprint text for duplicate feed replay). `sms` is unchanged.
+- Controllers return `receipt.document` and `receipt.copies` additively on committed milk/feed responses. Legacy clients can continue using `receipt.printable`.
+- No print job, printer transport or failure is stored as a financial write. Clients own local job queues and diagnostics; printing never causes a transaction retry or reversal.

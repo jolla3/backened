@@ -10,7 +10,8 @@ const logger = require('../utils/logger');
 const { updateFarmerBalance } = require('../utils/ledgerUtils');
 const { formatFeedReceipt } = require('../utils/receiptFormatter');
 const { generateReceiptNum } = require('../utils/receiptNumberGenerator');
-  const { getKenyaDateString } = require('../utils/dateUtils');
+  const { getKenyaDateString, getKenyaHour } = require('../utils/dateUtils');
+const { getFeedPeriodForDate } = require('../utils/feedPeriodUtils');
 
 // ── Helper ──────────────────────────────────────────────
 const getFeedPurchaseFarmer = async (identifier, cooperativeId) => {
@@ -79,15 +80,13 @@ const purchaseFeed = async (data, session) => {
     throw new Error('No products specified');
   }
 
-  // Server-side idempotency key when client does not send one
+  clientIdempotencyKey =
+    typeof clientIdempotencyKey === 'string' ? clientIdempotencyKey.trim() : '';
   if (!clientIdempotencyKey) {
-    const crypto = require('crypto');
-    clientIdempotencyKey = `feed:server:${cooperativeId}:${farmerId}:${Date.now()}:${crypto.randomBytes(8).toString('hex')}`;
-    logger.warn('feed purchase missing clientIdempotencyKey – generated server fallback', {
-      farmerId,
-      cooperativeId,
-      clientIdempotencyKey,
-    });
+    throw new Error('clientIdempotencyKey is required for confirmed feed purchases');
+  }
+  if (clientIdempotencyKey.length > 200) {
+    throw new Error('clientIdempotencyKey must be 200 characters or fewer');
   }
 
   // Request-level idempotency (primary line item key)
@@ -149,30 +148,48 @@ const purchaseFeed = async (data, session) => {
     const cooperativeDoc = await Cooperative.findById(cooperativeId).session(session);
     const collectedByName =
       existing.collectedBy || related.find((transaction) => transaction.collectedBy)?.collectedBy || '';
+    const snapshot =
+      related.map((transaction) => transaction.receiptSnapshot).find(Boolean) ||
+      existing.receiptSnapshot ||
+      null;
+    const snapshotItems = Array.isArray(snapshot?.items) ? snapshot.items : receiptItems;
+    const receiptTotal = snapshot && Number.isFinite(Number(snapshot.total))
+      ? Number(snapshot.total)
+      : totalCost;
+    const snapshotPaymentMethod = snapshot?.paymentMethod || existing.paymentMethod || 'balance';
+    const transactionReference =
+      snapshot?.transactionReference ||
+      (existing.purchaseId ? existing.purchaseId.toString() : String(existing._id || existing.receipt_num));
     const receipt = formatFeedReceipt({
-      cooperativeName: cooperativeDoc?.name,
-      receiptNumber: existing.receipt_num,
-      farmerName: farmerDoc?.name,
-      farmerCode: farmerDoc?.farmer_code || farmerDoc?.code || '',
-      items: receiptItems,
-      total: totalCost,
-      walletBalance: balanceAfter,
-      paymentMethod: existing.paymentMethod || 'balance',
-      collectedBy: collectedByName,
-      issuedAt: existing.timestamp_server || existing.createdAt,
+      cooperativeName: snapshot?.cooperativeName || cooperativeDoc?.name,
+      receiptNumber: snapshot?.receiptNumber || existing.receipt_num,
+      farmerName: snapshot?.farmerName || farmerDoc?.name,
+      farmerCode: snapshot?.farmerCode || farmerDoc?.farmer_code || farmerDoc?.code || '',
+      items: snapshotItems,
+      total: receiptTotal,
+      walletBalance:
+        snapshot && snapshot.walletBalance != null ? snapshot.walletBalance : balanceAfter,
+      paymentMethod: snapshotPaymentMethod,
+      collectedBy: snapshot?.collectedBy || collectedByName,
+      issuedAt: snapshot?.issuedAt || existing.timestamp_server || existing.createdAt,
+      transactionReference,
+      isReprint: true,
     });
 
     return {
       success: true,
       duplicate: true,
+      reprint: true,
       farmerId,
       farmerName: farmerDoc?.name,
       transactions: related,
       purchaseId: existing.purchaseId ? existing.purchaseId.toString() : null,
+      transactionReference,
       receiptNumber: existing.receipt_num,
       collectedBy: collectedByName,
       totalCost,
       paymentMethod: existing.paymentMethod,
+      feedPeriod: existing.feedPeriod || null,
       balanceBefore,
       balanceAfter,
       paymentSummary: {
@@ -205,27 +222,32 @@ const purchaseFeed = async (data, session) => {
   const receiptItems = [];
   const branchId = cooperative._id.toString();
   const purchaseId = new mongoose.Types.ObjectId();
+  const purchaseTimestamp = new Date();
 
   const ALLOW_NEGATIVE_BALANCE =
     cooperative.allowNegativeBalances === true ||
     cooperative.allowFarmerDebt === true ||
     process.env.ALLOW_FARMER_DEBT === 'true';
 
-  const collectionDate = getKenyaDateString();
-  const nairobiHour = Number(
-    new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Africa/Nairobi',
-      hour: 'numeric',
-      hour12: false,
-    }).format(new Date())
-  );
+  const collectionDate = getKenyaDateString(purchaseTimestamp);
+  const nairobiHour = getKenyaHour(purchaseTimestamp);
   const collectionShift = nairobiHour >= 12 ? 'PM' : 'AM';
+  const feedPeriodRaw = getFeedPeriodForDate(purchaseTimestamp, cooperative.feedClosingDay);
+  const feedPeriod = {
+    closingDay: feedPeriodRaw.closingDay,
+    businessDate: feedPeriodRaw.businessDate,
+    periodKey: feedPeriodRaw.periodKey,
+    periodStart: feedPeriodRaw.periodStart,
+    periodEnd: feedPeriodRaw.periodEnd,
+    periodEndExclusive: feedPeriodRaw.periodEndExclusive,
+  };
 
   // ── Generate ONE coded receipt number for the entire purchase ──
   const purchaseReceiptNum = await generateReceiptNum(cooperative.name);
 
   // Process each product – price from inventory only
-  for (const productData of products) {
+  for (let productIndex = 0; productIndex < products.length; productIndex += 1) {
+    const productData = products[productIndex];
     const { productId, quantity, category } = productData;
 
     if (!productId) throw new Error('Product ID is required');
@@ -267,12 +289,12 @@ const purchaseFeed = async (data, session) => {
     const receiptNum = purchaseReceiptNum;
     const serverSeqNum = await transactionService.generateServerSeqNum(branchId);
 
-    const isPrimary = transactions.length === 0;
+    const isPrimary = productIndex === 0;
     const txIdempotencyKey = isPrimary
       ? clientIdempotencyKey
-      : `${clientIdempotencyKey}:${productId}`;
+      : `${clientIdempotencyKey}:${productIndex}:${productId}`;
 
-    const deviceId = `FEED-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const deviceId = `FEED-${purchaseId.toString()}`;
 
     const transactionData = {
       device_id: deviceId,
@@ -294,14 +316,15 @@ const purchaseFeed = async (data, session) => {
       productName: product.name,
       unit: product.unit || 'units',
       product_id: productId,
-      timestamp_server: new Date(),
-      timestamp_local: new Date(),
+      timestamp_server: purchaseTimestamp,
+      timestamp_local: purchaseTimestamp,
       paymentMethod,
       balanceAdjusted: paymentMethod === 'balance',
       createdBy: adminId,
       collectionDate,
       collectionShift,
       purchaseId,
+      feedPeriod,
     };
 
     const [tx] = await Transaction.create([transactionData], { session });
@@ -434,20 +457,9 @@ const purchaseFeed = async (data, session) => {
     });
   }
 
-  // Persist historical balance snapshot on all line items
-  await Transaction.updateMany(
-    { _id: { $in: transactions.map((t) => t._id) } },
-    {
-      $set: {
-        wallet_balance_before: balanceBefore,
-        wallet_balance_after: balanceAfter,
-        purchaseId,
-      },
-    },
-    { session }
-  );
-
-  // Receipt (compact SMS via formatFeedReceipt)
+  // Receipt (compact SMS via formatFeedReceipt). Persist the exact receipt
+  // inputs on the transaction lines so reprints/duplicate replays are stable
+  // after later inventory or cooperative profile edits.
   const receipt = formatFeedReceipt({
     cooperativeName: cooperative.name,
     receiptNumber: purchaseReceiptNum,
@@ -458,8 +470,38 @@ const purchaseFeed = async (data, session) => {
     walletBalance: balanceAfter,
     paymentMethod,
     collectedBy: collectorName,
-    issuedAt: transactions[0]?.timestamp_server || new Date(),
+    issuedAt: purchaseTimestamp,
+    transactionReference: purchaseId.toString(),
+    isReprint: false,
   });
+
+  const receiptSnapshot = {
+    cooperativeName: cooperative.name,
+    receiptNumber: purchaseReceiptNum,
+    farmerName: farmer.name,
+    farmerCode: farmer.farmer_code || farmer.code || '',
+    items: receiptItems,
+    total: totalCost,
+    walletBalance: balanceAfter,
+    paymentMethod,
+    collectedBy: collectorName,
+    issuedAt: purchaseTimestamp.toISOString(),
+    transactionReference: purchaseId.toString(),
+  };
+
+  // Persist historical balance and receipt snapshots on all line items
+  await Transaction.updateMany(
+    { _id: { $in: transactions.map((t) => t._id) } },
+    {
+      $set: {
+        wallet_balance_before: balanceBefore,
+        wallet_balance_after: balanceAfter,
+        purchaseId,
+        receiptSnapshot,
+      },
+    },
+    { session }
+  );
 
   // SMS is intentionally NOT sent here: the caller commits the Mongo session
   // afterwards and calls queuePurchaseSms() only once the commit succeeded.
@@ -494,7 +536,9 @@ const purchaseFeed = async (data, session) => {
   return {
     success: true,
     duplicate: false,
-    farmerId,
+    reprint: false,
+    transactionReference: purchaseId.toString(),
+    feedPeriod,
     farmerName: farmer.name,
     transactions,
     purchaseId: purchaseId.toString(),

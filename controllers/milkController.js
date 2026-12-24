@@ -117,10 +117,53 @@ const addManualMilkEntry = async (req, res) => {
   }
 };
 
+const addManualMilkEntryBatch = async (req, res) => {
+  try {
+    const result = await milkService.addManualMilkEntryBatch({
+      cooperativeId: req.user.cooperativeId,
+      createdBy: req.user.id,
+      farmerId: req.body.farmerId,
+      porterId: req.body.porterId,
+      entries: req.body.entries,
+      zoneId: req.body.zoneId,
+      zone: req.body.zone,
+    });
+    res.status(201).json(result);
+  } catch (error) {
+    if (error.code === 'DUPLICATE_MILK_ENTRY' || error.code === 'FARMER_BALANCE_CONFLICT') {
+      return res.status(error.statusCode || 409).json({
+        success: false,
+        code: error.code,
+        error: error.message,
+        duplicates: error.duplicates || [],
+      });
+    }
+    if (error.message === 'Cooperative not found') {
+      return res.status(404).json({ success: false, error: error.message });
+    }
+    if (error.message.includes('Farmer not found') || error.message.includes('Porter not found')) {
+      return res.status(404).json({ success: false, error: error.message });
+    }
+    if (error.message.includes('required') || error.message.includes('Invalid')
+      || error.message.includes('must be') || error.message.includes('cannot')
+      || error.message.includes('Provide') || error.message.includes('appear only once')
+      || error.message.includes('span more than') || error.message.includes('greater than')
+      || error.message.includes('at least') || error.message.includes('rate is configured')) {
+      return res.status(400).json({ success: false, error: error.message });
+    }
+    logger.error('Manual milk batch failed', {
+      error: error.message,
+      coopId: req.user?.cooperativeId,
+    });
+    return res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+};
+
 module.exports = {
   getDailyTotal,
   getMonthlySummary,
-  addManualMilkEntry
+  addManualMilkEntry,
+  addManualMilkEntryBatch
 };
 const milkCorrectionService = require('../services/milkCorrectionService');
 

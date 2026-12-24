@@ -35,13 +35,14 @@ const queueSMS = async ({
   metadata = {},
   expiresAt = null,
   idempotencyKey = null,
+  session = null,
 }) => {
   if (!to || !message) throw new Error('Phone number and message are required');
   if (!cooperativeId) throw new Error('cooperativeId is required');
 
-  const cooperative = await Cooperative.findById(cooperativeId)
-    .select('smsEnabled name')
-    .lean();
+  let cooperativeQuery = Cooperative.findById(cooperativeId).select('smsEnabled name');
+  if (session) cooperativeQuery = cooperativeQuery.session(session);
+  const cooperative = await cooperativeQuery.lean();
   if (!cooperative) throw new Error('Cooperative not found');
   if (cooperative.smsEnabled !== true) {
     const disabled = new Error('SMS is disabled for this cooperative');
@@ -54,7 +55,9 @@ const queueSMS = async ({
   }
 
   try {
-    const existing = await OutboundSms.findOne({ cooperativeId, idempotencyKey });
+    let existingQuery = OutboundSms.findOne({ cooperativeId, idempotencyKey });
+    if (session) existingQuery = existingQuery.session(session);
+    const existing = await existingQuery;
     if (existing) {
       logger.info('Duplicate SMS prevented', { idempotencyKey, jobId: existing._id });
       return { jobId: existing._id, queued: true, duplicate: true };
@@ -77,7 +80,7 @@ const queueSMS = async ({
       deliveryRoute: 'celcom',
     });
 
-    await job.save();
+    await job.save(session ? { session } : {});
     logger.info('SMS job queued', {
       jobId: job._id,
       phone: maskPhone(normalizedPhone),
@@ -87,7 +90,9 @@ const queueSMS = async ({
     return { jobId: job._id, queued: true, duplicate: false };
   } catch (error) {
     if (error.code === 11000) {
-      const existing = await OutboundSms.findOne({ cooperativeId, idempotencyKey });
+      let duplicateQuery = OutboundSms.findOne({ cooperativeId, idempotencyKey });
+      if (session) duplicateQuery = duplicateQuery.session(session);
+      const existing = await duplicateQuery;
       if (existing) {
         logger.info('Duplicate SMS prevented (race condition)', { idempotencyKey });
         return { jobId: existing._id, queued: true, duplicate: true };

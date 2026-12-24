@@ -108,8 +108,104 @@ describe('Compact 32-column thermal receipt formatting', () => {
       issuedAt: new Date('2026-12-17T08:00:00.000Z'),
     });
 
-    expect(receipt.printable.replace(/\\n/g, ' ')).toContain('Premium Lactating Dairy Cattle Meal');
+    expect(receipt.printable.replace(/\n/g, ' ')).toContain('Premium Lactating Dairy Cattle Meal');
     expect(receipt.printable).toContain('2 bag @1,800=3,600');
     expect(linesOf(receipt.printable).every((line) => line.length <= 32)).toBe(true);
+  });
+});
+
+describe('Canonical receipt contract (dairyhub.receipt/v1)', () => {
+  it('returns authoritative milk document and separate original/reprint copies without changing SMS', () => {
+    const receipt = formatMilkReceipt({
+      cooperativeName: 'Meru Dairy Cooperative',
+      receiptNumber: 'M-009',
+      farmerName: 'Jane Farmer',
+      farmerCode: 'F-100',
+      litres: 12.5,
+      payout: 562.5,
+      walletBalance: 1812.5,
+      cumulativeMilk: 132.5,
+      collectionDate: '2026-12-17',
+      collectionShift: 'AM',
+    });
+    expect(receipt.document.schemaVersion).toBe('dairyhub.receipt/v1');
+    expect(receipt.document.receiptType).toBe('milk_collection');
+    expect(receipt.document.copy).toBe('ORIGINAL');
+    expect(receipt.document.litres).toBe(12.5);
+    expect(receipt.document.payout).toBe(562.5);
+    expect(receipt.document.cumulativeLitres).toBe(132.5);
+    expect(receipt.copies.original).toContain('COPY: ORIGINAL');
+    expect(receipt.copies.reprint).toContain('COPY: REPRINT');
+    expect(receipt.printable).toBe(receipt.copies.original);
+    expect(receipt.sms).toContain('Milk 12.5L Earned KES 563');
+    expect(linesOf(receipt.copies.reprint).every((line) => line.length <= 32)).toBe(true);
+    expect(receipt.copies.reprint).not.toContain('COPY: ORIGINAL');
+  });
+
+  it('returns snapshot-based feed document and copies while preserving legacy printable selection', () => {
+    const original = formatFeedReceipt({
+      cooperativeName: 'Meru Dairy Cooperative',
+      receiptNumber: 'FDR-009',
+      farmerName: 'Jane Farmer',
+      farmerCode: 'F-100',
+      items: [{ productName: 'Dairy Meal', quantity: 2, unit: 'bag', unitPrice: 1800, lineTotal: 3600 }],
+      total: 3600,
+      walletBalance: 6400,
+      paymentMethod: 'balance',
+      collectedBy: 'Peter Receiver',
+      issuedAt: new Date('2026-12-17T08:00:00.000Z'),
+      transactionReference: 'TX-900',
+      isReprint: false,
+    });
+    expect(original.document.receiptType).toBe('feed_purchase');
+    expect(original.document.copy).toBe('ORIGINAL');
+    expect(original.document.transactionReference).toBe('TX-900');
+    expect(original.document.total).toBe(3600);
+    expect(original.document.items[0]).toMatchObject({
+      productName: 'Dairy Meal',
+      quantity: 2,
+      unit: 'bag',
+      unitPrice: 1800,
+      lineTotal: 3600,
+    });
+    expect(original.document.collectedBy).toBe('Peter Receiver');
+    expect(original.copies.original).toContain('COPY: ORIGINAL');
+    expect(original.copies.reprint).toContain('COPY: REPRINT');
+    expect(original.printable).toBe(original.copies.original);
+
+    const reprint = formatFeedReceipt({
+      cooperativeName: 'Meru Dairy Cooperative',
+      receiptNumber: 'FDR-009',
+      farmerName: 'Jane Farmer',
+      farmerCode: 'F-100',
+      items: [{ productName: 'Dairy Meal', quantity: 2, unit: 'bag', unitPrice: 1800, lineTotal: 3600 }],
+      total: 3600,
+      walletBalance: 6400,
+      paymentMethod: 'balance',
+      collectedBy: 'Peter Receiver',
+      issuedAt: new Date('2026-12-17T08:00:00.000Z'),
+      transactionReference: 'TX-900',
+      isReprint: true,
+    });
+    expect(reprint.document.copy).toBe('REPRINT');
+    expect(reprint.printable).toBe(reprint.copies.reprint);
+    expect(reprint.printable).toContain('COPY: REPRINT');
+  });
+
+  it('emits null wallet balance for cash feed document', () => {
+    const receipt = formatFeedReceipt({
+      cooperativeName: 'Meru Dairy Cooperative',
+      receiptNumber: 'FDR-010',
+      farmerName: 'Jane Farmer',
+      farmerCode: 'F-100',
+      items: [{ productName: 'Dairy Meal', quantity: 1, unit: 'bag', unitPrice: 1800, lineTotal: 1800 }],
+      total: 1800,
+      walletBalance: 6400,
+      paymentMethod: 'cash',
+      collectedBy: 'Peter Receiver',
+      issuedAt: new Date('2026-12-17T08:00:00.000Z'),
+    });
+    expect(receipt.document.paymentMethod).toBe('cash');
+    expect(receipt.document.walletBalance).toBeNull();
   });
 });

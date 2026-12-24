@@ -7,6 +7,12 @@ const cooperativeSchema = new mongoose.Schema({
     trim: true
   },
   allowNegativeBalances: { type: Boolean, default: false },
+  feedClosingDay: {
+    type: Number,
+    default: 22,
+    min: 1,
+    max: 28,
+  },
   // Optional per-cooperative SMS capability. New cooperatives opt in; the
   // batch 6 migration enables it for cooperatives that already send SMS.
   smsEnabled: { type: Boolean, default: false },

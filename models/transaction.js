@@ -64,6 +64,18 @@ const transactionSchema = new mongoose.Schema({
   },
   balanceAdjusted: { type: Boolean, default: false },
 
+  // Client-captured audit metadata for offline/POS collections. Financial
+  // calculations always use the authoritative server rate below.
+  clientRateSnapshot: { type: Number },
+  clientRateVersionId: { type: String, trim: true, maxlength: 120 },
+  clientId: { type: String, trim: true, maxlength: 160 },
+
+  // Feed accounting period snapshot captured at sale time in Africa/Nairobi.
+  // Kept on the transaction so later closing-day config changes do not move
+  // historical sales into a different period.
+  feedPeriod: { type: mongoose.Schema.Types.Mixed },
+  receiptSnapshot: { type: mongoose.Schema.Types.Mixed },
+
   // Person who physically received the feed; distinct from the sale operator.
   // Optional on the schema for backwards compatibility with historical rows.
   collectedBy: { type: String, trim: true, maxlength: 120 },
@@ -143,6 +155,10 @@ const transactionSchema = new mongoose.Schema({
     default: 'manual',
     index: true,
   },
+
+  // Groups independent manual milk transactions entered in one missed-collection batch.
+  manualBatchId: { type: String, index: true },
+  manualBatchSize: { type: Number, min: 1, max: 62 },
 
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },

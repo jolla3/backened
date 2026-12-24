@@ -19,6 +19,8 @@ Dairy Hub is a multi-tenant dairy cooperative operations and accounting platform
 
 Version 2 covers cooperative settings, users, farmers, porters, zones, milk collection and corrections, POS and device operations, feed and feed budgets, inventory, farmer ledger/deductions, settlements, payments, dashboards, analytics, order monitoring, operational tasks, reports, exports, SMS/gateway and multi-instance runtime readiness.
 
+Missed collections use `POST /api/milk/manual/batch`: one farmer/porter submission with individual date/shift/litres rows, separate historical-rate transactions and ledger credits, one atomic balance/porter/outbox commit, and one cumulative idempotent SMS. `manualBatchId` and `manualBatchSize` group rows without changing the established `entryMethod` enum or Android POS contract.
+
 ## Broadcast SMS audience
 
 The existing broadcast flow supports **All active farmers** and **Farmers who delivered milk this month**. The latter is resolved server-side from distinct farmers with at least one completed milk transaction in the current `Africa/Nairobi` calendar month. The frontend defaults to milk deliverers but keeps the all-farmers option. The existing queue and delivery behavior remain unchanged.
@@ -78,3 +80,16 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 - Feed `/feed/purchase` returns a compact 32-column printable aggregate: one combined product/quantity/unit/rate/line-total row where possible, with long names wrapped; `receipt.sms` and post-commit Celcom queueing remain unchanged.
 - Milk and feed thermal receipts use concise transaction summaries; cash receipts do not show an unchanged wallet balance.
 - Celcom is a direct backend provider/worker; Android gateway relay is a separate legacy path and must not be removed as part of Celcom delivery.
+
+## 2026-12 addendum: offline milk and feed hardening
+
+- Durable offline POS capture: local SQLite `local_milk_transactions` + `sync_outbox` (atomic insert), retry metadata, stable idempotency keys, single-flight background/foreground/reconnect sync, preserved rejected records; bootstrap reads `GET /api/pos/offline-data` and `GET /api/pos/current-rate` are authenticated and read-only.
+- Milk audit metadata validation: optional explicit collection date/shift must match the timestampped Nairobi business date/shift; server rate stays authoritative. Celcom SMS is queued only post-commit with `milk_receipt:<txId>` idempotency and status returned separately; duplicates do not resend.
+- Feed purchases: required bounded `clientIdempotencyKey`, deterministic per-line keys, server-authoritative stock/price, stored `receiptSnapshot` and `feedPeriod`; replay returns stored receipt as reprint without repeating stock/ledger/SMS. Cash feed sales do not change wallet balance.
+- Feed closing day: cooperative setting `feedClosingDay` (integer 1-28, default 22) evaluated in Africa/Nairobi; transaction period snapshots protect historical settled periods; monthly settlement engine untouched.
+- Feed web UI: stable attempt idempotency key per cart, browser print dialog after authoritative save, ORIGINAL/REPRINT labeling, retry-safe status; physical printer hardware remains unverified.
+
+## Canonical receipt contract (2026-12)
+
+- Backend receipt formatter emits additive `document` (`dairyhub.receipt/v1`) and `copies.original`/`copies.reprint` alongside existing `sms`/`printable`; values are authoritative, never recalculated by clients.
+- Milk and feed committed responses expose the contract; duplicate feed replay keeps reprint semantics. Missed-collection batches expose a `batch_statement` document with entry breakdown, totals and original/reprint copies. Printing remains read-only and client-owned; failures never alter transactions, stock, ledger or SMS.

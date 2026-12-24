@@ -6,8 +6,13 @@ const Cooperative = require('../models/cooperative');
 const Ledger = require('../models/ledger');
 const { updateFarmerBalance } = require('../utils/ledgerUtils');
 const { getActiveRateVersion } = require('../services/transactionService');
-const { isValidDateString } = require('../utils/dateUtils');
+const {
+  isValidDateString,
+  getKenyaDateString,
+  getKenyaShift,
+} = require('../utils/dateUtils');
 const logger = require('../utils/logger');
+const { getFeedPeriodForDate } = require('../utils/feedPeriodUtils');
 
 const ALLOWED_TYPES = ['milk', 'feed'];
 
@@ -98,21 +103,65 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
       continue;
     }
 
-    // ── 4. Determine collection date ──────────────────────
-    let collectionDate = delta.collectionDate;
-    if (!collectionDate) {
-      if (delta.timestamp_local) {
-        const d = new Date(delta.timestamp_local);
-        collectionDate = Number.isNaN(d.getTime())
-          ? null
-          : d.toISOString().split('T')[0];
-      } else {
-        collectionDate = new Date().toISOString().split('T')[0];
+    // ── 4. Determine collection date/shift (Africa/Nairobi) ──
+    const timestampSource = delta.collectionTime || delta.timestamp_local || delta.collection_time;
+    const timestampDate = timestampSource ? new Date(timestampSource) : null;
+    const hasValidTimestamp = timestampDate && !Number.isNaN(timestampDate.getTime());
+
+    const derivedDate = hasValidTimestamp
+      ? getKenyaDateString(timestampDate)
+      : getKenyaDateString();
+    const derivedShift = hasValidTimestamp
+      ? getKenyaShift(timestampDate)
+      : getKenyaShift();
+
+    let collectionDate = delta.collectionDate || delta.collection_date || null;
+    if (collectionDate != null && collectionDate !== '') {
+      collectionDate = String(collectionDate);
+      if (!isValidDateString(collectionDate)) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_collection_date' });
+        continue;
       }
+      if (hasValidTimestamp && collectionDate !== derivedDate) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'collection_date_mismatch' });
+        continue;
+      }
+    } else {
+      collectionDate = derivedDate;
     }
 
-    if (!collectionDate || !isValidDateString(collectionDate)) {
-      conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_collection_date' });
+    let collectionShift = delta.collectionShift || delta.collection_shift || null;
+    if (collectionShift != null && collectionShift !== '') {
+      if (collectionShift !== 'AM' && collectionShift !== 'PM') {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_collection_shift' });
+        continue;
+      }
+      if (hasValidTimestamp && collectionShift !== derivedShift) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'collection_shift_mismatch' });
+        continue;
+      }
+    } else {
+      collectionShift = derivedShift;
+    }
+
+    let clientRateSnapshot = null;
+    const rawRateSnapshot = delta.rate_snapshot ?? delta.rateSnapshot;
+    if (rawRateSnapshot != null && rawRateSnapshot !== '') {
+      const parsedRate = Number(rawRateSnapshot);
+      if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_rate_snapshot' });
+        continue;
+      }
+      clientRateSnapshot = parsedRate;
+    }
+    const rawRateVersionId = delta.rate_version_id ?? delta.rateVersionId ?? null;
+    if (rawRateVersionId != null && String(rawRateVersionId).trim().length > 120) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_rate_version_id' });
+      continue;
+    }
+    const rawClientId = delta.client_id ?? delta.clientId ?? null;
+    if (rawClientId != null && String(rawClientId).trim().length > 160) {
+      conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_client_id' });
       continue;
     }
 
@@ -209,15 +258,41 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
     const paymentMethod = delta.paymentMethod === 'cash' ? 'cash' : 'balance';
     const balanceAdjusted = type === 'feed' && paymentMethod === 'balance' && !!farmerDoc;
 
+    if (type === 'feed' && paymentMethod === 'balance' && farmerDoc && !toBool(cooperative.allowNegativeBalances)) {
+      const currentBalance = Number(farmerDoc.currentBalance || 0);
+      if (parseFloat((currentBalance - amount).toFixed(2)) < 0) {
+        conflicts.push({ idempotency_key: idempotencyKey, reason: 'insufficient_balance' });
+        continue;
+      }
+    }
+
     // ── 8. Create the business record ─────────────────────
+    const purchaseTimestamp = hasValidTimestamp ? timestampDate : new Date();
+    const feedPeriodRaw =
+      type === 'feed'
+        ? getFeedPeriodForDate(purchaseTimestamp, cooperative.feedClosingDay)
+        : null;
+    const feedPeriod = feedPeriodRaw
+      ? {
+          closingDay: feedPeriodRaw.closingDay,
+          businessDate: feedPeriodRaw.businessDate,
+          periodKey: feedPeriodRaw.periodKey,
+          periodStart: feedPeriodRaw.periodStart,
+          periodEnd: feedPeriodRaw.periodEnd,
+          periodEndExclusive: feedPeriodRaw.periodEndExclusive,
+        }
+      : undefined;
+
     const transactionData = {
       receipt_num:
         delta.receipt_num ||
         `SYNC-${String(cooperative._id).slice(-6)}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       status: 'completed',
       server_seq_num: delta.server_seq_num || `SYNC-${cooperative._id}-${Date.now()}`,
-      timestamp_local: new Date(delta.timestamp_local || collectionDate),
-      timestamp_server: new Date(),
+      timestamp_local: hasValidTimestamp
+        ? timestampDate
+        : new Date(delta.timestamp_local || collectionDate),
+      timestamp_server: purchaseTimestamp,
       type,
       litres,
       quantity,
@@ -234,7 +309,18 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
       zoneId: delta.zoneId || null,
       zone: delta.zone || '',
       collectionDate,
-      collectionShift: delta.collectionShift === 'PM' ? 'PM' : 'AM',
+      collectionShift,
+      clientRateSnapshot,
+      clientRateVersionId:
+        rawRateVersionId != null ? String(rawRateVersionId).trim() : undefined,
+      clientId: rawClientId != null ? String(rawClientId).trim() : undefined,
+      productName: type === 'feed' ? productDoc.name : undefined,
+      unit: type === 'feed' ? (productDoc.unit || 'units') : undefined,
+      collectedBy:
+        type === 'feed' && typeof delta.collectedBy === 'string' && delta.collectedBy.trim()
+          ? delta.collectedBy.trim().slice(0, 120)
+          : undefined,
+      feedPeriod,
       createdBy: actorId,
       entryMethod: 'pos',
       idempotency_key: idempotencyKey,
@@ -247,6 +333,32 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
     const [tx] = await Transaction.create([transactionData], { session });
 
     // ── 9. Farmer ledger movement ─────────────────────────
+    if (type === 'feed' && paymentMethod === 'cash' && farmerDoc) {
+      const currentBalance = Number(farmerDoc.currentBalance || 0);
+      await Ledger.create([{
+        cooperativeId: cooperative._id,
+        farmerId: farmerDoc._id,
+        transactionId: tx._id,
+        type: 'FEED_CASH_SALE',
+        amount: amount,
+        runningBalance: currentBalance,
+        description: `Cash feed sale ${tx.receipt_num} (sync)`,
+        reference: tx.receipt_num,
+        createdBy: actorId,
+        metadata: {
+          productId: productDoc._id.toString(),
+          quantity,
+          paymentMethod: 'cash',
+        },
+        timestamp: new Date(),
+      }], { session });
+      await Transaction.updateOne(
+        { _id: tx._id },
+        { $set: { wallet_balance_before: currentBalance, wallet_balance_after: currentBalance } },
+        { session }
+      );
+    }
+
     if (farmerDoc && (type === 'milk' || (type === 'feed' && paymentMethod === 'balance'))) {
       const previousBalance = farmerDoc.currentBalance || 0;
       const signedAmount = type === 'milk' ? amount : -amount;
@@ -319,6 +431,34 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
         // stock movement failed.
         throw new Error(`insufficient_stock_or_invalid_product:${idempotencyKey}`);
       }
+    }
+
+    if (type === 'feed') {
+      const receiptSnapshot = {
+        cooperativeName: cooperative.name,
+        receiptNumber: tx.receipt_num,
+        farmerName: farmerDoc?.name || '',
+        farmerCode: farmerDoc?.farmer_code || farmerDoc?.code || '',
+        items: [{
+          productName: productDoc.name,
+          quantity,
+          unit: productDoc.unit || 'units',
+          category: transactionData.category,
+          unitPrice,
+          lineTotal: amount,
+        }],
+        total: amount,
+        walletBalance: farmerDoc ? Number(farmerDoc.currentBalance || 0) + (paymentMethod === 'balance' ? -amount : 0) : 0,
+        paymentMethod,
+        collectedBy: transactionData.collectedBy || '',
+        issuedAt: purchaseTimestamp.toISOString(),
+        transactionReference: String(tx._id),
+      };
+      await Transaction.updateOne(
+        { _id: tx._id },
+        { $set: { receiptSnapshot } },
+        { session }
+      );
     }
 
     results.push({

@@ -57,6 +57,7 @@ const chain = (value, { lean = false } = {}) => {
   const promise = Promise.resolve(value);
   const obj = {
     select: jest.fn(() => obj),
+    session: jest.fn(() => obj),
     sort: jest.fn(() => obj),
     limit: jest.fn(() => obj),
     then: (resolve, reject) => promise.then(resolve, reject),
@@ -125,6 +126,27 @@ describe('Batch 6 SMS and gateway hardening', () => {
         status: 'queued',
       })
     );
+  });
+
+  it('binds the cooperative, duplicate check and outbox save to an optional transaction session', async () => {
+    const session = { id: 'batch-session' };
+    const cooperativeQuery = chain({ _id: COOP_ID, smsEnabled: true }, { lean: true });
+    const outboundQuery = chain(null, { lean: true });
+    Cooperative.findById.mockReturnValue(cooperativeQuery);
+    OutboundSms.findOne.mockReturnValue(outboundQuery);
+
+    const result = await smsService.queueSMS({
+      to: '0712345678',
+      message: 'Cumulative batch SMS',
+      cooperativeId: COOP_ID,
+      idempotencyKey: 'batch-receipt-1',
+      session,
+    });
+
+    expect(result).toMatchObject({ jobId: 'job-new', queued: true, duplicate: false });
+    expect(cooperativeQuery.session).toHaveBeenCalledWith(session);
+    expect(outboundQuery.session).toHaveBeenCalledWith(session);
+    expect(OutboundSms.mock.instances[0].save).toHaveBeenCalledWith({ session });
   });
 
   it('only retries definitive failures and never provider-unknown jobs', async () => {
