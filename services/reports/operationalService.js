@@ -46,6 +46,30 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
       }
     },
     {
+      // Backdated manual entries belong to the date the milk was collected, not
+      // the date the operator entered them. Legacy rows fall back to server time.
+      $addFields: {
+        reportCollectionDate: {
+          $cond: [
+            {
+              $and: [
+                { $ne: ['$collectionDate', null] },
+                { $ne: ['$collectionDate', ''] },
+              ],
+            },
+            '$collectionDate',
+            {
+              $dateToString: {
+                format: '%Y-%m-%d',
+                date: '$timestamp_server',
+                timezone: 'Africa/Nairobi',
+              },
+            },
+          ],
+        },
+      },
+    },
+    {
       $facet: {
         // ── Milk Overview (includes operational milk value) ──
         milkOverview: [
@@ -154,8 +178,8 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
           {
             $group: {
               _id: {
-                year: { $year: '$timestamp_server' },
-                week: { $week: '$timestamp_server' }
+                year: { $year: { $dateFromString: { dateString: '$reportCollectionDate' } } },
+                week: { $week: { $dateFromString: { dateString: '$reportCollectionDate' } } }
               },
               totalLitres: { $sum: '$litres' },
               transactionCount: { $sum: 1 },
@@ -262,7 +286,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
           { $match: { type: 'milk' } },
           {
             $group: {
-              _id: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } },
+              _id: '$reportCollectionDate',
               litres: { $sum: '$litres' },
               count: { $sum: 1 }
             }
@@ -288,7 +312,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
               transactionCount: { $sum: 1 },
               uniqueFarmers: { $addToSet: '$farmer_id' },
               zones: { $addToSet: '$zone' },
-              days: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } } }
+              days: { $addToSet: '$reportCollectionDate' }
             }
           },
           {
@@ -327,7 +351,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
               _id: '$farmer_id',
               totalLitres: { $sum: '$litres' },
               transactionCount: { $sum: 1 },
-              days: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } } }
+              days: { $addToSet: '$reportCollectionDate' }
             }
           },
           {
@@ -364,7 +388,7 @@ const fetchOperationalData = async (year, month, cooperativeId) => {
               _id: '$farmer_id',
               totalLitres: { $sum: '$litres' },
               transactionCount: { $sum: 1 },
-              days: { $addToSet: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp_server', timezone: 'Africa/Nairobi' } } }
+              days: { $addToSet: '$reportCollectionDate' }
             }
           },
           {

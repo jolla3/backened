@@ -272,6 +272,7 @@ describe('Batch 4 feed, budgets and inventory', () => {
     }));
 
     const docs = Ledger.create.mock.calls[0][0];
+    expect(Ledger.create.mock.calls[0][1]).toEqual({ session, ordered: true });
     expect(docs).toHaveLength(2);
     expect(docs[0]).toMatchObject({ type: 'FEED_DEBIT', amount: -2400, transactionId: 'tx-1' });
     expect(docs[1]).toMatchObject({ type: 'FEED_DEBIT', amount: -500, transactionId: 'tx-2' });
@@ -280,15 +281,22 @@ describe('Batch 4 feed, budgets and inventory', () => {
     expect(result.balanceAfter).toBe(7100);
   });
 
-  it('records cash feed sales without changing the farmer balance', async () => {
-    Inventory.findOne.mockReturnValue(chain(product('64b000000000000000000011', 1200, 10)));
-    Transaction.create.mockImplementation(async ([doc]) => [{ _id: 'tx-1', ...doc }]);
+  it('records multi-product cash feed sales as ordered ledger writes without changing the farmer balance', async () => {
+    Inventory.findOne
+      .mockReturnValueOnce(chain(product('64b000000000000000000011', 1200, 10)))
+      .mockReturnValueOnce(chain(product('64b000000000000000000012', 500, 10)));
+    Transaction.create
+      .mockImplementationOnce(async ([doc]) => [{ _id: 'tx-1', ...doc }])
+      .mockImplementationOnce(async ([doc]) => [{ _id: 'tx-2', ...doc }]);
     Ledger.findOne.mockReturnValue(chain({ runningBalance: 10000 }, { lean: true }));
 
     await feedPurchaseService.purchaseFeed(
       {
         farmerId: farmer._id,
-        products: [{ productId: '64b000000000000000000011', quantity: 2, category: 'Feed' }],
+        products: [
+          { productId: '64b000000000000000000011', quantity: 2, category: 'Feed' },
+          { productId: '64b000000000000000000012', quantity: 1, category: 'Feed' },
+        ],
         adminId: 'admin-1',
         cooperativeId: COOP_ID,
         collectedBy: 'Jane Doe',
@@ -299,11 +307,10 @@ describe('Batch 4 feed, budgets and inventory', () => {
     );
 
     const docs = Ledger.create.mock.calls[0][0];
-    expect(docs[0]).toMatchObject({
-      type: 'FEED_CASH_SALE',
-      amount: 2400,
-      runningBalance: 10000,
-    });
+    expect(Ledger.create.mock.calls[0][1]).toEqual({ session, ordered: true });
+    expect(docs).toHaveLength(2);
+    expect(docs[0]).toMatchObject({ type: 'FEED_CASH_SALE', amount: 2400, runningBalance: 10000 });
+    expect(docs[1]).toMatchObject({ type: 'FEED_CASH_SALE', amount: 500, runningBalance: 10000 });
     expect(updateFarmerBalance).not.toHaveBeenCalled();
   });
 

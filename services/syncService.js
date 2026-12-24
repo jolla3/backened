@@ -13,6 +13,7 @@ const {
 } = require('../utils/dateUtils');
 const logger = require('../utils/logger');
 const { getFeedPeriodForDate } = require('../utils/feedPeriodUtils');
+const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
 
 const ALLOWED_TYPES = ['milk', 'feed'];
 
@@ -82,7 +83,16 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
       continue;
     }
 
-    // ── 2. Idempotency check (cooperative-scoped) ──────────
+    // ── 2. Reject replay of a developer-purged request, then check duplicates.
+    try {
+      await assertNotPurgedIdempotencyKey(cooperative._id, idempotencyKey, session, {
+        deviceId: deltaDevice, deviceSeqNum: delta.device_seq_num,
+      });
+    } catch (error) {
+      if (error.code !== 'PURGED_TRANSACTION_REPLAY') throw error;
+      conflicts.push({ idempotency_key: idempotencyKey, reason: error.code });
+      continue;
+    }
     const existing = await Transaction.findOne({
       idempotency_key: idempotencyKey,
       cooperativeId: cooperative._id,

@@ -1,3 +1,4 @@
+jest.mock('../models/auditLog', () => ({ findOne: jest.fn() }));
 jest.mock('../models/transaction', () => ({
   findOne: jest.fn(),
   find: jest.fn(),
@@ -31,6 +32,7 @@ jest.mock('../services/gatewayService', () => ({
   revokeGatewayForDevice: jest.fn(),
 }));
 
+const AuditLog = require('../models/auditLog');
 const Transaction = require('../models/transaction');
 const Farmer = require('../models/farmer');
 const Porter = require('../models/porter');
@@ -75,6 +77,11 @@ const farmer = {
 describe('Batch 3 POS, devices and offline sync', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    AuditLog.findOne.mockReturnValue({
+      select: jest.fn().mockReturnThis(),
+      session: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockResolvedValue(null),
+    });
     Cooperative.findById.mockReturnValue(cooperativeQuery());
     getActiveRateVersion.mockResolvedValue({ rate: 50, rate_version_id: 'rv-1' });
     Ledger.create.mockResolvedValue([{ _id: 'ledger-1' }]);

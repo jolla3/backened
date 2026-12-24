@@ -250,6 +250,7 @@ const sendMonthlyMilkSummary = async ({
     cooperativeId,
     {
       farmerId,
+      period,
       idempotencyKey,
       metadata: {
         notificationType: 'monthly_summary',

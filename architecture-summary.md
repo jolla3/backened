@@ -1,7 +1,7 @@
 # Dairy Cooperative Platform — Version 2 Architecture Summary
 
 **Backend:** `jolla3/backened`  
-**Source baseline:** `main` at `b30735995d3d6f68eb11ef6d6529474969de097d`  
+**Source baseline:** `main` at `8099cd7b148fab6ede3d029b747e6e6950c5a30f`  
 **Status:** Integrated product and backend architecture plan. This is not a claim that implementation or production verification is complete.
 
 ## Read this first
@@ -39,6 +39,8 @@ The existing broadcast flow supports **All active farmers** and **Farmers who de
 4. Idempotency is cooperative-scoped. Pending, failed and UNKNOWN are not completed, paid or safe to retry.
 5. Use `Africa/Nairobi` business periods, UTC event timestamps and half-open time intervals.
 6. Dashboard, admin POS monitoring, operational monitoring, reports and exports share canonical metrics.
+7. Mongoose 9 schema pre-hooks use synchronous, promise-based or async middleware; do not use callback-style `next` in pre-hooks. Shared ledger actor validation is covered by regression tests.
+8. Mongoose 9 multi-document `Model.create()` calls in a transaction must pass both `session` and `ordered: true`; ledger and adjustment batches must commit or roll back with the enclosing business operation.
 7. Existing Settings, feed-budget persistence, cash-sale records and current product-price behaviour are preserved; trace and repair existing paths rather than inventing replacements.
 8. The Android POS contract is protected. Administrator POS functions remain in scope.
 9. MongoDB is the durable source of truth. Redis is used only for Socket.IO Pub/Sub in this phase.
@@ -93,3 +95,27 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 
 - Backend receipt formatter emits additive `document` (`dairyhub.receipt/v1`) and `copies.original`/`copies.reprint` alongside existing `sms`/`printable`; values are authoritative, never recalculated by clients.
 - Milk and feed committed responses expose the contract; duplicate feed replay keeps reprint semantics. Missed-collection batches expose a `batch_statement` document with entry breakdown, totals and original/reprint copies. Printing remains read-only and client-owned; failures never alter transactions, stock, ledger or SMS.
+
+- Monthly summaries include the selected period in readable SMS copy, format quantities/currency to two decimals, and pass `monthly_summary:{cooperative}:{farmer}:{period}` through to the outbox idempotency key. The notification never changes the entered financial figures.
+
+Android farmer history uses the ID-based `GET /api/pos/farmer/id/:farmerId/history` route with explicit limit/offset/cooperative options. Results include stable transaction/receipt IDs, collection date/shift, status and `pagination.hasMore`; ledger data remains separate.
+Porter shift printing reads `GET /pos/porter/my-shift-summary?date=&shift=` and includes only completed server transactions attributed to the authenticated porter and selected collection date/AM-PM shift.
+
+## Milk-rate reconciliation (developer-only)
+
+The Developer Portal can preview and apply a retroactive credit for completed milk collections in an explicit cooperative/date range against a selected higher milk RateVersion. Apply adds idempotent MANUAL_ADJUSTMENT credits to farmer wallets; it preserves original milk transactions and MILK_CREDIT entries, updates the balance projection atomically, and sends no SMS. Transaction-level adjustment records and a stale-preview hash prevent duplicate or stale application. Positive adjustments flow into the existing settlement calculation in the posting period. Original payouts keep the current two-decimal calculation, so fractional litres can yield fractional KES amounts even when the entered rate is a whole shilling value. No Android client/API change.
+
+## Developer Portal — permanent milk transaction purge
+
+- New platform-only capability; separate from cooperative milk correction and from the farmer-facing correction modal.
+- Exact target is a completed milk transaction selected by transaction ObjectId or exact receipt number. Never search by farmer code.
+- Developer API stays under `routes/developerRoutes.js`, which already applies `developerAuth` to the entire router. Preview is read-only; execution requires a fresh preview fingerprint, reason and exact receipt confirmation.
+- The service validates the target-linked `MILK_CREDIT`/`REVERSAL` movements, the full chronological farmer ledger, farmer projection, porter counters, settlement/payment state, transaction-level milk-rate adjustments, missed-entry batch membership and linked SMS queue state. Only a linked job currently `processing` blocks while its provider request is in flight.
+- Later wallet activity is allowed. The service removes only the target's financial movements, safely reduces any verified shared milk-rate reconciliation credit, and replays surviving wallet movements in `(timestamp, _id)` order while preserving `FEED_CASH_SALE` as a non-wallet reporting event that does not own `Farmer.lastLedgerId`, to recalculate downstream `runningBalance` values. It does not change unrelated transaction or receipt snapshots. A pre-existing chain mismatch, non-replayable ledger or mismatched farmer projection still blocks; purge does not silently repair unrelated accounting drift.
+- Execute in one MongoDB transaction: delete the target transaction and its validated linked movements/adjustment evidence, update or remove the exact shared rate-adjustment ledger credit, rebase affected ledger balances, update the farmer's final balance/last-ledger pointer, decrement porter litres/count, change linked `queued` SMS jobs to `cancelled` in place, and write a mandatory permanent `AuditLog` record. Never delete OutboundSms or SmsUsageLedger rows. Audit failure aborts the purge.
+- Sent/delivered/failed/unknown SMS jobs and all provider-usage/billing records are retained unchanged and do not block purge. Only active `processing` jobs block until resolved; queued jobs are cancelled atomically so the worker (which claims only `queued`) cannot send them after purge. SMS messages, provider response, provider message IDs, usage records and delivery history are never erased. Receipt/device counters are not rewound. Existing correction workflow and Android POS wire contracts remain untouched.
+- Each linked SMS job is marked with `metadata.purgeDisposition`; this prevents failed historical jobs from being re-queued by administrator retry or low-credit recovery after the operational milk transaction is gone.
+- The audit tombstone stores the original request idempotency key and available device ID/sequence pair. POS, offline sync, and manual entry paths reject matching retries, preventing a late replay from recreating the purged transaction.
+
+
+- Porter litres are reversed at three decimal places; monetary ledger reconciliation remains at two decimal places. The purge must not round a recorded volume such as 20.567 L to 20.57 L.

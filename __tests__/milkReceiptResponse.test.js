@@ -1,5 +1,5 @@
 jest.mock('../models/transaction', () => ({}));
-jest.mock('../models/farmer', () => ({ findOne: jest.fn() }));
+jest.mock('../models/farmer', () => ({ findOne: jest.fn(), find: jest.fn() }));
 jest.mock('../models/porter', () => ({}));
 jest.mock('../services/posService', () => ({
   recordMilkTransaction: jest.fn(),
@@ -23,9 +23,17 @@ const COOPERATIVE_ID = '64b000000000000000000001';
 describe('POS milk receipt response contract', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    const farmer = { _id: '64b000000000000000000002', name: 'Jane Farmer', farmer_code: 'F-001' };
     Farmer.findOne.mockReturnValue({
       select: jest.fn().mockReturnValue({
-        lean: jest.fn().mockResolvedValue({ _id: '64b000000000000000000002', name: 'Jane Farmer' }),
+        lean: jest.fn().mockResolvedValue(farmer),
+      }),
+    });
+    Farmer.find.mockReturnValue({
+      select: jest.fn().mockReturnValue({
+        limit: jest.fn().mockReturnValue({
+          lean: jest.fn().mockResolvedValue([farmer]),
+        }),
       }),
     });
   });

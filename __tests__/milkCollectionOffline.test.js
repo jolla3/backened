@@ -24,6 +24,9 @@ jest.mock('../services/cumulativeMilkService', () => ({
 jest.mock('../utils/receiptNumberGenerator', () => ({ generateReceiptNum: jest.fn() }));
 jest.mock('../utils/ledgerUtils', () => ({ updateFarmerBalance: jest.fn() }));
 jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
+jest.mock('../utils/purgedTransactionGuard', () => ({
+  assertNotPurgedIdempotencyKey: jest.fn().mockResolvedValue(undefined),
+}));
 
 const mongoose = require('mongoose');
 const Transaction = require('../models/transaction');

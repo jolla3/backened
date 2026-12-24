@@ -17,6 +17,9 @@ jest.mock('../services/transactionService', () => ({
 }));
 jest.mock('../utils/ledgerUtils', () => ({ updateFarmerBalance: jest.fn() }));
 jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
+jest.mock('../utils/purgedTransactionGuard', () => ({
+  assertNotPurgedIdempotencyKey: jest.fn().mockResolvedValue(undefined),
+}));
 
 const Transaction = require('../models/transaction');
 const Farmer = require('../models/farmer');

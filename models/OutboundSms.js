@@ -100,6 +100,12 @@ const outboundSmsSchema = new mongoose.Schema(
     failedAt: {
       type: Date,
     },
+    cancelledAt: {
+      type: Date,
+    },
+    cancellationReason: {
+      type: String,
+    },
     deliveredAt: {
       type: Date,
     },

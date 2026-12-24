@@ -1,6 +1,9 @@
 jest.mock('../models/cooperative', () => ({
   findById: jest.fn(),
 }));
+jest.mock('../services/cooperativeSmsMigration', () => ({
+  ensureCooperativeSmsDefaults: jest.fn().mockResolvedValue({ alreadyApplied: true }),
+}));
 jest.mock('../models/OutboundSms', () => {
   const OutboundSmsMock = jest.fn(function OutboundSmsMock(doc) {
     Object.assign(this, doc);
@@ -91,6 +94,24 @@ describe('Batch 6 SMS and gateway hardening', () => {
     expect(OutboundSms.findOneAndUpdate).not.toHaveBeenCalled();
   });
 
+  it('allows SMS for legacy cooperatives when the SMS flag is absent', async () => {
+    Cooperative.findById.mockReturnValue(chain({ _id: COOP_ID, name: 'Legacy Coop' }, { lean: true }));
+    OutboundSms.findOne.mockReturnValue(chain(null, { lean: true }));
+
+    const result = await smsService.queueSMS({
+      to: '0712345678',
+      message: 'Hello',
+      cooperativeId: COOP_ID,
+      idempotencyKey: 'legacy-receipt-1',
+    });
+
+    expect(result).toMatchObject({ jobId: 'job-new', queued: true, duplicate: false });
+    expect(OutboundSms.findOne).toHaveBeenCalledWith({
+      cooperativeId: COOP_ID,
+      idempotencyKey: 'legacy-receipt-1',
+    });
+  });
+
   it('refuses to queue SMS for a cooperative with the capability disabled', async () => {
     Cooperative.findById.mockReturnValue(
       chain({ _id: COOP_ID, smsEnabled: false }, { lean: true })
@@ -177,6 +198,38 @@ describe('Batch 6 SMS and gateway hardening', () => {
     });
     expect(update.$set).toMatchObject({ status: 'queued', retryCount: 0 });
     expect(job.status).toBe('queued');
+  });
+
+  it('never retries an SMS retained for a purged milk transaction', async () => {
+    OutboundSms.findOneAndUpdate.mockResolvedValue(null);
+    OutboundSms.findOne.mockReturnValue(chain({
+      _id: 'job-purged', status: 'failed', cooperativeId: COOP_ID,
+      metadata: { purgeDisposition: { transactionId: 'tx-1', disposition: 'retained_historical' } },
+    }, { lean: true }));
+
+    await expect(smsService.retryFailedJob('job-purged', COOP_ID))
+      .rejects.toThrow(/retained as historical evidence/i);
+    const [filter] = OutboundSms.findOneAndUpdate.mock.calls[0];
+    expect(filter['metadata.purgeDisposition']).toEqual({ $exists: false });
+  });
+
+  it('excludes purged historical SMS jobs from automatic low-credit recovery', async () => {
+    OutboundSms.updateMany.mockResolvedValue({ modifiedCount: 0 });
+
+    await smsService.recoverLowCreditJobs();
+
+    const [filter] = OutboundSms.updateMany.mock.calls[0];
+    expect(filter['metadata.purgeDisposition']).toEqual({ $exists: false });
+  });
+
+  it('worker claims queued jobs only, so a cancelled purge-history job cannot be sent', async () => {
+    OutboundSms.findOneAndUpdate.mockResolvedValue(null);
+
+    const jobs = await smsService.claimJobsForWorker(5);
+
+    expect(jobs).toEqual([]);
+    const [filter] = OutboundSms.findOneAndUpdate.mock.calls[0];
+    expect(filter.status).toBe('queued');
   });
 
   it('defers a claimed job without consuming a retry', async () => {
@@ -308,6 +361,6 @@ describe('Batch 6 SMS and gateway hardening', () => {
 
     const ActualCoop = jest.requireActual('../models/cooperative');
     expect(ActualCoop.schema.paths.smsEnabled).toBeDefined();
-    expect(ActualCoop.schema.paths.smsEnabled.defaultValue).toBe(false);
+    expect(ActualCoop.schema.paths.smsEnabled.defaultValue).toBe(true);
   });
 });

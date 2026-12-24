@@ -21,13 +21,13 @@ describe('Compact 32-column thermal receipt formatting', () => {
       'MERU DAIRY',
       'Jane Farmer #F-100',
       'M-001',
-      'Milk 12L Earned KES 540',
-      'Month 120L Wallet KES 1,250',
+      'Milk 12.00L Earned KES 540',
+      'Month 120.00L Wallet KES 1,250',
       '17 Dec AM',
     ].join('\n'));
     expect(receipt.printable).toContain('MILK RECEIPT');
-    expect(receipt.printable).toContain('MILK 12.0 L');
-    expect(receipt.printable).toContain('MONTH 120.0 L');
+    expect(receipt.printable).toContain('MILK 12.00 L');
+    expect(receipt.printable).toContain('MONTH 120.00 L');
     expect(receipt.printable).toContain('EARNED KES 540');
     expect(receipt.printable).toContain('WALLET KES 1,250');
     expect(receipt.printable).not.toMatch(/\n\n/);
@@ -137,7 +137,7 @@ describe('Canonical receipt contract (dairyhub.receipt/v1)', () => {
     expect(receipt.copies.original).toContain('COPY: ORIGINAL');
     expect(receipt.copies.reprint).toContain('COPY: REPRINT');
     expect(receipt.printable).toBe(receipt.copies.original);
-    expect(receipt.sms).toContain('Milk 12.5L Earned KES 563');
+    expect(receipt.sms).toContain('Milk 12.50L Earned KES 563');
     expect(linesOf(receipt.copies.reprint).every((line) => line.length <= 32)).toBe(true);
     expect(receipt.copies.reprint).not.toContain('COPY: ORIGINAL');
   });

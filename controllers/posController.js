@@ -22,6 +22,8 @@ const {
 } = require('../services/posService');
 const { milkTransactionSchema, farmerCodeSchema } = require('../validators/posValidator');
 const logger = require('../utils/logger');
+const { resolvePosFarmer } = require('../services/posFarmerIdentity');
+const { addManualMilkEntryBatch } = require('../services/milkService');
 
 // ── Validation schemas ──────────────────────────────────
 
@@ -75,6 +77,7 @@ const recordMilkTransaction = async (req, res) => {
     if (error) return res.status(400).json({ error: error.details[0].message });
 
     const {
+      farmer_id,
       farmer_code,
       litres,
       porter_id,
@@ -99,13 +102,15 @@ const recordMilkTransaction = async (req, res) => {
       return res.status(403).json({ error: 'Device branch mismatch' });
     }
 
-    const farmer = await Farmer.findOne({
-      farmer_code,
-      cooperativeId: cooperativeId
-    }).select('_id name').lean();
-
-    if (!farmer) {
-      return res.status(404).json({ error: 'Farmer not found in this cooperative' });
+    let farmer;
+    try {
+      farmer = await resolvePosFarmer({ farmerId: farmer_id, farmerCode: farmer_code, cooperativeId });
+    } catch (identityError) {
+      return res.status(identityError.statusCode || 400).json({
+        success: false,
+        code: identityError.code || 'FARMER_IDENTITY_INVALID',
+        error: identityError.message,
+      });
     }
 
     const userId = req.user?.id;
@@ -114,7 +119,7 @@ const recordMilkTransaction = async (req, res) => {
     }
 
     const result = await recordMilkTxService({
-      farmer_code,
+      farmer_code: farmer.farmer_code || farmer_code || '',
       farmer_id: farmer._id,
       litres,
       porter_id,
@@ -156,7 +161,11 @@ const recordMilkTransaction = async (req, res) => {
       },
       receipt: {
         thermalData: result.receipt?.thermalReceipt || null,
-        printable: result.receipt?.printable || null,
+        // The POS printer consumes text; normalize legacy escaped line breaks
+        // so the H10S bridge receives actual lines rather than literal "\n".
+        printable: typeof result.receipt?.printable === 'string'
+          ? result.receipt.printable.replace(/\\n/g, '\n')
+          : null,
         document: result.receipt?.document || null,
         copies: result.receipt?.copies || null,
         qrImage: result.qrImage || null,
@@ -171,6 +180,141 @@ const recordMilkTransaction = async (req, res) => {
     logger.error('Record milk failed', { error: error.message });
     const status = error.statusCode || 400;
     res.status(status).json({ error: error.message });
+  }
+};
+
+// ─── Missed Collection Batch (device-authenticated porter) ──
+const addPorterMissedMilkEntryBatch = async (req, res) => {
+  try {
+    const cooperativeId = getCooperativeId(req);
+    if (!cooperativeId) return res.status(403).json({ success: false, error: 'Cooperative not identified' });
+    if (String(req.user?.role || '').toLowerCase() !== 'porter') {
+      return res.status(403).json({ success: false, error: 'Only the authenticated porter can submit missed collections from the POS' });
+    }
+
+    const device = req.device;
+    if (!device || device.revoked || !device.approved) {
+      return res.status(403).json({ success: false, error: 'Device not authorized' });
+    }
+
+    const farmerIdentity = await resolvePosFarmer({
+      farmerId: req.body.farmerId || req.body.farmer_id,
+      farmerCode: req.body.farmerCode || req.body.farmer_code,
+      cooperativeId,
+    });
+
+    const result = await addManualMilkEntryBatch({
+      cooperativeId,
+      farmerId: farmerIdentity._id,
+      porterId: req.user.id,
+      createdBy: req.user.id,
+      entries: req.body.entries,
+      zoneId: req.body.zoneId || farmerIdentity.zoneId || null,
+      zone: req.body.zone || farmerIdentity.zoneName || farmerIdentity.zone || '',
+      deviceId: device.uuid,
+      branchId: req.branch_id || device.branch_id || null,
+    });
+    return res.status(201).json(result);
+  } catch (error) {
+    if (error.code === 'DUPLICATE_MILK_ENTRY' || error.code === 'FARMER_BALANCE_CONFLICT') {
+      return res.status(error.statusCode || 409).json({ success: false, code: error.code, error: error.message, duplicates: error.duplicates || [] });
+    }
+    if (error.statusCode && error.statusCode < 500) {
+      return res.status(error.statusCode).json({ success: false, code: error.code, error: error.message });
+    }
+    if (error.message.includes('not found') || error.message.includes('inactive')) {
+      return res.status(404).json({ success: false, error: error.message });
+    }
+    if (error.message.includes('required') || error.message.includes('invalid')
+      || error.message.includes('must be') || error.message.includes('cannot')
+      || error.message.includes('Provide') || error.message.includes('appear only once')
+      || error.message.includes('span more than') || error.message.includes('greater than')
+      || error.message.includes('at least') || error.message.includes('rate is configured')) {
+      return res.status(400).json({ success: false, error: error.message });
+    }
+    logger.error('POS missed milk batch failed', { error: error.message, cooperativeId: req.user?.cooperativeId });
+    return res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+};
+
+// ─── Porter AM/PM Shift Summary (completed server records only) ──
+const getMyShiftSummary = async (req, res) => {
+  try {
+    const { error, value } = Joi.object({
+      date: dateSchema.required(),
+      shift: Joi.string().valid('AM', 'PM').required(),
+    }).validate(req.query);
+    if (error) return res.status(400).json({ success: false, error: error.details[0].message });
+
+    const cooperativeId = getCooperativeId(req);
+    const porterId = req.user?.id;
+    const device = req.device;
+    if (!cooperativeId || !porterId) {
+      return res.status(403).json({ success: false, error: 'Porter and cooperative identity are required' });
+    }
+    if (String(req.user?.role || '').toLowerCase() !== 'porter') {
+      return res.status(403).json({ success: false, error: 'Only the authenticated porter can request this shift summary' });
+    }
+    if (!device || device.revoked || !device.approved) {
+      return res.status(403).json({ success: false, error: 'Device not authorized' });
+    }
+
+    const coopObjectId = new mongoose.Types.ObjectId(cooperativeId);
+    const porterObjectId = new mongoose.Types.ObjectId(porterId);
+    const [porter, records] = await Promise.all([
+      Porter.findOne({ _id: porterObjectId, cooperativeId: coopObjectId }).select('name').lean(),
+      Transaction.aggregate([
+        {
+          $match: {
+            type: 'milk', status: 'completed', cooperativeId: coopObjectId,
+            porter_id: porterObjectId, collectionDate: value.date, collectionShift: value.shift,
+          },
+        },
+        { $sort: { timestamp_server: 1, _id: 1 } },
+        {
+          $lookup: {
+            from: 'farmers', localField: 'farmer_id', foreignField: '_id', as: 'farmerInfo',
+          },
+        },
+        { $unwind: { path: '$farmerInfo', preserveNullAndEmptyArrays: true } },
+        {
+          $project: {
+            _id: 1,
+            receiptNum: '$receipt_num',
+            farmerName: { $ifNull: ['$farmerInfo.name', 'Unknown farmer'] },
+            farmerCode: { $ifNull: ['$farmerInfo.farmer_code', ''] },
+            litres: 1, payout: 1, zone: 1, timestamp: '$timestamp_server',
+          },
+        },
+      ]),
+    ]);
+
+    if (!porter) return res.status(404).json({ success: false, error: 'Porter not found in this cooperative' });
+    const totalLitres = records.reduce((sum, row) => sum + (Number(row.litres) || 0), 0);
+    const totalPayout = records.reduce((sum, row) => sum + (Number(row.payout) || 0), 0);
+    const separator = '--------------------------------';
+    const lines = [
+      'DAIRY COOPERATIVE', 'PORTER COLLECTION SUMMARY', separator,
+      `Porter: ${porter.name}`, `Date: ${value.date}`, `Shift: ${value.shift}`,
+      `Farmers/entries: ${records.length}`, separator,
+      ...records.map((row, index) =>
+        `${index + 1}. ${row.farmerName}${row.farmerCode ? ` (${row.farmerCode})` : ''}\n   ${Number(row.litres || 0).toFixed(2)} L  ${row.receiptNum || ''}`
+      ),
+      separator, `Total milk: ${totalLitres.toFixed(2)} L`,
+      `Total payout: KES ${totalPayout.toFixed(2)}`, separator,
+      'Completed server records only.',
+    ];
+
+    return res.json({
+      success: true, date: value.date, shift: value.shift, porterName: porter.name,
+      entryCount: records.length,
+      totalLitres: Math.round((totalLitres + Number.EPSILON) * 100) / 100,
+      totalPayout: Math.round((totalPayout + Number.EPSILON) * 100) / 100,
+      records, printable: records.length ? lines.join('\n') : null,
+    });
+  } catch (error) {
+    logger.error('Porter shift summary failed', { error: error.message });
+    return res.status(500).json({ success: false, error: 'Could not load the porter shift summary' });
   }
 };
 
@@ -245,6 +389,8 @@ const getFarmerHistory = async (req, res) => {
     const { error, value } = Joi.object({
       limit: limitSchema,
       offset: offsetSchema,
+      startDate: dateSchema,
+      endDate: dateSchema,
     }).validate(req.query);
     if (error) return res.status(400).json({ error: error.details[0].message });
 
@@ -257,16 +403,60 @@ const getFarmerHistory = async (req, res) => {
 
     const result = await getFarmerHistoryService(
       farmer_code,
-      finalLimit,
-      value.offset,
-      coopId
+      {
+        limit: finalLimit,
+        offset: value.offset,
+        startDate: value.startDate,
+        endDate: value.endDate,
+        cooperativeId: coopId,
+      }
     );
-    if (result.error) return res.status(404).json({ error: result.error });
+    if (result.error) {
+      const status = result.error.startsWith('Unauthorized:') ? 403 : 404;
+      return res.status(status).json({ success: false, error: result.error });
+    }
 
     res.json({ success: true, ...result });
   } catch (error) {
     logger.error('History failed', { error: error.message });
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ success: false, code: error.code, error: error.message });
+  }
+};
+
+
+// Preferred history endpoint: immutable farmer database ID, scoped to the token cooperative.
+const getFarmerHistoryById = async (req, res) => {
+  try {
+    const { farmerId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(farmerId)) {
+      return res.status(400).json({ success: false, error: 'Invalid farmer ID' });
+    }
+    const { error, value } = Joi.object({
+      limit: limitSchema,
+      offset: offsetSchema,
+      startDate: dateSchema,
+      endDate: dateSchema,
+    }).validate(req.query);
+    if (error) return res.status(400).json({ error: error.details[0].message });
+    const coopId = getCooperativeId(req);
+    if (!coopId) return res.status(400).json({ error: 'Cooperative ID missing from token' });
+    const finalLimit = value.limit === 0 ? 50 : value.limit;
+    const result = await getFarmerHistoryService(farmerId, {
+      limit: finalLimit,
+      offset: value.offset,
+      startDate: value.startDate,
+      endDate: value.endDate,
+      cooperativeId: coopId,
+      byId: true,
+    });
+    if (result.error) {
+      const status = result.error.startsWith('Unauthorized:') ? 403 : 404;
+      return res.status(status).json({ success: false, error: result.error });
+    }
+    res.json({ success: true, ...result });
+  } catch (error) {
+    logger.error('History by farmer ID failed', { error: error.message });
+    res.status(error.statusCode || 500).json({ success: false, code: error.code, error: error.message });
   }
 };
 
@@ -485,11 +675,14 @@ module.exports = {
   getOfflineData,
   getCurrentMilkRate,
   recordMilkTransaction,
+  addPorterMissedMilkEntryBatch,
+  getMyShiftSummary,
   verifyTransaction,
   getPorterPerformance,
   getDailySummary,
   syncOfflineTransactions,
   getFarmerHistory,
+  getFarmerHistoryById,
   getFarmersCollectedByPorter,
   getPerformanceChartData,
   getTopFarmers,

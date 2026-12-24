@@ -16,6 +16,7 @@ const { formatMilkReceipt } = require('../utils/receiptFormatter');
 const { generateReceiptNum } = require('../utils/receiptNumberGenerator'); // ← new
 const Cooperative = require('../models/cooperative');
 const smsService = require('./smsService');
+const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
 
 const {
   parseKenyaDate,
@@ -164,6 +165,9 @@ const recordMilkTransaction = async (data) => {
         : null);
 
     if (requestIdempotencyKey) {
+      await assertNotPurgedIdempotencyKey(cooperativeId, requestIdempotencyKey, session, {
+        deviceId: device_id, deviceSeqNum: device_seq_num,
+      });
       const existing = await Transaction.findOne({
         cooperativeId,
         idempotency_key: requestIdempotencyKey,
@@ -536,6 +540,9 @@ const recordMilkTransaction = async (data) => {
 
     logger.info('Milk transaction complete', {
       transactionId: transaction._id,
+      farmerId: farmer._id,
+      farmerCode: farmer.farmer_code || farmer.code || '',
+      farmerName: farmer.name,
       receiptNum,
       litres: litresNum,
       payout,
@@ -715,27 +722,35 @@ const LEDGER_EVENT_LABELS = {
  *   getFarmerHistory(farmer_code, limit, cooperativeId)
  *   getFarmerHistory(farmer_code, { limit, startDate, endDate, cooperativeId })
  */
-const getFarmerHistory = async (farmer_code, limitOrOptions = 50, cooperativeId) => {
+const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperativeId) => {
   try {
     let limit = 50;
+    let offset = 0;
     let startDate = null;
     let endDate = null;
+    let byId = false;
 
     if (typeof limitOrOptions === 'object' && limitOrOptions !== null) {
       limit = parseInt(limitOrOptions.limit, 10) || 100;
+      offset = Math.max(0, parseInt(limitOrOptions.offset, 10) || 0);
       startDate = limitOrOptions.startDate || null;
       endDate = limitOrOptions.endDate || null;
       cooperativeId = limitOrOptions.cooperativeId || cooperativeId;
+      byId = limitOrOptions.byId === true;
     } else {
       limit = parseInt(limitOrOptions, 10) || 50;
     }
     limit = Math.min(Math.max(limit, 1), 500);
 
-    const farmer = await Farmer.findOne({ farmer_code });
+    if (!cooperativeId) throw new Error('Cooperative ID is required for farmer history');
+    const farmerQuery = byId
+      ? { _id: farmerIdentifier }
+      : { farmer_code: farmerIdentifier };
+    const farmer = await Farmer.findOne(farmerQuery);
     if (!farmer) throw new Error('Farmer not found');
 
     const farmerCoop = farmer.cooperativeId.toString();
-    const providedCoop = cooperativeId ? cooperativeId.toString() : null;
+    const providedCoop = cooperativeId.toString();
     if (farmerCoop !== providedCoop) {
       throw new Error('Unauthorized: Farmer does not belong to your cooperative');
     }
@@ -1055,10 +1070,16 @@ const getFarmerHistory = async (farmer_code, limitOrOptions = 50, cooperativeId)
       farmer_id: farmerId,
       cooperativeId: coopOid,
     };
-    // If date filter: still return txs for same window for debugging; primary remains ledger
+    if (startDate || endDate) {
+      txMatch.collectionDate = {};
+      if (startDate) txMatch.collectionDate.$gte = String(startDate).slice(0, 10);
+      if (endDate) txMatch.collectionDate.$lte = String(endDate).slice(0, 10);
+    }
+    const transactionCount = await Transaction.countDocuments(txMatch);
     const transactions = await Transaction.aggregate([
       { $match: txMatch },
-      { $sort: { timestamp_server: -1 } },
+      { $sort: { collectionDate: -1, timestamp_server: -1 } },
+      { $skip: offset },
       { $limit: limit },
       {
         $lookup: {
@@ -1071,8 +1092,12 @@ const getFarmerHistory = async (farmer_code, limitOrOptions = 50, cooperativeId)
       { $unwind: { path: '$porterInfo', preserveNullAndEmptyArrays: true } },
       {
         $project: {
+          _id: 1,
           receipt: '$receipt_num',
           date: '$timestamp_server',
+          collectionDate: 1,
+          collectionShift: 1,
+          status: 1,
           type: '$type',
           litres: 1,
           quantity: 1,
@@ -1088,12 +1113,20 @@ const getFarmerHistory = async (farmer_code, limitOrOptions = 50, cooperativeId)
     ]);
 
     const cleanTransactions = transactions.map((tx) => ({
+      id: tx._id?.toString(),
       receipt: tx.receipt || '',
+      receiptNum: tx.receipt || '',
       date: tx.date,
+      timestamp: tx.date,
+      recordedAt: tx.date,
+      collectionDate: tx.collectionDate || null,
+      collectionShift: tx.collectionShift || null,
+      status: tx.status || 'completed',
       event: tx.type === 'milk' ? 'Milk Delivery' : 'Feed Purchase',
       litres: tx.litres || 0,
       quantity: tx.quantity || 0,
       amount: tx.type === 'milk' ? tx.payout || 0 : tx.cost || 0,
+      payout: tx.payout || 0,
       paymentMethod: tx.paymentMethod || 'balance',
       zone: tx.zone || '',
       porter: tx.porterName || 'Unknown',
@@ -1138,7 +1171,9 @@ const getFarmerHistory = async (farmer_code, limitOrOptions = 50, cooperativeId)
         lifetimeDeductions,
         netEarnings,
         lifetimeLitres: milkStats.totalLitres,
+        totalLitres: milkStats.totalLitres,
         deliveries: milkStats.count,
+        transactionCount: milkStats.count,
         averageLitresPerDelivery: milkStats.avgLitres || 0,
         firstDelivery: milkStats.firstDelivery,
         lastDelivery: milkStats.lastDelivery,
@@ -1185,11 +1220,17 @@ const getFarmerHistory = async (farmer_code, limitOrOptions = 50, cooperativeId)
       },
       // Primary money history
       ledgerHistory: formattedLedgerHistory,
-      // Secondary operational list (optional)
+      // Secondary operational list used by the Android farmer history screen.
       transactions: cleanTransactions,
+      pagination: {
+        limit,
+        offset,
+        total: transactionCount,
+        hasMore: offset + cleanTransactions.length < transactionCount,
+      },
     };
   } catch (error) {
-    logger.error('FarmerHistory failed', { error: error.message, farmer_code, cooperativeId });
+    logger.error('FarmerHistory failed', { error: error.message, farmerIdentifier, cooperativeId });
     return { error: error.message };
   }
 };

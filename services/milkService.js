@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
 const crypto = require('crypto');
 const Transaction = require('../models/transaction');
 const Cooperative = require('../models/cooperative');
@@ -18,6 +19,7 @@ const {
   isValidDateString
 } = require('../utils/dateUtils');
 const { getCumulativeMilk } = require('./cumulativeMilkService');
+const { ensureCooperativeSmsDefaults } = require('./cooperativeSmsMigration');
 
 
 // ─── Read functions ──────────────────────────────────────────
@@ -166,6 +168,7 @@ const addManualMilkEntry = async ({
       `manual:${cooperativeId}:${farmerId}:${collectionDate}:${collectionShift}`;
 
     // ── 8. Duplicate check ──────────────────────────────────
+    await assertNotPurgedIdempotencyKey(cooperative._id, idempotencyKey, session);
     const existing = await Transaction.findOne({
       idempotency_key: idempotencyKey,
       cooperativeId: cooperative._id,
@@ -371,6 +374,7 @@ const addManualMilkEntry = async ({
  */
 const addManualMilkEntryBatch = async ({
   cooperativeId, farmerId, porterId, entries, zoneId, zone, createdBy,
+  deviceId = null, branchId = null,
 }) => {
   if (!cooperativeId) throw new Error('cooperativeId is required');
   if (!farmerId) throw new Error('farmerId is required');
@@ -413,6 +417,9 @@ const addManualMilkEntryBatch = async ({
     - Date.parse(`${firstDate}T00:00:00.000Z`)) / 86400000;
   if (spanDays > 30) throw new Error('A missed-collection batch cannot span more than 31 calendar days');
 
+  // Run the idempotent SMS defaults migration before opening a transaction.
+  await ensureCooperativeSmsDefaults();
+
   const session = await mongoose.startSession();
   session.startTransaction();
   const batchId = crypto.randomUUID();
@@ -434,6 +441,9 @@ const addManualMilkEntryBatch = async ({
     const idempotencyKeys = normalizedEntries.map((entry) =>
       `manual:${cooperativeId}:${farmerId}:${entry.collectionDate}:${entry.collectionShift}`
     );
+    for (const idempotencyKey of idempotencyKeys) {
+      await assertNotPurgedIdempotencyKey(cooperative._id, idempotencyKey, session);
+    }
     const existing = await Transaction.find({
       cooperativeId: cooperative._id,
       idempotency_key: { $in: idempotencyKeys },
@@ -478,6 +488,8 @@ const addManualMilkEntryBatch = async ({
         payout,
         farmer_id: farmer._id,
         porter_id: porter._id,
+        device_id: deviceId || undefined,
+        branch_id: branchId || undefined,
         rate_version_id: rateInfo.rate_version_id,
         cooperativeId: cooperative._id,
         zoneId: zoneId || farmer.zoneId || null,
@@ -567,7 +579,7 @@ const addManualMilkEntryBatch = async ({
     let smsReason = '';
     if (!farmer.phone) {
       smsReason = 'Farmer has no phone number';
-    } else if (cooperative.smsEnabled !== true) {
+    } else if (cooperative.smsEnabled === false) {
       smsReason = 'SMS is disabled for this cooperative';
     } else {
       const canonicalRows = normalizedEntries

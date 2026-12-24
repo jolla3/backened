@@ -37,10 +37,21 @@ const ledgerSchema = new mongoose.Schema({
     // Retry-safe key for generated movements (settlements, overrides). Older
     // entries simply omit it; uniqueness is scoped per cooperative.
     idempotencyKey: { type: String },
-    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    createdBySource: { type: String, enum: ['USER', 'DEVELOPER'], default: 'USER' },
+    createdByDeveloperId: { type: String, trim: true },
     metadata: { type: mongoose.Schema.Types.Mixed },
     timestamp: { type: Date, default: Date.now, index: true },
 }, { timestamps: true });
+
+// Mongoose 9 pre middleware is synchronous/async; it no longer supplies `next`.
+ledgerSchema.pre('validate', function validateLedgerActor() {
+    if (this.createdBySource === 'DEVELOPER') {
+        if (!this.createdByDeveloperId) this.invalidate('createdByDeveloperId', 'Developer actor is required');
+    } else if (!this.createdBy) {
+        this.invalidate('createdBy', 'User actor is required');
+    }
+});
 
 ledgerSchema.index({ cooperativeId: 1, farmerId: 1, timestamp: -1 });
 ledgerSchema.index({ cooperativeId: 1, timestamp: -1 });

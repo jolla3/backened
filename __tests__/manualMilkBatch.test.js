@@ -6,6 +6,7 @@ jest.mock('../models/transaction', () => ({ find: jest.fn(), create: jest.fn() }
 jest.mock('../models/cooperative', () => ({ findById: jest.fn() }));
 jest.mock('../models/farmer', () => ({ findOne: jest.fn() }));
 jest.mock('../models/porter', () => ({ findOne: jest.fn(), findByIdAndUpdate: jest.fn() }));
+jest.mock('../models/rateVersion', () => ({}));
 jest.mock('../models/ledger', () => ({ create: jest.fn() }));
 jest.mock('../utils/ledgerUtils', () => ({ updateFarmerBalance: jest.fn() }));
 jest.mock('../services/transactionService', () => ({
@@ -16,7 +17,13 @@ jest.mock('../utils/receiptNumberGenerator', () => ({ generateReceiptNum: jest.f
 jest.mock('../utils/receiptFormatter', () => ({ formatMilkBatchReceipt: jest.fn() }));
 jest.mock('../services/smsService', () => ({ queueSMS: jest.fn() }));
 jest.mock('../services/cumulativeMilkService', () => ({ getCumulativeMilk: jest.fn() }));
+jest.mock('../services/cooperativeSmsMigration', () => ({
+  ensureCooperativeSmsDefaults: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
+jest.mock('../utils/purgedTransactionGuard', () => ({
+  assertNotPurgedIdempotencyKey: jest.fn().mockResolvedValue(undefined),
+}));
 
 const mongoose = require('mongoose');
 const Transaction = require('../models/transaction');
@@ -30,6 +37,7 @@ const { generateReceiptNum } = require('../utils/receiptNumberGenerator');
 const receiptFormatter = require('../utils/receiptFormatter');
 const smsService = require('../services/smsService');
 const milkService = require('../services/milkService');
+const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
 
 const cooperative = { _id: 'coop-1', name: 'Example Cooperative', smsEnabled: true };
 const farmer = { _id: 'farmer-1', name: 'Farmer Example', farmer_code: 'F001', phone: '0712345678', currentBalance: 100 };
@@ -91,6 +99,12 @@ describe('addManualMilkEntryBatch', () => {
   it('creates separate historical-rate transactions and ledger credits with one atomic cumulative SMS', async () => {
     const result = await milkService.addManualMilkEntryBatch(validInput);
 
+    expect(assertNotPurgedIdempotencyKey).toHaveBeenNthCalledWith(
+      1, 'coop-1', 'manual:coop-1:farmer-1:2026-12-01:AM', expect.any(Object)
+    );
+    expect(assertNotPurgedIdempotencyKey).toHaveBeenNthCalledWith(
+      2, 'coop-1', 'manual:coop-1:farmer-1:2026-12-02:PM', expect.any(Object)
+    );
     expect(Transaction.create).toHaveBeenCalledTimes(2);
     const transactionRows = Transaction.create.mock.calls.map(([rows]) => rows[0]);
     expect(transactionRows.map((row) => [row.collectionDate, row.collectionShift, row.litres])).toEqual([

@@ -3,8 +3,18 @@ const router = express.Router();
 const developerController = require('../controllers/developerController');
 const accountingController = require('../controllers/accountingController');
 const developerAuth = require('../middlewares/developerAuth');
+const milkRateReconciliationController = require('../controllers/milkRateReconciliationController');
+const milkTransactionPurgeController = require('../controllers/milkTransactionPurgeController');
 
 router.use(developerAuth);
+
+// ─── Platform-only milk rate reconciliation ─────────────────
+router.get('/milk-rate-reconciliations', milkRateReconciliationController.listRuns);
+router.get('/milk-rate-reconciliations/cooperatives/:cooperativeId/rates', milkRateReconciliationController.getRates);
+router.post('/milk-rate-reconciliations/preview', milkRateReconciliationController.preview);
+router.post('/milk-rate-reconciliations/:id/apply', milkRateReconciliationController.apply);
+router.post('/milk-transaction-purges/preview', milkTransactionPurgeController.preview);
+router.post('/milk-transaction-purges/:transactionId/execute', milkTransactionPurgeController.execute);
 
 // ─── Dashboard ─────────────────────────────────────────────
 router.get('/stats', developerController.getDashboardStats);

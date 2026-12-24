@@ -16,6 +16,8 @@ router.get('/current-rate', authMiddleware, posController.getCurrentMilkRate);
 
 // Milk Transaction Recording (Requires Device Auth)
 router.post('/milk', deviceMiddleware, posController.recordMilkTransaction);
+router.post('/milk/manual/batch', deviceMiddleware, posController.addPorterMissedMilkEntryBatch);
+router.get('/porter/my-shift-summary', deviceMiddleware, posController.getMyShiftSummary);
 
 // Transaction Verification (Public - for QR scanning, intentionally limited payload)
 router.get(
@@ -33,7 +35,8 @@ router.get('/summary', authMiddleware, posController.getDailySummary);
 // Sync Offline Transactions (Requires Device Auth)
 router.post('/sync', deviceMiddleware, posController.syncOfflineTransactions);
 
-// Farmer History (device-authenticated)
+// Farmer History (device-authenticated). ID route is preferred; code route is legacy.
+router.get('/farmer/id/:farmerId/history', deviceMiddleware, posController.getFarmerHistoryById);
 router.get('/farmer/:farmer_code/history', deviceMiddleware, posController.getFarmerHistory);
 
 router.get('/porters/:porter_id/farmers', authMiddleware, posController.getFarmersCollectedByPorter);

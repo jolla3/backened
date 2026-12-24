@@ -98,6 +98,10 @@ const formatSmsCurrency = (amount) => {
   }
   return `KES ${formatted}`;
 };
+
+// Keep milk quantities consistent across SMS and printed receipts. Values are
+// stored as JavaScript numbers, so always format at the receipt boundary.
+const formatMilkQuantity = (amount) => Number(amount || 0).toFixed(2);
 // ─── Defensive date helpers (Africa/Nairobi) ────────────────
 
 function isValidDate(d) {
@@ -345,8 +349,8 @@ const formatMilkReceipt = ({
     shortName,
     farmerLine,
     receiptNumber || '',
-    `Milk ${milk}L Earned ${formatSmsCurrency(payout)}`,
-    `Month ${cumulative}L Wallet ${formatSmsCurrency(walletBalance)}`,
+    `Milk ${formatMilkQuantity(milk)}L Earned ${formatSmsCurrency(payout)}`,
+    `Month ${formatMilkQuantity(cumulative)}L Wallet ${formatSmsCurrency(walletBalance)}`,
     when,
   ]
     .filter(Boolean)
@@ -361,8 +365,8 @@ const formatMilkReceipt = ({
       ...wrapThermalText(receiptMeta),
       ...wrapThermalText(farmerLine),
       SEPARATOR,
-      'MILK ' + milk.toFixed(1) + ' L',
-      'MONTH ' + cumulative.toFixed(1) + ' L',
+      'MILK ' + formatMilkQuantity(milk) + ' L',
+      'MONTH ' + formatMilkQuantity(cumulative) + ' L',
       'EARNED KES ' + formatThermalAmount(payout),
       'WALLET KES ' + formatThermalAmount(walletBalance),
       SEPARATOR,

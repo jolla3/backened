@@ -8,6 +8,7 @@ const smsConfig = require('../config/smsConfig');
 const { normalizePhone } = require('../utils/phoneUtils');
 const logger = require('../utils/logger');
 const SMS_PRIORITY = require('../constants/smsPriorities');
+const { ensureCooperativeSmsDefaults } = require('./cooperativeSmsMigration');
 
 const PROCESSING_TIMEOUT_MINUTES = 5;
 
@@ -40,11 +41,13 @@ const queueSMS = async ({
   if (!to || !message) throw new Error('Phone number and message are required');
   if (!cooperativeId) throw new Error('cooperativeId is required');
 
+  await ensureCooperativeSmsDefaults();
+
   let cooperativeQuery = Cooperative.findById(cooperativeId).select('smsEnabled name');
   if (session) cooperativeQuery = cooperativeQuery.session(session);
   const cooperative = await cooperativeQuery.lean();
   if (!cooperative) throw new Error('Cooperative not found');
-  if (cooperative.smsEnabled !== true) {
+  if (cooperative.smsEnabled === false) {
     const disabled = new Error('SMS is disabled for this cooperative');
     disabled.code = 'SMS_DISABLED';
     throw disabled;
@@ -406,6 +409,7 @@ const recoverLowCreditJobs = async () => {
   const result = await OutboundSms.updateMany(
     {
       status: 'failed',
+      'metadata.purgeDisposition': { $exists: false },
       $and: [
         {
           $or: [
@@ -464,6 +468,8 @@ const retryFailedJob = async (jobId, cooperativeId = null) => {
   const filter = {
     _id: jobId,
     status: 'failed',
+    // A retained job linked to a purged transaction is historical evidence, not retryable work.
+    'metadata.purgeDisposition': { $exists: false },
     // Never replay a job that may have reached the provider.
     $or: [
       { providerMessageId: null },
@@ -496,6 +502,9 @@ const retryFailedJob = async (jobId, cooperativeId = null) => {
       ...(cooperativeId ? { cooperativeId } : {}),
     }).lean();
     if (!existing) throw new Error('SMS job not found');
+    if (existing.metadata?.purgeDisposition) {
+      throw new Error('SMS job is retained as historical evidence for a purged milk transaction and cannot be retried');
+    }
     if (existing.status === 'unknown') {
       throw new Error('SMS outcome is unknown; reconcile with the provider instead of retrying');
     }
@@ -616,16 +625,38 @@ const sendMonthlyMilkSummary = async (
   litresDelivered,
   totalPayout,
   totalDeductions,
-  cooperativeId
+  cooperativeId,
+  options = {}
 ) => {
   if (!cooperativeId) throw new Error('cooperativeId required');
-  const netPayout = totalPayout - totalDeductions;
-  const message = `Dear ${farmerName}, Monthly: ${litresDelivered}L, Payout:${totalPayout}, Deduct:${totalDeductions}, Net:${netPayout}`;
+
+  const {
+    farmerId = null,
+    idempotencyKey = null,
+    metadata = {},
+    period = '',
+  } = options || {};
+  const litres = Number(litresDelivered);
+  const payout = Number(totalPayout);
+  const deductions = Number(totalDeductions);
+  const netPayout = payout - deductions;
+
+  const periodMatch = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(period));
+  const periodLabel = periodMatch
+    ? new Intl.DateTimeFormat('en-KE', { month: 'short', year: 'numeric', timeZone: 'UTC' })
+      .format(new Date(Date.UTC(Number(periodMatch[1]), Number(periodMatch[2]) - 1, 1)))
+    : (period || 'monthly');
+
+  const message = `Hello ${farmerName || 'Farmer'}, your ${periodLabel} milk summary: ${litres.toFixed(2)} L delivered. Payout KES ${payout.toFixed(2)}; deductions KES ${deductions.toFixed(2)}; net KES ${netPayout.toFixed(2)}. Thank you.`;
+
   return queueSMS({
     to: farmerPhone,
     message,
     type: 'monthly_summary',
     cooperativeId,
+    farmerId,
+    idempotencyKey,
+    metadata: { ...metadata, period },
     priority: SMS_PRIORITY.MONTHLY_SUMMARY,
   });
 };

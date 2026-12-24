@@ -407,7 +407,7 @@ const purchaseFeed = async (data, session) => {
       };
     });
 
-    const ledgerEntries = await Ledger.create(ledgerDocs, { session });
+    const ledgerEntries = await Ledger.create(ledgerDocs, { session, ordered: true });
     const lastEntry = ledgerEntries[ledgerEntries.length - 1];
 
     await updateFarmerBalance(farmer._id, running, lastEntry._id, session);
@@ -444,7 +444,7 @@ const purchaseFeed = async (data, session) => {
       },
       timestamp: new Date(),
     }));
-    await Ledger.create(cashEntries, { session });
+    await Ledger.create(cashEntries, { session, ordered: true });
 
     balanceBefore = currentRunningBalance;
     balanceAfter = currentRunningBalance;
