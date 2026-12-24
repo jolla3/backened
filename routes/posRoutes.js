@@ -9,6 +9,11 @@ const rateLimit = require('../middlewares/rateLimit');
 // authenticated cooperative; read-only analytics remain available to porters.
 router.get('/search', authMiddleware, posController.searchFarmers);
 
+// Offline bootstrap/current-rate reads are authenticated but independent of
+// device SIM/gateway provisioning. Writes still require device auth below.
+router.get('/offline-data', authMiddleware, posController.getOfflineData);
+router.get('/current-rate', authMiddleware, posController.getCurrentMilkRate);
+
 // Milk Transaction Recording (Requires Device Auth)
 router.post('/milk', deviceMiddleware, posController.recordMilkTransaction);
 router.post('/milk/manual/batch', deviceMiddleware, posController.addPorterMissedMilkEntryBatch);

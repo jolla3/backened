@@ -17,6 +17,8 @@ const {
   getZonePerformance: getZonePerformanceService,
   getPorterRanking: getPorterRankingService,
   searchFarmersService,
+  getOfflineBootstrapService,
+  getCurrentMilkRateService,
 } = require('../services/posService');
 const { milkTransactionSchema, farmerCodeSchema } = require('../validators/posValidator');
 const logger = require('../utils/logger');
@@ -129,6 +131,12 @@ const recordMilkTransaction = async (req, res) => {
       cooperativeId,
       userId,
       clientIdempotencyKey: value.idempotency_key || value.clientIdempotencyKey,
+      clientId: value.client_id || value.clientId,
+      collectionDate: value.collectionDate || value.collection_date,
+      collectionShift: value.collectionShift || value.collection_shift,
+      collectionTime: value.collectionTime || value.collection_time,
+      rateSnapshot: value.rate_snapshot ?? value.rateSnapshot,
+      rateVersionId: value.rate_version_id ?? value.rateVersionId,
     });
 
     res.json({
@@ -139,6 +147,12 @@ const recordMilkTransaction = async (req, res) => {
         serverSeqNum: result.serverSeqNum,
         qrUrl: result.qrUrl,
         status: 'completed',
+        payout: result.payout ?? result.transaction.payout,
+        timestamp_local: result.transaction.timestamp_local,
+        timestamp_server: result.transaction.timestamp_server,
+        collectionDate: result.transaction.collectionDate,
+        collectionShift: result.transaction.collectionShift,
+        rate_version_id: result.transaction.rate_version_id,
       },
       farmer: {
         code: result.farmer_code,
@@ -152,11 +166,15 @@ const recordMilkTransaction = async (req, res) => {
         printable: typeof result.receipt?.printable === 'string'
           ? result.receipt.printable.replace(/\\n/g, '\n')
           : null,
+        document: result.receipt?.document || null,
+        copies: result.receipt?.copies || null,
         qrImage: result.qrImage || null,
         preview: result.receipt?.preview || result.receipt?.sms || null,
         receiptNum: result.receiptNum,
       },
       duplicate: result.duplicate === true,
+      payout: result.payout ?? result.transaction.payout,
+      smsQueueStatus: result.smsQueueStatus || 'unknown',
     });
   } catch (error) {
     logger.error('Record milk failed', { error: error.message });
@@ -618,8 +636,44 @@ const getPorterRanking = async (req, res) => {
 
 // ── Exports ─────────────────────────────────────────────
 
+// ─── 12. Offline bootstrap / current rate (porter-authenticated) ──
+
+const getOfflineData = async (req, res) => {
+  try {
+    const cooperativeId = getCooperativeId(req);
+    if (!cooperativeId) {
+      return res.status(403).json({ error: 'Cooperative not identified' });
+    }
+    const data = await getOfflineBootstrapService(cooperativeId);
+    res.json({ success: true, data });
+  } catch (error) {
+    logger.error('Offline bootstrap failed', { error: error.message });
+    res.status(500).json({ error: error.message });
+  }
+};
+
+const getCurrentMilkRate = async (req, res) => {
+  try {
+    const cooperativeId = getCooperativeId(req);
+    if (!cooperativeId) {
+      return res.status(403).json({ error: 'Cooperative not identified' });
+    }
+    const rate = await getCurrentMilkRateService(cooperativeId, req.query?.date);
+    if (!rate) {
+      return res.status(404).json({ error: 'No active milk rate configured' });
+    }
+    res.json({ success: true, data: rate });
+  } catch (error) {
+    logger.error('Current milk rate failed', { error: error.message });
+    const status = /invalid|required/i.test(error.message) ? 400 : 500;
+    res.status(status).json({ error: error.message });
+  }
+};
+
 module.exports = {
   searchFarmers,
+  getOfflineData,
+  getCurrentMilkRate,
   recordMilkTransaction,
   addPorterMissedMilkEntryBatch,
   getMyShiftSummary,

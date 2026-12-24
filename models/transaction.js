@@ -52,6 +52,9 @@ const transactionSchema = new mongoose.Schema({
     ref: 'Inventory',
     index: true,
   },
+  // Purchase-time snapshots keep printed receipts stable after inventory edits.
+  productName: { type: String, trim: true, maxlength: 160 },
+  unit: { type: String, trim: true, maxlength: 40 },
   category: { type: String, trim: true },
   paymentMethod: {
     type: String,
@@ -60,6 +63,22 @@ const transactionSchema = new mongoose.Schema({
     index: true,
   },
   balanceAdjusted: { type: Boolean, default: false },
+
+  // Client-captured audit metadata for offline/POS collections. Financial
+  // calculations always use the authoritative server rate below.
+  clientRateSnapshot: { type: Number },
+  clientRateVersionId: { type: String, trim: true, maxlength: 120 },
+  clientId: { type: String, trim: true, maxlength: 160 },
+
+  // Feed accounting period snapshot captured at sale time in Africa/Nairobi.
+  // Kept on the transaction so later closing-day config changes do not move
+  // historical sales into a different period.
+  feedPeriod: { type: mongoose.Schema.Types.Mixed },
+  receiptSnapshot: { type: mongoose.Schema.Types.Mixed },
+
+  // Person who physically received the feed; distinct from the sale operator.
+  // Optional on the schema for backwards compatibility with historical rows.
+  collectedBy: { type: String, trim: true, maxlength: 120 },
 
   // Groups multi-product feed purchases
   purchaseId: {

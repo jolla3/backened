@@ -21,7 +21,7 @@ jest.mock('../services/transactionService', () => ({
 }));
 jest.mock('../utils/ledgerUtils', () => ({ updateFarmerBalance: jest.fn() }));
 jest.mock('../utils/receiptFormatter', () => ({
-  formatFeedReceipt: jest.fn(() => ({ sms: 'receipt sms' })),
+  formatFeedReceipt: jest.fn(() => ({ sms: 'receipt sms', printable: 'FEED PURCHASE RECEIPT\nCollected by: Jane Doe' })),
 }));
 jest.mock('../utils/receiptNumberGenerator', () => ({
   generateReceiptNum: jest.fn().mockResolvedValue('RCPT-1'),
@@ -34,6 +34,7 @@ const Cooperative = require('../models/cooperative');
 const Ledger = require('../models/ledger');
 const smsService = require('../services/smsService');
 const { updateFarmerBalance } = require('../utils/ledgerUtils');
+const { formatFeedReceipt } = require('../utils/receiptFormatter');
 
 const feedPurchaseService = require('../services/feedPurchaseService');
 const feedAnalytics = require('../analytics/feedAnalytics');
@@ -89,14 +90,24 @@ describe('Batch 4 feed, budgets and inventory', () => {
   });
 
   it('keeps idempotency scoped to the cooperative and returns duplicates', async () => {
-    Transaction.findOne.mockReturnValue(
-      chain({
-        _id: 'tx-existing',
-        cost: 100,
-        paymentMethod: 'balance',
-        wallet_balance_after: 50,
-      })
-    );
+    const existing = {
+      _id: 'tx-existing',
+      cost: 100,
+      paymentMethod: 'balance',
+      wallet_balance_before: 150,
+      wallet_balance_after: 50,
+      product_id: '64b000000000000000000011',
+      quantity: 1,
+      receipt_num: 'RCPT-OLD',
+      purchaseId: 'purchase-old',
+      collectedBy: 'Jane Doe',
+      timestamp_server: new Date('2026-12-17T08:00:00.000Z'),
+    };
+    Transaction.findOne.mockReturnValue(chain(existing));
+    Transaction.find.mockReturnValue(chain([existing], { lean: true }));
+    Inventory.find.mockReturnValue(chain([
+      product('64b000000000000000000011', 100, 10),
+    ], { lean: true }));
 
     const result = await feedPurchaseService.purchaseFeed(
       {
@@ -104,6 +115,7 @@ describe('Batch 4 feed, budgets and inventory', () => {
         products: [{ productId: '64b000000000000000000011', quantity: 1, category: 'Feed' }],
         adminId: 'admin-1',
         cooperativeId: COOP_ID,
+        collectedBy: 'Jane Doe',
         paymentMethod: 'balance',
         clientIdempotencyKey: 'feed-key-1',
       },
@@ -114,7 +126,70 @@ describe('Batch 4 feed, budgets and inventory', () => {
     expect(filter.cooperativeId).toBe(COOP_ID);
     expect(filter.idempotency_key).toBe('feed-key-1');
     expect(result.duplicate).toBe(true);
+    expect(result.purchaseId).toBe('purchase-old');
+    expect(result.receiptNumber).toBe('RCPT-OLD');
+    expect(result.collectedBy).toBe('Jane Doe');
+    expect(result.receipt.printable).toContain('Collected by: Jane Doe');
     expect(Transaction.create).not.toHaveBeenCalled();
+    expect(Inventory.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(Ledger.create).not.toHaveBeenCalled();
+  });
+
+  it('requires a physical recipient before creating feed transactions', async () => {
+    await expect(
+      feedPurchaseService.purchaseFeed(
+        {
+          farmerId: farmer._id,
+          products: [{ productId: '64b000000000000000000011', quantity: 1, category: 'Feed' }],
+          adminId: 'admin-1',
+          cooperativeId: COOP_ID,
+          collectedBy: '   ',
+          clientIdempotencyKey: 'feed-key-no-recipient',
+        },
+        session
+      )
+    ).rejects.toThrow(/collected by is required/i);
+    expect(Transaction.create).not.toHaveBeenCalled();
+    expect(Inventory.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it('formats a printable feed receipt while preserving the existing SMS text', () => {
+    const actualFormatter = jest.requireActual('../utils/receiptFormatter');
+    const receipt = actualFormatter.formatFeedReceipt({
+      cooperativeName: 'Meru Dairy Cooperative',
+      receiptNumber: 'FDR-001',
+      farmerName: 'Jane Farmer',
+      farmerCode: 'F-100',
+      items: [
+        { productName: 'Dairy Meal', quantity: 2, unit: 'bag', unitPrice: 1800, lineTotal: 3600 },
+        { productName: 'Calf Pellets', quantity: 1, unit: 'bag', unitPrice: 950, lineTotal: 950 },
+      ],
+      total: 4550,
+      walletBalance: 12000,
+      paymentMethod: 'balance',
+      collectedBy: 'Peter Receiver',
+      issuedAt: new Date('2026-12-17T08:00:00.000Z'),
+    });
+
+    expect(receipt.sms).toBe([
+      'MERU DAIRY',
+      'Jane Farmer #F-100',
+      'FDR-001',
+      'Dairy Meal 2 bag @ KES 1,800',
+      'Calf Pellets 1 bag @ KES 950',
+      'Total KES 4,550',
+      'Wallet KES 12,000',
+    ].join('\n'));
+    expect(receipt.printable).toContain('FEED RECEIPT');
+    expect(receipt.printable).toContain('Dairy Meal 2 bag @1,800=3,600');
+    expect(receipt.printable).toContain('Calf Pellets 1 bag @950=950');
+    expect(receipt.printable).toContain('TOTAL KES 4,550');
+    expect(receipt.printable).toContain('PAID: BALANCE');
+    expect(receipt.printable).toContain('WALLET KES 12,000');
+    expect(receipt.printable).toContain('COLLECTED: Peter Receiver');
+    expect(receipt.printable).not.toContain('Unit price:');
+    expect(receipt.printable).not.toContain('Line total:');
+    expect(receipt.printable.split('\n').every((line) => line.length <= 32)).toBe(true);
   });
 
   it('rejects a client category that does not match the product', async () => {
@@ -127,6 +202,7 @@ describe('Batch 4 feed, budgets and inventory', () => {
           products: [{ productId: '64b000000000000000000011', quantity: 1, category: 'Medicine' }],
           adminId: 'admin-1',
           cooperativeId: COOP_ID,
+          collectedBy: 'Jane Doe',
           clientIdempotencyKey: 'feed-key-2',
         },
         session
@@ -146,6 +222,7 @@ describe('Batch 4 feed, budgets and inventory', () => {
         products: [{ productId: '64b000000000000000000011', quantity: 2, category: 'Feed' }],
         adminId: 'admin-1',
         cooperativeId: COOP_ID,
+        collectedBy: 'Jane Doe',
         clientIdempotencyKey: 'feed-key-3',
       },
       session
@@ -178,10 +255,21 @@ describe('Batch 4 feed, budgets and inventory', () => {
         ],
         adminId: 'admin-1',
         cooperativeId: COOP_ID,
+        collectedBy: 'Jane Doe',
         clientIdempotencyKey: 'feed-key-4',
       },
       session
     );
+
+    const transactionLines = Transaction.create.mock.calls.map(([docs]) => docs[0]);
+    expect(transactionLines).toHaveLength(2);
+    expect(transactionLines.every((line) => line.collectedBy === 'Jane Doe')).toBe(true);
+    expect(transactionLines[0]).toMatchObject({ productName: 'Product 64b000000000000000000011', unit: 'bag' });
+    expect(formatFeedReceipt).toHaveBeenCalledWith(expect.objectContaining({
+      collectedBy: 'Jane Doe',
+      paymentMethod: 'balance',
+      items: expect.arrayContaining([expect.objectContaining({ lineTotal: 2400 })]),
+    }));
 
     const docs = Ledger.create.mock.calls[0][0];
     expect(Ledger.create.mock.calls[0][1]).toEqual({ session, ordered: true });
@@ -211,6 +299,7 @@ describe('Batch 4 feed, budgets and inventory', () => {
         ],
         adminId: 'admin-1',
         cooperativeId: COOP_ID,
+        collectedBy: 'Jane Doe',
         paymentMethod: 'cash',
         clientIdempotencyKey: 'feed-key-5',
       },
@@ -237,6 +326,7 @@ describe('Batch 4 feed, budgets and inventory', () => {
         products: [{ productId: '64b000000000000000000011', quantity: 1, category: 'Feed' }],
         adminId: 'admin-1',
         cooperativeId: COOP_ID,
+        collectedBy: 'Jane Doe',
         clientIdempotencyKey: 'feed-key-6',
       },
       session

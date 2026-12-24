@@ -7,6 +7,12 @@ const cooperativeSchema = new mongoose.Schema({
     trim: true
   },
   allowNegativeBalances: { type: Boolean, default: false },
+  feedClosingDay: {
+    type: Number,
+    default: 22,
+    min: 1,
+    max: 28,
+  },
   // SMS receipts are enabled by default for every cooperative. An explicit
   // false remains an administrator-controlled opt-out.
   smsEnabled: { type: Boolean, default: true },

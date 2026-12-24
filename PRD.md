@@ -311,6 +311,53 @@ The detailed source-level findings are recorded in `AUDIT-v2.md`. The target des
 
 A cooperative administrator must be able to inspect the recipients selected for a broadcast without seeing internal database identifiers. The broadcast result identifies each recipient using the farmer name, farmer code when available, and phone number, and reports whether that recipient was queued or failed. Overall `total`, `queued`, and `failed` counts must reconcile with the per-recipient entries. A queued SMS is not proof of provider delivery; the API and interface must not label queue acceptance as sent or delivered. Raw MongoDB ObjectIds must not be included in admin-facing recipient details.
 
+
+## 2026-12 addendum: feed collection attribution and printable receipts
+
+- Feed sales continue to use the existing `/feed/purchase` command, `Transaction` records, shared `purchaseId`, receipt number, inventory decrement, ledger writes, and post-commit SMS queue. Do not introduce a second feed-purchase model or route for printing.
+- Add `collectedBy` as a trimmed, required human-readable name for the person physically receiving the feed on new feed purchases. Preserve it on every transaction line belonging to the same `purchaseId` so the aggregate receipt and historical detail agree. Legacy records may have no value.
+- `collectedBy` is not the sale operator. Keep authenticated `adminId`, `admin_id`, and `createdBy` semantics unchanged; do not infer `collectedBy` from a Porter relationship.
+- Extend the existing feed receipt result with a deterministic, compact 32-column printable representation containing cooperative, receipt number, issue time, farmer, every grouped product line, total, payment method and collected-by name. Keep product name, quantity/unit, unit price and line total together on one row where they fit (for example: `Dairy Meal 2 bag @1,800=3,600`); wrap long product names without dropping transaction details. Keep the existing `receipt.sms` field byte-for-byte backward-compatible.
+- An idempotent replay of an already-committed purchase must return/reconstruct the original receipt document and `purchaseId`, without another stock decrement, ledger movement, or SMS enqueue.
+- Printing is a client-side effect after commit; it must never be part of the financial transaction or a reason to repeat the purchase.
+- Preserve direct Celcom SMS delivery. The Android-hosted gateway is a separate legacy relay and is not required for Celcom queue delivery; do not remove the Celcom provider, Celcom worker, SMS outbox, or broadcast notifications.
+
+### Compact receipt acceptance
+- Milk and feed printable receipts target 32 characters per line and avoid redundant labels, blank lines and repeated item-detail rows.
+- A normal feed product is printed on one row with its name, quantity/unit, unit price and line total; long names wrap without losing detail.
+- Cash receipts do not imply a wallet change; balance-funded receipts show the resulting wallet balance.
+- Tests prove `collectedBy` persists across all lines in a multi-product purchase and is distinct from `createdBy`.
+- Printable output contains every line in the shared purchase and reconciles line totals to the completed purchase total.
+- Duplicate/idempotent requests return the same receipt identity without changing stock, balances, ledger rows or SMS queue count.
+- Existing `receipt.sms`, Celcom delivery route, and post-commit queue behavior remain unchanged.
+
+
+## 2026-12 addendum: offline milk acceptance, SMS ownership and feed accounting hardening
+
+### Offline milk collection and sync
+- Support ordinary milk collection recorded while the Android POS is offline: the terminal persists the milk transaction and its sync outbox row atomically in local SQLite before reporting local save success. Missed/backdated milk collection entry is not supported offline.
+- Preserve client id, captured collection time, Nairobi business date/shift, rate snapshot/version id, farmer identity, litres, actor/device identity, local status, retry metadata, server reference and notification status as separate fields.
+- Local transaction lifecycle distinguishes `PENDING`, `SYNCING`, `SYNCED`, `REJECTED` and `RETRY_REQUIRED`. Transport timeouts and ambiguous responses never become rejection; rejected records are retained with their error and never auto-retried as new transactions.
+- The client synchronizes on reconnect, app reopen, foreground return and startup through a single-flight drain using stable cooperative-scoped idempotency keys and bounded exponential backoff.
+- Authenticated porters can fetch the cooperative's offline bootstrap snapshot (active farmers, zones, current milk rate) and current milk rate from dedicated read routes. Cached values are presentation/bootstrap aids only; backend rate, stock, ledger, balance, tenant ownership and device authorization remain authoritative.
+- `POST /pos/milk` and offline sync reconcile writes atomically. Explicit `collectionDate`/`collectionShift` metadata is audit input and must agree with the captured Nairobi collection timestamp; invalid or mismatched metadata is rejected. The server rate for that collection date remains authoritative.
+- Duplicate idempotency submissions return the originally accepted receipt and status without repeating ledger, stock or SMS effects.
+- Celcom receipt SMS is queued by the backend only after the milk transaction commits. The POS never sends SMS directly, does not require SMS provisioning to collect milk, and does not repeat SMS on duplicate/retry synchronization. Post-commit SMS queue failure is reported as unknown/not queued and never reverses an accepted collection. Existing device authentication, approval and revocation remain enforced on write/sync routes.
+
+### Feed purchases, receipts and closing day
+- Feed purchases require a trimmed, bounded (<=200 character) client idempotency key. Multi-line purchases derive deterministic per-line keys from that key, line index and product id so retries and replays remain idempotent.
+- Cooperative settings expose `feedClosingDay` (integer 1-28, default 22), computed with `Africa/Nairobi` business dates. Each feed transaction snapshots its inclusive feed period (start, closing end, exclusive end and period key); changing the setting later does not reclassify historical sales or settled periods. The monthly settlement engine is unchanged.
+- A committed feed purchase stores a receipt snapshot including cooperative, receipt number, farmer identity, issue timestamp, items, quantities/units, unit prices, line totals, total, payment method, collected-by recipient, transaction reference and resulting wallet balance where relevant. `/pos`-style duplicate replays return the stored receipt as `REPRINT` without repeating stock decrement, ledger entries or SMS.
+- Cash feed sales record the existing cash-sale ledger flow without changing the farmer wallet balance; balance-funded sales debit the wallet. Insufficient balance is rejected.
+- Printing is a read-only client effect performed only after backend acceptance. The web admin feed-purchase screen opens a browser print dialog for the printable receipt and labels reprints; print failure or reprint never repeats or reverses the saved purchase. Physical feed printer hardware/driver/host access remains unverified, so no device-specific SDK or transport is claimed.
+
+## 2026-12 addendum: canonical receipt contract
+
+- Committed milk collection and feed purchase responses must expose one additive canonical `dairyhub.receipt/v1` document alongside the existing `receipt.sms` and `receipt.printable` fields. The document is built from the same committed/authoritative values already used for receipt formatting; it must not trigger a second financial calculation.
+- The contract identifies receipt type (`milk_collection`, `feed_purchase` or `batch_statement`), receipt number, transaction/purchase reference, issue metadata, cooperative and farmer identity, authoritative financial fields/items, payment/collection context, and original/reprint copy variants.
+- Both `ORIGINAL` and `REPRINT` rendered text variants come from the backend receipt boundary so clients do not rewrite financial text or invent reprint labels. Existing printable/SMS output and idempotent replay semantics remain backward compatible.
+- Printing is a client-side, read-only delivery concern. Job IDs, queue serialization, transport failures, uncertain delivery and diagnostics do not alter financial transactions, stock, ledger, balances or SMS status. Clients must not claim physical printing from byte submission alone.
+
 ### 4.3.1 Platform-developer milk-rate reconciliation
 
 A platform developer can reconcile a cooperative's completed milk collections when a rate increase is made effective after the affected collection dates. This capability exists only in the Developer Portal and uses the developer API-key boundary; it is not a cooperative-staff workflow.

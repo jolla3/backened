@@ -557,9 +557,11 @@ const addManualMilkEntryBatch = async ({
       },
     }, { session });
 
+    const batchReference = batchId.slice(0, 8).toUpperCase();
     const batchReceipt = receiptFormatter.formatMilkBatchReceipt({
       cooperativeName: cooperative.name,
-      receiptNumber: batchId.slice(0, 8).toUpperCase(),
+      receiptNumber: batchReference,
+      transactionReference: batchId,
       farmerName: farmer.name,
       farmerCode: farmer.farmer_code || farmer.code || 'N/A',
       entries: createdEntries,
@@ -568,6 +570,8 @@ const addManualMilkEntryBatch = async ({
       walletBalance: runningBalance,
       startDate: firstDate,
       endDate: lastDate,
+      issuedAt: new Date(),
+      isReprint: false,
     });
 
     let smsQueued = false;
@@ -592,7 +596,7 @@ const addManualMilkEntryBatch = async ({
         idempotencyKey: smsIdempotencyKey,
         session,
         metadata: {
-          receiptNumber: batchId.slice(0, 8).toUpperCase(),
+          receiptNumber: batchReference,
           missedCollectionBatchId: batchId,
           entryMethod: 'manual',
           startDate: firstDate,
@@ -614,6 +618,8 @@ const addManualMilkEntryBatch = async ({
     return {
       success: true,
       batchId,
+      batchNumber: batchReference,
+      receiptNumber: batchReference,
       farmerName: farmer.name,
       porterName: porter.name,
       entries: createdEntries,
@@ -625,7 +631,7 @@ const addManualMilkEntryBatch = async ({
       smsQueued,
       smsJobId,
       smsReason,
-      receipt: { printable: batchReceipt.printable },
+      receipt: batchReceipt,
     };
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();

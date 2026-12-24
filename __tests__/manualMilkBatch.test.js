@@ -1,4 +1,7 @@
-jest.mock('mongoose', () => ({ startSession: jest.fn() }));
+jest.mock('mongoose', () => ({
+  ...jest.requireActual('mongoose'),
+  startSession: jest.fn(),
+}));
 jest.mock('../models/transaction', () => ({ find: jest.fn(), create: jest.fn() }));
 jest.mock('../models/cooperative', () => ({ findById: jest.fn() }));
 jest.mock('../models/farmer', () => ({ findOne: jest.fn() }));
@@ -67,6 +70,7 @@ const validInput = {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  cooperative.smsEnabled = true;
   const session = makeSession();
   mongoose.startSession.mockResolvedValue(session);
   Cooperative.findById.mockReturnValue({ session: jest.fn().mockResolvedValue(cooperative) });
@@ -82,7 +86,12 @@ beforeEach(() => {
     .mockResolvedValueOnce({ rate: 45, rate_version_id: 'rate-2' });
   generateReceiptNum.mockImplementation(async () => `RCPT-${generateReceiptNum.mock.calls.length}`);
   generateServerSeqNum.mockImplementation(async () => `SEQ-${generateServerSeqNum.mock.calls.length}`);
-  receiptFormatter.formatMilkBatchReceipt.mockReturnValue({ sms: 'one cumulative SMS', printable: 'printable statement' });
+  receiptFormatter.formatMilkBatchReceipt.mockReturnValue({
+    sms: 'one cumulative SMS',
+    printable: 'printable statement',
+    document: { receiptType: 'batch_statement', transactionReference: 'batch-ref' },
+    copies: { original: 'printable statement', reprint: 'reprint statement' },
+  });
   smsService.queueSMS.mockResolvedValue({ queued: true, jobId: 'sms-1' });
 });
 
@@ -123,15 +132,34 @@ describe('addManualMilkEntryBatch', () => {
     }));
     expect(result).toMatchObject({
       success: true,
+      batchNumber: result.batchId.slice(0, 8).toUpperCase(),
+      receiptNumber: result.batchId.slice(0, 8).toUpperCase(),
       entryCount: 2,
       totalLitres: 39.25,
       totalPayout: 1663.75,
       previousBalance: 100,
       newBalance: 1763.75,
       smsQueued: true,
-      receipt: { printable: 'printable statement' },
+      receipt: {
+        printable: 'printable statement',
+        document: { receiptType: 'batch_statement', transactionReference: 'batch-ref' },
+        copies: { original: 'printable statement', reprint: 'reprint statement' },
+      },
     });
-    expect(mongoose.startSession.mock.results[0].value).toBeDefined();
+    const session = await mongoose.startSession.mock.results[0].value;
+    expect(session.commitTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips SMS without failing the batch when cooperative SMS is disabled', async () => {
+    cooperative.smsEnabled = false;
+
+    const result = await milkService.addManualMilkEntryBatch(validInput);
+
+    expect(smsService.queueSMS).not.toHaveBeenCalled();
+    expect(result.smsQueued).toBe(false);
+    expect(result.smsReason).toBe('SMS is disabled for this cooperative');
+    const session = await mongoose.startSession.mock.results[0].value;
+    expect(session.commitTransaction).toHaveBeenCalledTimes(1);
   });
 
   it('rejects duplicate date/shift rows before opening a database transaction', async () => {
@@ -180,5 +208,81 @@ describe('addManualMilkEntryBatch', () => {
     expect(session.abortTransaction).toHaveBeenCalledTimes(1);
     expect(session.commitTransaction).not.toHaveBeenCalled();
     expect(smsService.queueSMS).not.toHaveBeenCalled();
+  });
+
+  it('aborts all writes when the farmer balance changed concurrently', async () => {
+    updateFarmerBalance
+      .mockResolvedValueOnce({ _id: farmer._id })
+      .mockResolvedValueOnce(null);
+
+    await expect(milkService.addManualMilkEntryBatch(validInput)).rejects.toMatchObject({
+      code: 'FARMER_BALANCE_CONFLICT',
+      statusCode: 409,
+    });
+
+    const session = await mongoose.startSession.mock.results[0].value;
+    expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+    expect(session.commitTransaction).not.toHaveBeenCalled();
+    expect(smsService.queueSMS).not.toHaveBeenCalled();
+  });
+
+  it('aborts the whole batch when the cumulative SMS outbox write fails', async () => {
+    smsService.queueSMS.mockRejectedValueOnce(new Error('Outbox unavailable'));
+
+    await expect(milkService.addManualMilkEntryBatch(validInput)).rejects.toThrow('Outbox unavailable');
+
+    const session = await mongoose.startSession.mock.results[0].value;
+    expect(Transaction.create).toHaveBeenCalledTimes(2);
+    expect(Ledger.create).toHaveBeenCalledTimes(2);
+    expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+    expect(session.commitTransaction).not.toHaveBeenCalled();
+    expect(session.endSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('commits without SMS when the farmer has no phone number', async () => {
+    Farmer.findOne.mockReturnValue({
+      session: jest.fn().mockResolvedValue({ ...farmer, phone: '' }),
+    });
+
+    const result = await milkService.addManualMilkEntryBatch(validInput);
+
+    expect(smsService.queueSMS).not.toHaveBeenCalled();
+    expect(result.smsQueued).toBe(false);
+    expect(result.smsReason).toBe('Farmer has no phone number');
+    const session = await mongoose.startSession.mock.results[0].value;
+    expect(session.commitTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects malformed rows and spans longer than 31 days before opening a transaction', async () => {
+    await expect(milkService.addManualMilkEntryBatch({
+      ...validInput,
+      entries: [],
+    })).rejects.toThrow('Provide between 1 and 62 daily collection entries');
+
+    await expect(milkService.addManualMilkEntryBatch({
+      ...validInput,
+      entries: [{ collectionDate: '2999-01-01', collectionShift: 'AM', litres: 10 }],
+    })).rejects.toThrow('cannot be in the future');
+
+    await expect(milkService.addManualMilkEntryBatch({
+      ...validInput,
+      entries: [{ collectionDate: '2026-12-01', collectionShift: 'NOON', litres: 10 }],
+    })).rejects.toThrow('must be AM or PM');
+
+    await expect(milkService.addManualMilkEntryBatch({
+      ...validInput,
+      entries: [{ collectionDate: '2026-12-01', collectionShift: 'AM', litres: 0 }],
+    })).rejects.toThrow('must be greater than zero');
+
+    await expect(milkService.addManualMilkEntryBatch({
+      ...validInput,
+      entries: [
+        { collectionDate: '2026-01-01', collectionShift: 'AM', litres: 10 },
+        { collectionDate: '2026-02-02', collectionShift: 'AM', litres: 10 },
+      ],
+    })).rejects.toThrow('cannot span more than 31 calendar days');
+
+    expect(mongoose.startSession).not.toHaveBeenCalled();
+    expect(Transaction.create).not.toHaveBeenCalled();
   });
 });

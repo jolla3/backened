@@ -76,6 +76,26 @@ Farmer imports never write balances, ledger entries, milk transactions, settleme
 
 - Broadcast details are readable recipient records: farmer name, optional farmer code, phone and per-recipient queue status. Do not return or render MongoDB ObjectIds in admin-facing recipient details.
 - `queued` means accepted into the SMS queue, not delivered to the handset. Keep total, queued and failed counts aligned with per-recipient statuses.
+
+
+- Feed purchase receipts: reuse `Transaction.purchaseId` and `receipt_num`; `collectedBy` identifies the physical recipient and stays separate from the authenticated sale operator.
+- Feed `/feed/purchase` returns a compact 32-column printable aggregate: one combined product/quantity/unit/rate/line-total row where possible, with long names wrapped; `receipt.sms` and post-commit Celcom queueing remain unchanged.
+- Milk and feed thermal receipts use concise transaction summaries; cash receipts do not show an unchanged wallet balance.
+- Celcom is a direct backend provider/worker; Android gateway relay is a separate legacy path and must not be removed as part of Celcom delivery.
+
+## 2026-12 addendum: offline milk and feed hardening
+
+- Durable offline POS capture: local SQLite `local_milk_transactions` + `sync_outbox` (atomic insert), retry metadata, stable idempotency keys, single-flight background/foreground/reconnect sync, preserved rejected records; bootstrap reads `GET /api/pos/offline-data` and `GET /api/pos/current-rate` are authenticated and read-only.
+- Milk audit metadata validation: optional explicit collection date/shift must match the timestampped Nairobi business date/shift; server rate stays authoritative. Celcom SMS is queued only post-commit with `milk_receipt:<txId>` idempotency and status returned separately; duplicates do not resend.
+- Feed purchases: required bounded `clientIdempotencyKey`, deterministic per-line keys, server-authoritative stock/price, stored `receiptSnapshot` and `feedPeriod`; replay returns stored receipt as reprint without repeating stock/ledger/SMS. Cash feed sales do not change wallet balance.
+- Feed closing day: cooperative setting `feedClosingDay` (integer 1-28, default 22) evaluated in Africa/Nairobi; transaction period snapshots protect historical settled periods; monthly settlement engine untouched.
+- Feed web UI: stable attempt idempotency key per cart, browser print dialog after authoritative save, ORIGINAL/REPRINT labeling, retry-safe status; physical printer hardware remains unverified.
+
+## Canonical receipt contract (2026-12)
+
+- Backend receipt formatter emits additive `document` (`dairyhub.receipt/v1`) and `copies.original`/`copies.reprint` alongside existing `sms`/`printable`; values are authoritative, never recalculated by clients.
+- Milk and feed committed responses expose the contract; duplicate feed replay keeps reprint semantics. Missed-collection batches expose a `batch_statement` document with entry breakdown, totals and original/reprint copies. Printing remains read-only and client-owned; failures never alter transactions, stock, ledger or SMS.
+
 - Monthly summaries include the selected period in readable SMS copy, format quantities/currency to two decimals, and pass `monthly_summary:{cooperative}:{farmer}:{period}` through to the outbox idempotency key. The notification never changes the entered financial figures.
 
 Android farmer history uses the ID-based `GET /api/pos/farmer/id/:farmerId/history` route with explicit limit/offset/cooperative options. Results include stable transaction/receipt IDs, collection date/shift, status and `pagination.hasMore`; ledger data remains separate.

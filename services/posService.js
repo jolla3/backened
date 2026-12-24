@@ -4,7 +4,9 @@ const Transaction = require('../models/transaction');
 const Farmer = require('../models/farmer');
 const Porter = require('../models/porter');
 const Ledger = require('../models/ledger');
+const Zone = require('../models/zone');
 const logger = require('../utils/logger');
+const { getKenyaDateString, isValidDateString } = require('../utils/dateUtils');
 const { resolvePosFarmer } = require('./posFarmerIdentity');
 
 // ── HMAC helper ──────────────────────────────────────────
@@ -787,8 +789,73 @@ const searchFarmersService = async (query, cooperativeId) => {
   }));
 };
 
+// ─── Offline bootstrap / current milk rate ────────────
+const getCurrentMilkRateService = async (cooperativeId, date) => {
+  const effectiveDate = date ? String(date).trim() : getKenyaDateString();
+  if (!isValidDateString(effectiveDate)) {
+    throw new Error('Invalid effective date. Expected YYYY-MM-DD with a real date.');
+  }
+  try {
+    const info = await TransactionService.getActiveRateVersion(
+      cooperativeId,
+      'milk',
+      effectiveDate
+    );
+    if (!info || !info.rate) return null;
+    return {
+      rate: info.rate,
+      rate_version_id: info.rate_version_id,
+      effective_date: info.effective_date,
+      requested_date: effectiveDate,
+    };
+  } catch (err) {
+    if (/No active milk rate/i.test(err.message || '')) return null;
+    throw err;
+  }
+};
+
+const getOfflineBootstrapService = async (cooperativeId) => {
+  if (!cooperativeId) throw new Error('cooperativeId is required');
+
+  const [farmers, zones, milkRate] = await Promise.all([
+    Farmer.find({ cooperativeId, isActive: true })
+      .select('_id farmer_code name phone location branch_id zoneId currentBalance')
+      .sort({ name: 1 })
+      .limit(5000)
+      .lean(),
+    Zone.find({ cooperativeId, isActive: true })
+      .select('_id name code description isActive')
+      .sort({ name: 1 })
+      .lean(),
+    getCurrentMilkRateService(cooperativeId).catch(() => null),
+  ]);
+
+  return {
+    generatedAt: new Date().toISOString(),
+    farmers: (farmers || []).map((f) => ({
+      id: String(f._id),
+      code: f.farmer_code,
+      name: f.name,
+      phone: f.phone || null,
+      location: f.location || null,
+      branch: f.branch_id || null,
+      zoneId: f.zoneId ? String(f.zoneId) : null,
+      balance: Number(f.currentBalance || 0),
+    })),
+    zones: (zones || []).map((z) => ({
+      _id: String(z._id),
+      name: z.name,
+      code: z.code || '',
+      isActive: z.isActive !== false,
+    })),
+    milkRate,
+  };
+};
+
 // ─── Legacy functions (some touch zones) ──────────────
 module.exports = {
+  getCurrentMilkRateService,
+  getOfflineBootstrapService,
   recordMilkTransaction: origRecord,
   syncOfflineTransactions: origSync,
 

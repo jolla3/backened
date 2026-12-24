@@ -1,5 +1,6 @@
 const syncService = require('../services/syncService');
 const deviceService = require('../services/deviceService');
+const transactionService = require('../services/transactionService');
 const logger = require('../utils/logger');
 
 const postBatch = async (req, res) => {
@@ -29,6 +30,9 @@ const postBatch = async (req, res) => {
     const result = await syncService.reconcileDeltas(batch, cooperativeId, session, context);
 
     await session.commitTransaction();
+    if (typeof transactionService.attachSmsStatusToSyncResults === 'function') {
+      await transactionService.attachSmsStatusToSyncResults(result.results);
+    }
     await deviceService.markSynced(req.device);
     res.json(result);
   } catch (error) {
@@ -71,6 +75,9 @@ const postDeltas = async (req, res) => {
     const result = await syncService.reconcileDeltas(deltas, cooperativeId, session, context);
 
     await session.commitTransaction();
+    if (typeof transactionService.attachSmsStatusToSyncResults === 'function') {
+      await transactionService.attachSmsStatusToSyncResults(result.results);
+    }
     await deviceService.markSynced(req.device);
     res.json(result);
   } catch (error) {

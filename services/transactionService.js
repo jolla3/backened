@@ -22,6 +22,8 @@ const {
   parseKenyaDate,
   isValidDateString,
   getKenyaDateString,
+  getKenyaHour,
+  getKenyaShift,
 } = require('../utils/dateUtils');
 
 // ... rest of the file (getActiveRateVersion, recordMilkTransaction, etc.)
@@ -112,6 +114,7 @@ const recordMilkTransaction = async (data) => {
   let collectionShift = 'AM';
   let litresNum;
   let cooperative; // reused later
+  let smsQueueStatus = 'not_requested';
 
   try {
     const {
@@ -127,6 +130,12 @@ const recordMilkTransaction = async (data) => {
       cooperativeId: coopId,
       userId,
       clientIdempotencyKey,
+      collectionDate: clientCollectionDate,
+      collectionShift: clientCollectionShift,
+      collectionTime: clientCollectionTime,
+      rateSnapshot: clientRateSnapshot,
+      rateVersionId: clientRateVersionId,
+      clientId,
     } = data;
 
     cooperativeId = coopId;
@@ -212,25 +221,68 @@ const recordMilkTransaction = async (data) => {
           ledgerEntry: null,
           receipt,
           duplicate: true,
+          smsQueueStatus: 'not_duplicated',
         };
       }
     }
 
-    // ── 3. Derive effective date / shift ───────────────
-    if (timestamp_local) {
-      const dateObj = new Date(timestamp_local);
-      if (!isNaN(dateObj.getTime())) {
-        effectiveDate = getKenyaDateString(dateObj);
-        const hour = dateObj.getHours();
-        collectionShift = hour >= 12 ? 'PM' : 'AM';
+    // ── 3. Derive and verify effective date / shift (Africa/Nairobi) ──
+    // collectionTime/timestamp_local is the captured delivery time. Explicit
+    // client date/shift metadata is audit input only and must agree with that
+    // timestamp; it can never move a delivery into another business day/shift.
+    const timestampSource = clientCollectionTime || timestamp_local;
+    const dateObj = timestampSource ? new Date(timestampSource) : null;
+    const hasValidTimestamp = dateObj && !isNaN(dateObj.getTime());
+    const derivedDate = hasValidTimestamp
+      ? getKenyaDateString(dateObj)
+      : getKenyaDateString();
+    const derivedShift = hasValidTimestamp
+      ? getKenyaShift(dateObj)
+      : getKenyaShift(new Date());
+
+    if (clientCollectionDate != null && clientCollectionDate !== '') {
+      if (!isValidDateString(String(clientCollectionDate))) {
+        throw new Error('Invalid collectionDate. Expected YYYY-MM-DD.');
       }
-    }
-    if (!effectiveDate) {
+      if (hasValidTimestamp && String(clientCollectionDate) !== derivedDate) {
+        throw new Error('collectionDate does not match collectionTime in Africa/Nairobi');
+      }
+      effectiveDate = String(clientCollectionDate);
+    } else if (hasValidTimestamp) {
+      effectiveDate = derivedDate;
+    } else {
       logger.warn("timestamp_local missing or invalid; using today's Nairobi date");
-      effectiveDate = getKenyaDateString();
+      effectiveDate = derivedDate;
     }
 
-    // ── 4. Rate lookup ─────────────────────────────────
+    if (clientCollectionShift != null && clientCollectionShift !== '') {
+      if (clientCollectionShift !== 'AM' && clientCollectionShift !== 'PM') {
+        throw new Error('Invalid collectionShift. Expected AM or PM.');
+      }
+      if (hasValidTimestamp && clientCollectionShift !== derivedShift) {
+        throw new Error('collectionShift does not match collectionTime in Africa/Nairobi');
+      }
+      collectionShift = clientCollectionShift;
+    } else {
+      collectionShift = derivedShift;
+    }
+
+    let safeClientRateSnapshot = null;
+    if (clientRateSnapshot != null && clientRateSnapshot !== '') {
+      const parsedRate = Number(clientRateSnapshot);
+      if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+        throw new Error('Invalid rateSnapshot. Expected a non-negative number.');
+      }
+      safeClientRateSnapshot = parsedRate;
+    }
+    if (clientRateVersionId != null && String(clientRateVersionId).trim().length > 120) {
+      throw new Error('rateVersionId must be 120 characters or fewer');
+    }
+    if (clientId != null && String(clientId).trim().length > 160) {
+      throw new Error('clientId must be 160 characters or fewer');
+    }
+
+    // ── 4. Rate lookup (authoritative server rate) ───────
     const rateInfo = await getActiveRateVersion(cooperativeId, 'milk', effectiveDate);
     payout = parseFloat((litresNum * rateInfo.rate).toFixed(2));
 
@@ -324,7 +376,9 @@ const recordMilkTransaction = async (data) => {
         status: 'completed',
         device_seq_num,
         server_seq_num: serverSeqNum,
-        timestamp_local: timestamp_local ? new Date(timestamp_local) : new Date(),
+        timestamp_local: hasValidTimestamp
+          ? dateObj
+          : (timestamp_local ? new Date(timestamp_local) : new Date()),
         timestamp_server: new Date(),
         digital_signature: digitalSignature,
         idempotency_key: finalKey,
@@ -344,6 +398,12 @@ const recordMilkTransaction = async (data) => {
         createdBy: userId,
         collectionDate: effectiveDate,
         collectionShift,
+        clientRateSnapshot: safeClientRateSnapshot,
+        clientRateVersionId:
+          clientRateVersionId || data.rate_version_id
+            ? String(clientRateVersionId || data.rate_version_id)
+            : undefined,
+        clientId: clientId || data.client_id || undefined,
         wallet_balance_before: previousBalance,
         wallet_balance_after: newBalance,
       }],
@@ -423,6 +483,7 @@ const recordMilkTransaction = async (data) => {
     });
 
     if (farmer.phone) {
+      smsQueueStatus = 'unknown';
       try {
         const smsResult = await smsService.sendSMS({
           to: farmer.phone,
@@ -443,13 +504,17 @@ const recordMilkTransaction = async (data) => {
         });
 
         if (smsResult.queued) {
+          smsQueueStatus = 'queued';
           logger.info('Milk SMS queued', {
             jobId: smsResult.jobId,
             phone: farmer.phone,
             duplicate: !!smsResult.duplicate,
           });
+        } else {
+          smsQueueStatus = 'not_requested';
         }
       } catch (smsError) {
+        smsQueueStatus = smsError.code === 'SMS_DISABLED' ? 'disabled' : 'unknown';
         logger.error('SMS failed but transaction committed', {
           phone: farmer.phone,
           error: smsError.message,
@@ -500,6 +565,7 @@ const recordMilkTransaction = async (data) => {
       ledgerEntry,
       receipt,
       duplicate: false,
+      smsQueueStatus,
     };
   } catch (error) {
     if (session.inTransaction()) {
@@ -512,6 +578,88 @@ const recordMilkTransaction = async (data) => {
     });
     throw error;
   }
+};
+
+/**
+ * Queue the backend-owned milk receipt SMS after a transaction has been
+ * committed (used by /sync/batch and /pos/sync). The OutboundSms idempotency
+ * key is the transaction id, so retries/replays can never send a duplicate.
+ */
+const queueMilkReceiptSmsForTransaction = async (transaction) => {
+  if (!transaction || transaction.type !== 'milk') {
+    return { status: 'not_requested' };
+  }
+  try {
+    const farmerDoc = await Farmer.findById(transaction.farmer_id).lean();
+    if (!farmerDoc?.phone) return { status: 'not_requested' };
+
+    const cooperativeDoc = await Cooperative.findById(transaction.cooperativeId).lean();
+    const { getCumulativeMilkForMonth } = require('./cumulativeMilkService');
+    const monthly = await getCumulativeMilkForMonth(
+      transaction.farmer_id,
+      transaction.cooperativeId,
+      transaction.timestamp_server || new Date()
+    );
+    const receipt = formatMilkReceipt({
+      cooperativeName: cooperativeDoc?.name || 'COOPERATIVE',
+      receiptNumber: transaction.receipt_num,
+      farmerName: farmerDoc.name || '',
+      farmerCode: farmerDoc.farmer_code || farmerDoc.code || '',
+      litres: transaction.litres,
+      payout: transaction.payout,
+      walletBalance:
+        transaction.wallet_balance_after != null
+          ? transaction.wallet_balance_after
+          : (farmerDoc.currentBalance || 0),
+      cumulativeMilk: monthly.litres,
+      collectionDate: transaction.collectionDate,
+      collectionShift: transaction.collectionShift || 'AM',
+    });
+
+    const smsResult = await smsService.sendSMS({
+      to: farmerDoc.phone,
+      message: receipt.sms,
+      from: process.env.CELCOM_SENDER_ID || 'JOMUGITAGRI',
+      type: 'milk_receipt',
+      cooperativeId: transaction.cooperativeId,
+      farmerId: transaction.farmer_id,
+      priority: 80,
+      idempotencyKey: `milk_receipt:${transaction._id}`,
+      metadata: {
+        transactionId: transaction._id.toString(),
+        receiptNumber: transaction.receipt_num,
+        litres: transaction.litres,
+        payout: transaction.payout,
+      },
+    });
+    return {
+      status: smsResult?.queued ? 'queued' : 'not_requested',
+      jobId: smsResult?.jobId ? String(smsResult.jobId) : null,
+      duplicate: !!smsResult?.duplicate,
+    };
+  } catch (smsError) {
+    if (smsError.code === 'SMS_DISABLED') return { status: 'disabled' };
+    logger.error('Milk SMS failed after committed sync', {
+      transactionId: transaction._id,
+      error: smsError.message,
+    });
+    return { status: 'unknown' };
+  }
+};
+
+const attachSmsStatusToSyncResults = async (results = []) => {
+  for (const result of results) {
+    if (result?.status === 'success' && result.data?.type === 'milk') {
+      const sms = await queueMilkReceiptSmsForTransaction(result.data);
+      result.smsQueueStatus = sms.status;
+      if (sms.jobId) result.smsJobId = sms.jobId;
+    } else if (result?.status === 'duplicate') {
+      result.smsQueueStatus = 'not_duplicated';
+    } else if (result?.status === 'success') {
+      result.smsQueueStatus = 'not_requested';
+    }
+  }
+  return results;
 };
 
 // ── Sync offline ────────────────────────────────────────
@@ -530,6 +678,7 @@ const syncOfflineTransactions = async (transactions, cooperativeId, context = {}
   try {
     const result = await reconcileDeltas(transactions, cooperativeId, session, context);
     await session.commitTransaction();
+    await attachSmsStatusToSyncResults(result.results);
 
     const synced = result.results.filter((r) => r.status === 'success').length;
     const duplicates = result.results.filter((r) => r.status === 'duplicate').length;
@@ -1094,4 +1243,6 @@ module.exports = {
   generateReceiptNum,          // this now comes from the import
   generateServerSeqNum,
   checkDailyFraudLimit,
+  queueMilkReceiptSmsForTransaction,
+  attachSmsStatusToSyncResults,
 };

@@ -93,7 +93,7 @@ const queueSMS = async ({
     return { jobId: job._id, queued: true, duplicate: false };
   } catch (error) {
     if (error.code === 11000) {
-        let duplicateQuery = OutboundSms.findOne({ cooperativeId, idempotencyKey });
+      let duplicateQuery = OutboundSms.findOne({ cooperativeId, idempotencyKey });
       if (session) duplicateQuery = duplicateQuery.session(session);
       const existing = await duplicateQuery;
       if (existing) {
