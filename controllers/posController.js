@@ -441,14 +441,13 @@ const getFarmerHistoryById = async (req, res) => {
     const coopId = getCooperativeId(req);
     if (!coopId) return res.status(400).json({ error: 'Cooperative ID missing from token' });
     const finalLimit = value.limit === 0 ? 50 : value.limit;
-    const result = await getFarmerHistoryService(farmerId, {
-      limit: finalLimit,
-      offset: value.offset,
-      startDate: value.startDate,
-      endDate: value.endDate,
-      cooperativeId: coopId,
-      byId: true,
-    });
+    const result = await getFarmerHistoryService(
+      farmerId,
+      finalLimit,
+      value.offset,
+      coopId,
+      { byId: true }
+    );
     if (result.error) {
       const status = result.error.startsWith('Unauthorized:') ? 403 : 404;
       return res.status(status).json({ success: false, error: result.error });
