@@ -14,6 +14,7 @@ const {
 const logger = require('../utils/logger');
 const { getFeedPeriodForDate } = require('../utils/feedPeriodUtils');
 const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
+const { buildMilkReceiptSnapshot, deriveCanonicalMilkData } = require('./milkReceiptContract');
 
 const ALLOWED_TYPES = ['milk', 'feed'];
 
@@ -99,10 +100,66 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
     }).session(session);
 
     if (existing) {
+      let canonicalData = existing;
+      if ((existing.type || type) === 'milk') {
+        const existingObj =
+          typeof existing.toObject === 'function' ? existing.toObject() : existing;
+        let snapshot =
+          existingObj.receiptSnapshot &&
+          existingObj.receiptSnapshot.schemaVersion === 'dairyhub.receipt/v1'
+            ? existingObj.receiptSnapshot
+            : null;
+        if (!snapshot && existingObj.receipt_num) {
+          try {
+            const duplicateFarmer = await Farmer.findOne({
+              _id: existingObj.farmer_id || delta.farmer_id,
+              cooperativeId: cooperative._id,
+            }).session(session);
+            let monthlyLitres = 0;
+            try {
+              const { getCumulativeMilkForMonth } = require('./cumulativeMilkService');
+              const monthly = await getCumulativeMilkForMonth(
+                existingObj.farmer_id || delta.farmer_id,
+                cooperative._id,
+                existingObj.timestamp_server || existingObj.timestamp_local || new Date(),
+                existingObj.collectionShift || null,
+                session
+              );
+              monthlyLitres = Number(monthly?.litres || 0);
+            } catch {
+              monthlyLitres = Number(existingObj.litres || 0);
+            }
+            snapshot = buildMilkReceiptSnapshot({
+              transaction: existingObj,
+              transactionId: existingObj._id,
+              cooperative,
+              farmer: duplicateFarmer,
+              walletBalance:
+                existingObj.wallet_balance_after != null
+                  ? existingObj.wallet_balance_after
+                  : null,
+              cumulativeLitres: monthlyLitres,
+              litres: existingObj.litres,
+              rate: existingObj.rate,
+              payout: existingObj.payout,
+              collectionDate: existingObj.collectionDate,
+              collectionShift: existingObj.collectionShift,
+            });
+          } catch {
+            snapshot = null;
+          }
+        }
+        canonicalData = deriveCanonicalMilkData(existingObj, {
+          snapshot,
+          farmerName: snapshot?.farmerName ?? null,
+          farmerCode: snapshot?.farmerCode ?? null,
+          cooperativeName: cooperative.name,
+        });
+      }
       results.push({
         idempotency_key: idempotencyKey,
         status: 'duplicate',
-        data: existing,
+        data: canonicalData,
       });
       continue;
     }
@@ -404,11 +461,88 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
       }], { session });
 
       await updateFarmerBalance(farmerDoc._id, newBalance, ledgerEntry._id, session);
+
+      const txSet = {
+        wallet_balance_before: previousBalance,
+        wallet_balance_after: newBalance,
+      };
+      let milkSnapshot = null;
+      let milkIntent = null;
+      if (type === 'milk') {
+        txSet.rate = rateInfo.rate;
+        let monthlyLitres = Number(litres || 0);
+        try {
+          const { getCumulativeMilkForMonth } = require('./cumulativeMilkService');
+          const monthly = await getCumulativeMilkForMonth(
+            farmerDoc._id,
+            cooperative._id,
+            transactionData.timestamp_server || new Date(),
+            collectionShift,
+            session
+          );
+          monthlyLitres = Number(monthly?.litres || litres || 0);
+        } catch {
+          monthlyLitres = Number(litres || 0);
+        }
+        milkSnapshot = buildMilkReceiptSnapshot({
+          transaction: {
+            ...transactionData,
+            _id: tx._id,
+            receipt_num: transactionData.receipt_num,
+            server_seq_num: transactionData.server_seq_num,
+          },
+          transactionId: tx._id,
+          cooperative,
+          farmer: farmerDoc,
+          walletBalance: newBalance,
+          cumulativeLitres: monthlyLitres,
+          litres,
+          rate: rateInfo.rate,
+          payout: amount,
+          collectionDate,
+          collectionShift,
+        });
+        txSet.receiptSnapshot = milkSnapshot;
+        milkIntent = farmerDoc.phone
+          ? {
+              status: 'pending',
+              idempotency_key: `milk_receipt:${tx._id}`,
+              recipient: farmerDoc.phone,
+              farmer_id: String(farmerDoc._id),
+              farmer_name: farmerDoc.name || '',
+              receipt_number: tx.receipt_num,
+              transaction_id: String(tx._id),
+              message: milkSnapshot.sms,
+              cumulative_litres: monthlyLitres,
+              metadata: {
+                transactionId: String(tx._id),
+                receiptNumber: tx.receipt_num,
+                litres,
+                payout: amount,
+                cumulativeMilk: monthlyLitres,
+              },
+            }
+          : {
+              status: 'not_requested',
+              idempotency_key: null,
+              receipt_number: tx.receipt_num,
+              transaction_id: String(tx._id),
+            };
+        txSet.sms_receipt_intent = milkIntent;
+      }
+
       await Transaction.updateOne(
         { _id: tx._id },
-        { $set: { wallet_balance_before: previousBalance, wallet_balance_after: newBalance } },
+        { $set: txSet },
         { session }
       );
+      if (milkSnapshot) {
+        tx.rate = rateInfo.rate;
+        tx.receiptSnapshot = milkSnapshot;
+        tx.sms_receipt_intent = milkIntent;
+        tx.wallet_balance_before = previousBalance;
+        tx.wallet_balance_after = newBalance;
+      }
 
       if (type === 'milk' && delta.porter_id) {
         await Porter.updateOne(
@@ -471,10 +605,19 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
       );
     }
 
+    const resultData =
+      type === 'milk'
+        ? deriveCanonicalMilkData(tx, {
+            snapshot: tx.receiptSnapshot || null,
+            farmerName: farmerDoc?.name || null,
+            farmerCode: farmerDoc?.farmer_code || farmerDoc?.code || null,
+            cooperativeName: cooperative.name,
+          })
+        : tx;
     results.push({
       idempotency_key: idempotencyKey,
       status: 'success',
-      data: tx,
+      data: resultData,
     });
   }
 

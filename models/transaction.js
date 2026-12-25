@@ -42,7 +42,9 @@ const transactionSchema = new mongoose.Schema({
 
   // ─── Milk fields ─────────────────────────────────────────
   litres: { type: Number, default: 0 },
+  rate: { type: Number },
   payout: { type: Number, default: 0 },
+  sms_receipt_intent: { type: mongoose.Schema.Types.Mixed },
 
   // ─── Feed fields ─────────────────────────────────────────
   quantity: { type: Number, default: 0 },

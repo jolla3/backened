@@ -329,6 +329,7 @@ const formatMilkReceipt = ({
   farmerName,
   farmerCode,
   litres,
+  rate,
   payout,
   walletBalance,
   cumulativeMilk,          // standardised name
@@ -338,6 +339,9 @@ const formatMilkReceipt = ({
 }) => {
   const milk = Number(litres || 0);
   const cumulative = Number(cumulativeMilk || 0);
+  const hasWalletBalance = walletBalance != null && walletBalance !== '' && Number.isFinite(Number(walletBalance));
+  const walletBalanceValue = hasWalletBalance ? Number(walletBalance) : null;
+  const rateValue = rate != null && rate !== '' && Number.isFinite(Number(rate)) ? Number(rate) : null;
   const shortName = getCooperativeShortName(cooperativeName);
   const farmerLine = buildFarmerLine(farmerName, farmerCode);
 
@@ -350,7 +354,7 @@ const formatMilkReceipt = ({
     farmerLine,
     receiptNumber || '',
     `Milk ${formatMilkQuantity(milk)}L Earned ${formatSmsCurrency(payout)}`,
-    `Month ${formatMilkQuantity(cumulative)}L Wallet ${formatSmsCurrency(walletBalance)}`,
+    `Month ${formatMilkQuantity(cumulative)}L Wallet ${hasWalletBalance ? formatSmsCurrency(walletBalanceValue) : 'N/A'}`,
     when,
   ]
     .filter(Boolean)
@@ -368,7 +372,7 @@ const formatMilkReceipt = ({
       'MILK ' + formatMilkQuantity(milk) + ' L',
       'MONTH ' + formatMilkQuantity(cumulative) + ' L',
       'EARNED KES ' + formatThermalAmount(payout),
-      'WALLET KES ' + formatThermalAmount(walletBalance),
+      'WALLET KES ' + (hasWalletBalance ? formatThermalAmount(walletBalanceValue) : 'N/A'),
       SEPARATOR,
       'Thank you.',
     ].join('\n');
@@ -391,9 +395,10 @@ const formatMilkReceipt = ({
     farmerCode: farmerCode || '',
     currency: 'KES',
     litres: milk,
+    rate: rateValue,
     cumulativeLitres: cumulative,
     payout: Number(payout || 0),
-    walletBalance: Number(walletBalance || 0),
+    walletBalance: walletBalanceValue,
     collectionDate: collectionDate || null,
     collectionShift: collectionShift || null,
   };

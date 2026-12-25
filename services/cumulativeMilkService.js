@@ -59,7 +59,8 @@ const getCumulativeMilkForMonth = async (
   farmerId,
   cooperativeId,
   asOfDate = new Date(),
-  asOfShift = null
+  asOfShift = null,
+  session = null
 ) => {
   if (!farmerId || !cooperativeId) {
     throw new Error('farmerId and cooperativeId are required');
@@ -128,7 +129,7 @@ const getCumulativeMilkForMonth = async (
     };
   }
 
-  const result = await Transaction.aggregate([
+  const aggregatePipeline = [
     { $match: match },
     {
       $group: {
@@ -139,7 +140,10 @@ const getCumulativeMilkForMonth = async (
         maxDate: { $max: '$collectionDate' },
       },
     },
-  ]);
+  ];
+  const result = session
+    ? await Transaction.aggregate(aggregatePipeline, { session })
+    : await Transaction.aggregate(aggregatePipeline);
 
   const data = result[0] || {
     totalLitres: 0,
@@ -185,7 +189,8 @@ const getCumulativeMilk = async ({
     farmerId,
     cooperativeId,
     asOfDate,
-    asOfShift
+    asOfShift,
+    session || null
   );
 };
 

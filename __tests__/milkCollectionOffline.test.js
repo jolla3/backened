@@ -267,6 +267,107 @@ describe('Offline milk collection acceptance, metadata and SMS ownership', () =>
     expect(session.abortTransaction).toHaveBeenCalled();
   });
 
+  it('recovers a pending receipt SMS intent on direct /pos/milk duplicate replay without duplicating farmer SMS', async () => {
+    const canonicalSnapshot = {
+      schemaVersion: 'dairyhub.receipt/v1',
+      receiptNumber: 'MILK-CANONICAL-1',
+      rate: 50,
+      payout: 500,
+      walletBalance: 600,
+      printable: 'CANONICAL ORIGINAL MILK-CANONICAL-1',
+      copies: {
+        original: 'CANONICAL ORIGINAL MILK-CANONICAL-1',
+        reprint: 'CANONICAL REPRINT MILK-CANONICAL-1',
+      },
+      document: {
+        schemaVersion: 'dairyhub.receipt/v1',
+        receiptNumber: 'MILK-CANONICAL-1',
+        rate: 50,
+        payout: 500,
+        walletBalance: 600,
+      },
+      sms: 'Dear Jane, milk 10.00L accepted. Receipt MILK-CANONICAL-1.',
+      cumulativeMilk: 25,
+    };
+    const existing = {
+      _id: TX_ID,
+      type: 'milk',
+      cooperativeId: COOP_ID,
+      farmer_id: FARMER_ID,
+      receipt_num: 'MILK-CANONICAL-1',
+      payout: 500,
+      litres: 10,
+      rate: 50,
+      collectionDate: '2026-12-23',
+      collectionShift: 'AM',
+      timestamp_local: new Date('2026-12-22T21:30:00.000Z'),
+      timestamp_server: new Date('2026-12-22T21:30:05.000Z'),
+      wallet_balance_before: 100,
+      wallet_balance_after: 600,
+      server_seq_num: 'SEQ-1',
+      receiptSnapshot: canonicalSnapshot,
+      sms_receipt_intent: {
+        status: 'pending',
+        idempotency_key: `milk_receipt:${TX_ID}`,
+        recipient: farmer.phone,
+        message: canonicalSnapshot.sms,
+        farmer_id: FARMER_ID,
+        farmer_name: farmer.name,
+        receipt_number: 'MILK-CANONICAL-1',
+        transaction_id: String(TX_ID),
+        metadata: {
+          transactionId: String(TX_ID),
+          receiptNumber: 'MILK-CANONICAL-1',
+          litres: 10,
+          payout: 500,
+          cumulativeMilk: 25,
+        },
+      },
+    };
+    Transaction.findOne.mockReturnValue(chain(existing));
+    Farmer.findOne.mockReturnValue(chain(farmer, { lean: true }));
+    Transaction.updateOne.mockImplementation(async (filter, update) => {
+      if (
+        filter['sms_receipt_intent.status'] &&
+        existing.sms_receipt_intent.status !== filter['sms_receipt_intent.status']
+      ) {
+        return { modifiedCount: 0 };
+      }
+      for (const [key, value] of Object.entries(update.$set || {})) {
+        const intentKey = key.replace(/^sms_receipt_intent\./, '');
+        existing.sms_receipt_intent[intentKey] = value;
+      }
+      return { modifiedCount: 1 };
+    });
+
+    // Crash happened after commit and pending intent persistence, before queueing.
+    const recovered = await transactionService.recordMilkTransaction(baseInput());
+    expect(recovered.duplicate).toBe(true);
+    expect(recovered.receiptNum).toBe('MILK-CANONICAL-1');
+    expect(recovered.receipt.printable).toBe('CANONICAL ORIGINAL MILK-CANONICAL-1');
+    expect(recovered.receipt.copies.reprint).toBe('CANONICAL REPRINT MILK-CANONICAL-1');
+    expect(recovered.newBalance).toBe(600);
+    expect(recovered.smsQueueStatus).toBe('queued');
+    expect(recovered.smsJobId).toBe('job-1');
+    expect(existing.sms_receipt_intent.status).toBe('queued');
+    expect(smsService.sendSMS).toHaveBeenCalledTimes(1);
+    expect(smsService.sendSMS).toHaveBeenCalledWith(expect.objectContaining({
+      to: farmer.phone,
+      message: canonicalSnapshot.sms,
+      idempotencyKey: `milk_receipt:${TX_ID}`,
+      type: 'milk_receipt',
+    }));
+    expect(smsService.sendSMS.mock.calls[0][0].message).not.toMatch(/sync|retry|outbox|queue/i);
+    expect(Transaction.create).not.toHaveBeenCalled();
+    expect(session.abortTransaction).toHaveBeenCalled();
+
+    // A further replay sees the queued intent and sends no duplicate farmer SMS.
+    const replay = await transactionService.recordMilkTransaction(baseInput());
+    expect(replay.duplicate).toBe(true);
+    expect(replay.smsQueueStatus).toBe('not_duplicated');
+    expect(smsService.sendSMS).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the committed collection when SMS queueing fails afterwards', async () => {
     smsService.sendSMS.mockRejectedValue(new Error('provider unavailable'));
 

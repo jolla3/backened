@@ -410,3 +410,13 @@ Acceptance criteria:
 - `MILK-PURGE-08`: audit evidence remains after purge; unrelated farmer, porter, transaction, receipt-counter, device-sequence, every linked and unrelated SMS job, all provider-usage/billing evidence and settlement records are preserved. A queued linked job changes only to `cancelled`; every linked job receives a purge reference that prevents later retry.
 The permanent audit tombstone also retains the purged request idempotency key and, when present, the POS device ID/sequence pair. Online POS, offline sync, manual entry and singleton manual-batch retries must reject a matching replay so the deleted operational transaction cannot be recreated by an old queued request.
 
+
+## 2026-12 remediation: canonical sync receipts, nullable balances and SMS recovery
+
+### Canonical `/sync/batch` and POS milk response
+- Every accepted milk transaction persists authoritative `rate` and a canonical receipt snapshot built from committed transaction/farmer/cooperative/wallet state using the shared `formatMilkReceipt`. `/sync/batch` success and duplicate results return equivalent canonical receipt data: receipt number, `dairyhub.receipt/v1` document, original/reprint copies/printable text, farmer identity/display fields, cooperative identity, authoritative litres/rate/payout and wallet balance after when available.
+- Wallet balance unavailable is returned as null/unavailable rather than invented as zero. Existing result statuses, conflicts, SMS status and `/pos/milk` response fields remain backward compatible.
+
+### Durable SMS delivery intent and crash recovery
+- Milk acceptance persists `sms_receipt_intent` atomically with the transaction (pending/not_requested, deterministic `milk_receipt:<txId>` idempotency key, recipient and farmer-facing message). Post-commit queueing uses this intent; crash before or during queueing is recovered idempotently on replay/retry without duplicating farmer SMS. Legacy duplicate responses remain `not_duplicated`, and farmer SMS never contains queue/retry/internal details.
+- `searchFarmersService` and `getOfflineBootstrapService` preserve missing balances as null while preserving authoritative zero; mobile cache merges rely on that distinction.

@@ -119,3 +119,9 @@ The Developer Portal can preview and apply a retroactive credit for completed mi
 
 
 - Porter litres are reversed at three decimal places; monetary ledger reconciliation remains at two decimal places. The purge must not round a recorded volume such as 20.567 L to 20.57 L.
+
+## 2026-12 remediation summary
+
+- Canonical milk acceptance: committed `rate` + `receiptSnapshot` using shared `formatMilkReceipt`; `/sync/batch` success and duplicate replay return equivalent canonical receipt (`document`/`copies`/`printable`), farmer/cooperative identity, litres/rate/payout and nullable wallet balance. `/pos/milk` uses the same snapshot.
+- Honest balance: formatter and POS search/bootstrap/search services distinguish missing balance (null/unavailable) from authoritative zero.
+- SMS recovery: atomic `sms_receipt_intent` with deterministic `milk_receipt:<txId>` key and conditionally updated intent state; replay recovers pending queue failures idempotently without duplicate SMS or internal farmer-facing text; legacy duplicate behavior preserved.
