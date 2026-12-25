@@ -785,7 +785,9 @@ const searchFarmersService = async (query, cooperativeId) => {
     location: f.location,
     branch: f.branch_id,
     zoneId: f.zoneId,
-    balance: f.currentBalance || 0,
+    balance: f.currentBalance != null && Number.isFinite(Number(f.currentBalance))
+      ? Number(f.currentBalance)
+      : null,
   }));
 };
 
@@ -840,7 +842,9 @@ const getOfflineBootstrapService = async (cooperativeId) => {
       location: f.location || null,
       branch: f.branch_id || null,
       zoneId: f.zoneId ? String(f.zoneId) : null,
-      balance: Number(f.currentBalance || 0),
+      balance: f.currentBalance != null && Number.isFinite(Number(f.currentBalance))
+        ? Number(f.currentBalance)
+        : null,
     })),
     zones: (zones || []).map((z) => ({
       _id: String(z._id),

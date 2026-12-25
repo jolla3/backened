@@ -726,3 +726,15 @@ The transaction is deleted, so its ordinary unique `idempotency_key` index no lo
 
 
 Porter collection volume is persisted and displayed with three-decimal precision. The purge uses three-decimal arithmetic for porter litres and two-decimal arithmetic only for monetary ledger amounts. A recorded volume such as `20.567` litres must be reversed as `20.567`, not rounded to `20.57`.
+
+## 2026-12 remediation contracts
+
+### Canonical milk receipt snapshot
+- New shared contract helper builds and persists a canonical milk receipt snapshot (`receiptSnapshot`) on the Transaction during the same MongoDB transaction as ledger/balance/stock writes. It uses committed transaction fields, farmer/cooperative identity, authoritative server `rate`, payout, wallet balance after (nullable) and cumulative monthly litres via the shared formatter.
+- `reconcileDeltas` returns canonical result items for both `success` and `duplicate`: canonical `data` includes receipt reference, farmer/cooperative display identity, authoritative litres/rate/payout, nullable wallet balance and `receipt` (`receiptNum`, `printable`, `copies`, `document`). Duplicate replay uses the stored snapshot so first acceptance and replay contracts are equivalent. `recordMilkTransaction` uses the same snapshot for `/pos/milk` and duplicate responses.
+- `formatMilkReceipt` accepts nullable wallet balance honestly (`walletBalance: null`, unavailable thermal/SMS wording); numeric zero remains a valid displayed balance.
+
+### SMS intent state machine
+- Milk transactions carry `sms_receipt_intent` committed with the transaction: `{status, idempotency_key, recipient, message, job_id?, queued_at?, last_error?}`. Post-commit `queueMilkReceiptSmsForTransaction` reads/uses the intent, calls backend SMS queueing with deterministic `milk_receipt:<txId>`, and conditionally updates only from `pending`. Non-disabled failures leave the intent pending/retryable and return `unknown`.
+- Duplicate replay recovers only a pending intent; already queued/disabled/not_requested or legacy rows return `not_duplicated` without sending. `attachSmsStatusToSyncResults` applies the same recovery and reports SMS status separately from canonical receipt acceptance.
+- `posService.searchFarmersService` and `getOfflineBootstrapService` project `currentBalance` as finite number or null, preserving authoritative 0.

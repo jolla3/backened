@@ -13,6 +13,10 @@ const logger = require('../utils/logger');
 const FRAUD_CONFIG = require('../config/fraudConfig');
 const { updateFarmerBalance } = require('../utils/ledgerUtils');
 const { formatMilkReceipt } = require('../utils/receiptFormatter');
+const {
+  buildMilkReceiptSnapshot,
+  buildSmsReceiptIdempotencyKey,
+} = require('./milkReceiptContract');
 const { generateReceiptNum } = require('../utils/receiptNumberGenerator'); // ← new
 const Cooperative = require('../models/cooperative');
 const smsService = require('./smsService');
@@ -115,6 +119,8 @@ const recordMilkTransaction = async (data) => {
   let litresNum;
   let cooperative; // reused later
   let smsQueueStatus = 'not_requested';
+  let receiptSnapshot = null;
+  let smsReceiptIntent = null;
 
   try {
     const {
@@ -191,21 +197,47 @@ const recordMilkTransaction = async (data) => {
         const historicalBalance =
           existing.wallet_balance_after != null
             ? existing.wallet_balance_after
-            : (farmerDoc?.currentBalance || 0);
+            : null;
 
-        // Return ORIGINAL receipt number – never generate a new one
-        const receipt = formatMilkReceipt({
-          cooperativeName: coopDoc?.name || 'COOPERATIVE',
-          receiptNumber: existing.receipt_num,
-          farmerName: farmerDoc?.name || '',
-          farmerCode: farmerDoc?.farmer_code || farmerDoc?.code || '',
-          litres: existing.litres,
-          payout: existing.payout,
-          walletBalance: historicalBalance,
-          cumulativeMilk: monthly.litres,
-          collectionDate: existing.collectionDate,
-          collectionShift: existing.collectionShift || 'AM',
-        });
+        const existingSnapshot =
+          existing.receiptSnapshot &&
+          existing.receiptSnapshot.schemaVersion === 'dairyhub.receipt/v1'
+            ? existing.receiptSnapshot
+            : null;
+        receiptSnapshot =
+          existingSnapshot ||
+          buildMilkReceiptSnapshot({
+            transaction: existing,
+            transactionId: existing._id,
+            cooperative: coopDoc,
+            farmer: farmerDoc,
+            walletBalance: historicalBalance,
+            cumulativeLitres: monthly.litres,
+            litres: existing.litres,
+            rate: existing.rate,
+            payout: existing.payout,
+            collectionDate: existing.collectionDate,
+            collectionShift: existing.collectionShift,
+          });
+        const receipt = {
+          sms: receiptSnapshot.sms,
+          printable: receiptSnapshot.printable,
+          document: receiptSnapshot.document,
+          copies: receiptSnapshot.copies,
+          smsLength: receiptSnapshot.sms ? receiptSnapshot.sms.length : 0,
+          isReprint: false,
+        };
+
+        let smsQueueStatus = 'not_duplicated';
+        let smsResult = null;
+        if (existing.sms_receipt_intent?.status === 'pending') {
+          // Crash between commit and queueing: replay recovers the durable
+          // pending intent idempotently with the same OutboundSms key.
+          smsResult = await queueMilkReceiptSmsForTransaction(existing, {
+            allowLegacySend: false,
+          });
+          smsQueueStatus = smsResult.status;
+        }
 
         return {
           transaction: existing,
@@ -214,14 +246,17 @@ const recordMilkTransaction = async (data) => {
           qrUrl: qrService.generateQRUrl(existing.receipt_num),
           qrImage: null,
           payout: existing.payout,
+          rate: receiptSnapshot.rate ?? existing.rate ?? null,
           farmer_code: farmerDoc?.farmer_code || farmerDoc?.code,
           farmer_name: farmerDoc?.name,
           previousBalance: existing.wallet_balance_before ?? null,
           newBalance: historicalBalance,
           ledgerEntry: null,
           receipt,
+          receiptSnapshot,
           duplicate: true,
-          smsQueueStatus: 'not_duplicated',
+          smsQueueStatus,
+          ...(smsResult?.jobId ? { smsJobId: smsResult.jobId } : {}),
         };
       }
     }
@@ -387,6 +422,7 @@ const recordMilkTransaction = async (data) => {
         litres: litresNum,
         quantity: 0,
         payout,
+        rate: rateInfo.rate,
         cost: 0,
         farmer_id,
         rate_version_id: rateInfo.rate_version_id,
@@ -453,6 +489,81 @@ const recordMilkTransaction = async (data) => {
       );
     }
 
+    // ── 13b. Durable canonical receipt + SMS intent (atomic with commit) ──
+    let cumulativeLitres = litresNum;
+    try {
+      const { getCumulativeMilkForMonth } = require('./cumulativeMilkService');
+      const monthlyForCommit = await getCumulativeMilkForMonth(
+        farmer_id,
+        cooperativeId,
+        transaction.timestamp_server || new Date(),
+        collectionShift,
+        session
+      );
+      cumulativeLitres = Number(monthlyForCommit?.litres ?? litresNum);
+    } catch {
+      cumulativeLitres = litresNum;
+    }
+    receiptSnapshot = buildMilkReceiptSnapshot({
+      transaction: {
+        ...(transaction.toObject ? transaction.toObject() : transaction),
+        receipt_num: receiptNum,
+        collectionDate: transaction.collectionDate || effectiveDate,
+        collectionShift,
+      },
+      transactionId: transaction._id,
+      cooperative,
+      farmer,
+      walletBalance: newBalance,
+      cumulativeLitres,
+      litres: litresNum,
+      rate: rateInfo.rate,
+      payout,
+      collectionDate: transaction.collectionDate || effectiveDate,
+      collectionShift,
+    });
+    smsReceiptIntent = farmer.phone
+      ? {
+          status: 'pending',
+          idempotency_key: buildSmsReceiptIdempotencyKey(transaction._id),
+          recipient: farmer.phone,
+          farmer_id: String(farmer_id),
+          farmer_name: farmer.name || '',
+          receipt_number: receiptNum,
+          transaction_id: String(transaction._id),
+          message: receiptSnapshot.sms,
+          cumulative_litres: cumulativeLitres,
+          metadata: {
+            transactionId: transaction._id.toString(),
+            receiptNumber: receiptNum,
+            litres: litresNum,
+            payout,
+            cumulativeMilk: cumulativeLitres,
+          },
+        }
+      : {
+          status: 'not_requested',
+          idempotency_key: null,
+          receipt_number: receiptNum,
+          transaction_id: String(transaction._id),
+        };
+    await Transaction.updateOne(
+      { _id: transaction._id },
+      {
+        $set: {
+          rate: rateInfo.rate,
+          receiptSnapshot,
+          sms_receipt_intent: smsReceiptIntent,
+        },
+      },
+      { session }
+    );
+    try {
+      transaction.rate = rateInfo.rate;
+      transaction.receiptSnapshot = receiptSnapshot;
+      transaction.sms_receipt_intent = smsReceiptIntent;
+    } catch { /* plain object documents are fine */ }
+
     // ── 14. Commit ─────────────────────────────────────
     await session.commitTransaction();
     session.endSession();
@@ -460,66 +571,25 @@ const recordMilkTransaction = async (data) => {
     // =====================================================
     // OUTSIDE TRANSACTION – SMS failure must not roll back
     // =====================================================
-
-    const { getCumulativeMilkForMonth } = require('./cumulativeMilkService');
-    const monthly = await getCumulativeMilkForMonth(
-      farmer_id,
-      cooperativeId,
-      transaction.timestamp_server || new Date()
-    );
-
-    // Reuse the already-loaded cooperative document
-    const receipt = formatMilkReceipt({
-      cooperativeName: cooperative.name,
-      receiptNumber: receiptNum,
-      farmerName: farmer.name,
-      farmerCode: farmer.farmer_code || farmer.code || '',
-      litres: litresNum,
-      payout,
-      walletBalance: newBalance,
-      cumulativeMilk: monthly.litres,
-      collectionDate: transaction.collectionDate || effectiveDate,
-      collectionShift,
+    const receipt = {
+      sms: receiptSnapshot.sms,
+      printable: receiptSnapshot.printable,
+      document: receiptSnapshot.document,
+      copies: receiptSnapshot.copies,
+      smsLength: receiptSnapshot.sms ? receiptSnapshot.sms.length : 0,
+      isReprint: false,
+    };
+    const monthly = { litres: cumulativeLitres };
+    const smsResult = await queueMilkReceiptSmsForTransaction(transaction, {
+      allowLegacySend: true,
     });
-
-    if (farmer.phone) {
-      smsQueueStatus = 'unknown';
-      try {
-        const smsResult = await smsService.sendSMS({
-          to: farmer.phone,
-          message: receipt.sms,
-          from: process.env.CELCOM_SENDER_ID || 'JOMUGITAGRI',
-          type: 'milk_receipt',
-          cooperativeId,
-          farmerId: farmer_id,
-          priority: 80,
-          idempotencyKey: `milk_receipt:${transaction._id}`,
-          metadata: {
-            transactionId: transaction._id.toString(),
-            receiptNumber: receiptNum,
-            litres: litresNum,
-            payout,
-            cumulativeMilk: monthly.litres,
-          },
-        });
-
-        if (smsResult.queued) {
-          smsQueueStatus = 'queued';
-          logger.info('Milk SMS queued', {
-            jobId: smsResult.jobId,
-            phone: farmer.phone,
-            duplicate: !!smsResult.duplicate,
-          });
-        } else {
-          smsQueueStatus = 'not_requested';
-        }
-      } catch (smsError) {
-        smsQueueStatus = smsError.code === 'SMS_DISABLED' ? 'disabled' : 'unknown';
-        logger.error('SMS failed but transaction committed', {
-          phone: farmer.phone,
-          error: smsError.message,
-        });
-      }
+    smsQueueStatus = smsResult.status;
+    if (smsQueueStatus === 'queued') {
+      logger.info('Milk SMS queued', {
+        jobId: smsResult.jobId,
+        phone: farmer.phone,
+        duplicate: !!smsResult.duplicate,
+      });
     }
 
     let qrImage = null;
@@ -564,6 +634,8 @@ const recordMilkTransaction = async (data) => {
       newBalance,
       ledgerEntry,
       receipt,
+      receiptSnapshot,
+      rate: rateInfo.rate,
       duplicate: false,
       smsQueueStatus,
     };
@@ -585,62 +657,168 @@ const recordMilkTransaction = async (data) => {
  * committed (used by /sync/batch and /pos/sync). The OutboundSms idempotency
  * key is the transaction id, so retries/replays can never send a duplicate.
  */
-const queueMilkReceiptSmsForTransaction = async (transaction) => {
+const updateMilkSmsIntent = async (txId, patch, expectedStatus = 'pending') => {
+  if (!txId) return;
+  const set = {};
+  for (const [key, value] of Object.entries(patch)) {
+    set[`sms_receipt_intent.${key}`] = value;
+  }
+  try {
+    await Transaction.updateOne(
+      { _id: txId, 'sms_receipt_intent.status': expectedStatus },
+      { $set: set }
+    );
+  } catch (err) {
+    logger.warn('Could not persist milk SMS intent transition', {
+      transactionId: txId,
+      error: err.message,
+    });
+  }
+};
+
+/**
+ * Queue the backend-owned milk receipt SMS after a transaction has been
+ * committed. The durable sms_receipt_intent is the source of truth and the
+ * OutboundSms deterministic key prevents duplicate farmer SMS across retries,
+ * replay or a crash between queueing and intent-status persistence.
+ */
+const queueMilkReceiptSmsForTransaction = async (transaction, options = {}) => {
   if (!transaction || transaction.type !== 'milk') {
     return { status: 'not_requested' };
   }
-  try {
-    const farmerDoc = await Farmer.findById(transaction.farmer_id).lean();
-    if (!farmerDoc?.phone) return { status: 'not_requested' };
+  const txObj =
+    typeof transaction.toObject === 'function' ? transaction.toObject() : transaction;
+  const txId = txObj._id || txObj.id;
+  const intent = txObj.sms_receipt_intent;
 
-    const cooperativeDoc = await Cooperative.findById(transaction.cooperativeId).lean();
-    const { getCumulativeMilkForMonth } = require('./cumulativeMilkService');
-    const monthly = await getCumulativeMilkForMonth(
-      transaction.farmer_id,
-      transaction.cooperativeId,
-      transaction.timestamp_server || new Date()
-    );
-    const receipt = formatMilkReceipt({
-      cooperativeName: cooperativeDoc?.name || 'COOPERATIVE',
-      receiptNumber: transaction.receipt_num,
-      farmerName: farmerDoc.name || '',
-      farmerCode: farmerDoc.farmer_code || farmerDoc.code || '',
-      litres: transaction.litres,
-      payout: transaction.payout,
-      walletBalance:
-        transaction.wallet_balance_after != null
-          ? transaction.wallet_balance_after
-          : (farmerDoc.currentBalance || 0),
-      cumulativeMilk: monthly.litres,
-      collectionDate: transaction.collectionDate,
-      collectionShift: transaction.collectionShift || 'AM',
-    });
+  if (intent && intent.status && intent.status !== 'pending') {
+    return {
+      status: intent.status === 'queued'
+        ? 'queued'
+        : intent.status === 'disabled'
+          ? 'disabled'
+          : 'not_requested',
+      jobId: intent.job_id ? String(intent.job_id) : null,
+      duplicate: true,
+      alreadyProcessed: true,
+    };
+  }
+  if (!intent && options.allowLegacySend === false) {
+    return { status: 'not_requested' };
+  }
+
+  try {
+    let recipient = intent?.recipient || null;
+    let message = intent?.message || null;
+    let idempotencyKey = intent?.idempotency_key || null;
+    let metadata = intent?.metadata || null;
+    let farmerId = intent?.farmer_id || txObj.farmer_id;
+
+    if (!recipient || !message) {
+      const farmerDoc =
+        options.farmerDoc ||
+        (await Farmer.findById(txObj.farmer_id).lean());
+      if (!farmerDoc?.phone) {
+        if (intent) await updateMilkSmsIntent(txId, { status: 'not_requested' });
+        return { status: 'not_requested' };
+      }
+      const cooperativeDoc =
+        options.cooperativeDoc ||
+        (await Cooperative.findById(txObj.cooperativeId).lean());
+
+      let cumulativeLitres = txObj.receiptSnapshot?.cumulativeMilk;
+      if (cumulativeLitres == null) {
+        try {
+          const { getCumulativeMilkForMonth } = require('./cumulativeMilkService');
+          const monthly = await getCumulativeMilkForMonth(
+            txObj.farmer_id,
+            txObj.cooperativeId,
+            txObj.timestamp_server || new Date()
+          );
+          cumulativeLitres = Number(monthly?.litres || 0);
+        } catch {
+          cumulativeLitres = 0;
+        }
+      }
+      const receipt = formatMilkReceipt({
+        cooperativeName: cooperativeDoc?.name || 'COOPERATIVE',
+        receiptNumber: txObj.receipt_num,
+        farmerName: farmerDoc.name || '',
+        farmerCode: farmerDoc.farmer_code || farmerDoc.code || '',
+        litres: txObj.litres,
+        rate: txObj.rate ?? txObj.receiptSnapshot?.rate,
+        payout: txObj.payout,
+        walletBalance:
+          txObj.wallet_balance_after != null
+            ? txObj.wallet_balance_after
+            : null,
+        cumulativeMilk: cumulativeLitres,
+        collectionDate: txObj.collectionDate,
+        collectionShift: txObj.collectionShift || 'AM',
+      });
+      recipient = farmerDoc.phone;
+      message = receipt.sms;
+      idempotencyKey = idempotencyKey || `milk_receipt:${txId}`;
+      metadata = metadata || {
+        transactionId: String(txId),
+        receiptNumber: txObj.receipt_num,
+        litres: txObj.litres,
+        payout: txObj.payout,
+        cumulativeMilk: cumulativeLitres,
+      };
+      farmerId = txObj.farmer_id;
+    }
 
     const smsResult = await smsService.sendSMS({
-      to: farmerDoc.phone,
-      message: receipt.sms,
+      to: recipient,
+      message,
       from: process.env.CELCOM_SENDER_ID || 'JOMUGITAGRI',
       type: 'milk_receipt',
-      cooperativeId: transaction.cooperativeId,
-      farmerId: transaction.farmer_id,
+      cooperativeId: txObj.cooperativeId,
+      farmerId,
       priority: 80,
-      idempotencyKey: `milk_receipt:${transaction._id}`,
-      metadata: {
-        transactionId: transaction._id.toString(),
-        receiptNumber: transaction.receipt_num,
-        litres: transaction.litres,
-        payout: transaction.payout,
+      idempotencyKey: idempotencyKey || buildSmsReceiptIdempotencyKey(txId),
+      metadata: metadata || {
+        transactionId: String(txId),
+        receiptNumber: txObj.receipt_num,
+        litres: txObj.litres,
+        payout: txObj.payout,
       },
     });
-    return {
-      status: smsResult?.queued ? 'queued' : 'not_requested',
-      jobId: smsResult?.jobId ? String(smsResult.jobId) : null,
-      duplicate: !!smsResult?.duplicate,
-    };
+
+    if (smsResult?.queued) {
+      const jobId = smsResult.jobId ? String(smsResult.jobId) : null;
+      if (intent) {
+        await updateMilkSmsIntent(txId, {
+          status: 'queued',
+          job_id: jobId,
+          queued_at: new Date().toISOString(),
+          last_error: null,
+        });
+      }
+      return {
+        status: 'queued',
+        jobId,
+        duplicate: !!smsResult.duplicate,
+      };
+    }
+    if (intent) {
+      await updateMilkSmsIntent(txId, { status: 'not_requested' });
+    }
+    return { status: 'not_requested' };
   } catch (smsError) {
-    if (smsError.code === 'SMS_DISABLED') return { status: 'disabled' };
-    logger.error('Milk SMS failed after committed sync', {
-      transactionId: transaction._id,
+    if (smsError.code === 'SMS_DISABLED') {
+      if (intent) await updateMilkSmsIntent(txId, { status: 'disabled' });
+      return { status: 'disabled' };
+    }
+    if (intent) {
+      await updateMilkSmsIntent(txId, {
+        last_error: smsError.message || 'SMS queue failed',
+        last_attempt_at: new Date().toISOString(),
+      });
+    }
+    logger.error('Milk SMS failed after committed transaction', {
+      transactionId: txId,
       error: smsError.message,
     });
     return { status: 'unknown' };
@@ -650,11 +828,22 @@ const queueMilkReceiptSmsForTransaction = async (transaction) => {
 const attachSmsStatusToSyncResults = async (results = []) => {
   for (const result of results) {
     if (result?.status === 'success' && result.data?.type === 'milk') {
-      const sms = await queueMilkReceiptSmsForTransaction(result.data);
+      const sms = await queueMilkReceiptSmsForTransaction(result.data, {
+        allowLegacySend: true,
+      });
       result.smsQueueStatus = sms.status;
       if (sms.jobId) result.smsJobId = sms.jobId;
     } else if (result?.status === 'duplicate') {
-      result.smsQueueStatus = 'not_duplicated';
+      const intent = result.data?.sms_receipt_intent;
+      if (result.data?.type === 'milk' && intent?.status === 'pending') {
+        const sms = await queueMilkReceiptSmsForTransaction(result.data, {
+          allowLegacySend: false,
+        });
+        result.smsQueueStatus = sms.status;
+        if (sms.jobId) result.smsJobId = sms.jobId;
+      } else {
+        result.smsQueueStatus = 'not_duplicated';
+      }
     } else if (result?.status === 'success') {
       result.smsQueueStatus = 'not_requested';
     }

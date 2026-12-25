@@ -148,6 +148,7 @@ const recordMilkTransaction = async (req, res) => {
         qrUrl: result.qrUrl,
         status: 'completed',
         payout: result.payout ?? result.transaction.payout,
+        rate: result.rate ?? result.transaction.rate ?? null,
         timestamp_local: result.transaction.timestamp_local,
         timestamp_server: result.transaction.timestamp_server,
         collectionDate: result.transaction.collectionDate,
