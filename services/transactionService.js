@@ -11,7 +11,8 @@ const receiptService = require('./receiptService');
 const qrService = require('./qrService');
 const logger = require('../utils/logger');
 const FRAUD_CONFIG = require('../config/fraudConfig');
-const { updateFarmerBalance } = require('../utils/ledgerUtils');
+const { postWalletMovements, runWalletTransaction } = require('../utils/walletLedger');
+const { WALLET_TYPES } = require('../models/ledgerTypes');
 const { formatMilkReceipt } = require('../utils/receiptFormatter');
 const {
   buildMilkReceiptSnapshot,
@@ -101,10 +102,7 @@ const checkDailyFraudLimit = async (farmer_id, litres) => {
   return currentTotal;
 };
 
-const recordMilkTransaction = async (data) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
+const recordMilkTransactionWithSession = async (data, session) => {
   let farmer;
   let transaction;
   let receiptNum;
@@ -181,9 +179,6 @@ const recordMilkTransaction = async (data) => {
       }).session(session);
 
       if (existing) {
-        await session.abortTransaction();
-        session.endSession();
-
         const coopDoc = await Cooperative.findById(cooperativeId).lean();
         const farmerDoc = await Farmer.findOne({ _id: farmer_id, cooperativeId }).lean();
 
@@ -240,6 +235,8 @@ const recordMilkTransaction = async (data) => {
         }
 
         return {
+          __abortWalletTransaction: true,
+          value: {
           transaction: existing,
           receiptNum: existing.receipt_num,
           serverSeqNum: existing.server_seq_num,
@@ -257,6 +254,7 @@ const recordMilkTransaction = async (data) => {
           duplicate: true,
           smsQueueStatus,
           ...(smsResult?.jobId ? { smsJobId: smsResult.jobId } : {}),
+          },
         };
       }
     }
@@ -386,16 +384,8 @@ const recordMilkTransaction = async (data) => {
       zoneName = farmer.zoneName || '';
     }
 
-    // ── 9. Atomic balance from latest ledger ───────────
-    const lastLedger = await Ledger.findOne({
-      cooperativeId,
-      farmerId: farmer_id,
-    })
-      .sort({ timestamp: -1, _id: -1 })
-      .session(session)
-      .lean();
-
-    previousBalance = lastLedger ? lastLedger.runningBalance : 0;
+    // ── 9. Starting snapshot for Transaction metadata ──
+    previousBalance = Number(farmer.currentBalance || 0);
     newBalance = previousBalance + payout;
 
     // ── 10. Create Transaction ─────────────────────────
@@ -446,15 +436,17 @@ const recordMilkTransaction = async (data) => {
       { session }
     );
 
-    // ── 11. Create Ledger Entry ────────────────────────
-    [ledgerEntry] = await Ledger.create(
-      [{
-        cooperativeId,
-        farmerId: farmer_id,
+    // ── 11. Guarded wallet journal + Farmer projection ──
+    const posted = await postWalletMovements({
+      cooperativeId,
+      farmerId: farmer_id,
+      session,
+      conflictMessage: 'Farmer wallet changed concurrently during milk collection. Retry with a fresh read.',
+      movements: [{
         transactionId: transaction._id,
         type: 'MILK_CREDIT',
         amount: payout,
-        runningBalance: newBalance,
+        idempotencyKey: `milk_ledger:${finalKey}`,
         description: `Milk delivery ${receiptNum}`,
         reference: receiptNum,
         createdBy: userId,
@@ -466,14 +458,16 @@ const recordMilkTransaction = async (data) => {
           porter_id,
           zone: zoneName || farmer.zoneName || zone || '',
           zoneId: zoneId || farmer.zoneId || null,
+          collectionDate: effectiveDate,
+          collectionShift,
         },
+        businessDate: effectiveDate,
         timestamp: new Date(),
       }],
-      { session }
-    );
-
-    // ── 12. Update farmer balance ──────────────────────
-    await updateFarmerBalance(farmer_id, newBalance, ledgerEntry._id, session);
+    });
+    ledgerEntry = posted.entry;
+    previousBalance = posted.previousBalance;
+    newBalance = posted.newBalance;
 
     // ── 13. Porter totals ──────────────────────────────
     if (porter_id) {
@@ -554,6 +548,8 @@ const recordMilkTransaction = async (data) => {
           rate: rateInfo.rate,
           receiptSnapshot,
           sms_receipt_intent: smsReceiptIntent,
+          wallet_balance_before: previousBalance,
+          wallet_balance_after: newBalance,
         },
       },
       { session }
@@ -562,94 +558,131 @@ const recordMilkTransaction = async (data) => {
       transaction.rate = rateInfo.rate;
       transaction.receiptSnapshot = receiptSnapshot;
       transaction.sms_receipt_intent = smsReceiptIntent;
+      transaction.wallet_balance_before = previousBalance;
+      transaction.wallet_balance_after = newBalance;
     } catch { /* plain object documents are fine */ }
-
-    // ── 14. Commit ─────────────────────────────────────
-    await session.commitTransaction();
-    session.endSession();
-
-    // =====================================================
-    // OUTSIDE TRANSACTION – SMS failure must not roll back
-    // =====================================================
-    const receipt = {
-      sms: receiptSnapshot.sms,
-      printable: receiptSnapshot.printable,
-      document: receiptSnapshot.document,
-      copies: receiptSnapshot.copies,
-      smsLength: receiptSnapshot.sms ? receiptSnapshot.sms.length : 0,
-      isReprint: false,
-    };
-    const monthly = { litres: cumulativeLitres };
-    const smsResult = await queueMilkReceiptSmsForTransaction(transaction, {
-      allowLegacySend: true,
-    });
-    smsQueueStatus = smsResult.status;
-    if (smsQueueStatus === 'queued') {
-      logger.info('Milk SMS queued', {
-        jobId: smsResult.jobId,
-        phone: farmer.phone,
-        duplicate: !!smsResult.duplicate,
-      });
-    }
-
-    let qrImage = null;
-    try {
-      const qrResult = await qrService.generateQRForTransaction(
-        transaction._id,
-        cooperativeId
-      );
-      qrImage = qrResult.qrImage;
-    } catch (err) {
-      logger.warn('QR generation failed', {
-        transactionId: transaction._id,
-        error: err.message,
-      });
-    }
-
-    const updatedFarmer = await Farmer.findById(farmer_id).lean();
-
-    logger.info('Milk transaction complete', {
-      transactionId: transaction._id,
-      farmerId: farmer._id,
-      farmerCode: farmer.farmer_code || farmer.code || '',
-      farmerName: farmer.name,
-      receiptNum,
-      litres: litresNum,
-      payout,
-      previousBalance,
-      newBalance,
-      cumulativeMilk: monthly.litres,
-    });
 
     return {
       transaction,
+      farmer,
+      cooperativeId,
+      farmer_id,
+      receiptSnapshot,
+      cumulativeLitres,
       receiptNum,
-      serverSeqNum: transaction.server_seq_num,
-      qrUrl: qrService.generateQRUrl(receiptNum),
-      qrImage,
       payout,
-      farmer_code: farmer.farmer_code || farmer.code,
-      farmer_name: updatedFarmer?.name,
       previousBalance,
       newBalance,
       ledgerEntry,
-      receipt,
-      receiptSnapshot,
       rate: rateInfo.rate,
-      duplicate: false,
-      smsQueueStatus,
+      litresNum,
+      smsReceiptIntent,
     };
   } catch (error) {
-    if (session.inTransaction()) {
-      await session.abortTransaction();
-    }
-    session.endSession();
     logger.error('Milk transaction failed', {
       error: error.message,
       stack: error.stack,
     });
     throw error;
   }
+};
+
+const recordMilkTransaction = async (data) => {
+  const outcome = await runWalletTransaction(async (session) => (
+    recordMilkTransactionWithSession(data, session)
+  ), { maxAttempts: 3 });
+
+  if (outcome && outcome.duplicate) {
+    return outcome;
+  }
+
+  const {
+    transaction,
+    farmer,
+    cooperativeId,
+    farmer_id,
+    receiptSnapshot,
+    cumulativeLitres,
+    receiptNum,
+    payout,
+    previousBalance,
+    newBalance,
+    ledgerEntry,
+    rate,
+    smsReceiptIntent,
+  } = outcome;
+
+  // =====================================================
+  // OUTSIDE TRANSACTION – SMS failure must not roll back
+  // =====================================================
+  const receipt = {
+    sms: receiptSnapshot.sms,
+    printable: receiptSnapshot.printable,
+    document: receiptSnapshot.document,
+    copies: receiptSnapshot.copies,
+    smsLength: receiptSnapshot.sms ? receiptSnapshot.sms.length : 0,
+    isReprint: false,
+  };
+  const monthly = { litres: cumulativeLitres };
+  const smsResult = await queueMilkReceiptSmsForTransaction(transaction, {
+    allowLegacySend: true,
+  });
+  let smsQueueStatus = smsResult.status;
+  if (smsQueueStatus === 'queued') {
+    logger.info('Milk SMS queued', {
+      jobId: smsResult.jobId,
+      phone: farmer.phone,
+      duplicate: !!smsResult.duplicate,
+    });
+  }
+
+  let qrImage = null;
+  try {
+    const qrResult = await qrService.generateQRForTransaction(
+      transaction._id,
+      cooperativeId
+    );
+    qrImage = qrResult.qrImage;
+  } catch (err) {
+    logger.warn('QR generation failed', {
+      transactionId: transaction._id,
+      error: err.message,
+    });
+  }
+
+  const updatedFarmer = await Farmer.findById(farmer_id).lean();
+
+  logger.info('Milk transaction complete', {
+    transactionId: transaction._id,
+    farmerId: farmer._id,
+    farmerCode: farmer.farmer_code || farmer.code || '',
+    farmerName: farmer.name,
+    receiptNum,
+    litres: transaction.litres,
+    payout,
+    previousBalance,
+    newBalance,
+    cumulativeMilk: monthly.litres,
+  });
+
+  return {
+    transaction,
+    receiptNum,
+    serverSeqNum: transaction.server_seq_num,
+    qrUrl: qrService.generateQRUrl(receiptNum),
+    qrImage,
+    payout,
+    farmer_code: farmer.farmer_code || farmer.code,
+    farmer_name: updatedFarmer?.name,
+    previousBalance,
+    newBalance,
+    ledgerEntry,
+    receipt,
+    receiptSnapshot,
+    rate,
+    duplicate: false,
+    smsQueueStatus,
+  };
 };
 
 /**
@@ -861,12 +894,11 @@ const syncOfflineTransactions = async (transactions, cooperativeId, context = {}
   }
 
   const { reconcileDeltas } = require('./syncService');
-  const session = await mongoose.startSession();
-  session.startTransaction();
 
   try {
-    const result = await reconcileDeltas(transactions, cooperativeId, session, context);
-    await session.commitTransaction();
+    const result = await runWalletTransaction(async (session) => (
+      reconcileDeltas(transactions, cooperativeId, session, context)
+    ), { maxAttempts: 3 });
     await attachSmsStatusToSyncResults(result.results);
 
     const synced = result.results.filter((r) => r.status === 'success').length;
@@ -881,11 +913,8 @@ const syncOfflineTransactions = async (transactions, cooperativeId, context = {}
       conflicts: result.conflicts,
     };
   } catch (error) {
-    if (session.inTransaction()) await session.abortTransaction();
     logger.error('Offline sync failed', { cooperativeId, error: error.message });
     throw error;
-  } finally {
-    session.endSession();
   }
 };
 
@@ -977,6 +1006,7 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
         $match: {
           cooperativeId: coopOid,
           farmerId: farmerId,
+          type: { $in: WALLET_TYPES },
         },
       },
       {
@@ -1044,6 +1074,7 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
         $match: {
           cooperativeId: coopOid,
           farmerId: farmerId,
+          type: { $in: WALLET_TYPES },
           ...monthTs,
         },
       },
@@ -1094,8 +1125,9 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
     const lastLedger = await Ledger.findOne({
       cooperativeId: coopId,
       farmerId: farmerId,
+      type: { $in: WALLET_TYPES },
     })
-      .sort({ timestamp: -1 })
+      .sort({ postingSeq: -1, timestamp: -1, _id: -1 })
       .lean();
 
     const currentBalance = lastLedger ? lastLedger.runningBalance : 0;
@@ -1203,8 +1235,9 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
     const firstLedger = await Ledger.findOne({
       cooperativeId: coopId,
       farmerId: farmerId,
+      type: { $in: WALLET_TYPES },
     })
-      .sort({ timestamp: 1 })
+      .sort({ postingSeq: 1, timestamp: 1, _id: 1 })
       .lean();
     const openingBalance = firstLedger
       ? firstLedger.runningBalance - firstLedger.amount
@@ -1214,11 +1247,12 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
     const ledgerQuery = {
       cooperativeId: coopOid,
       farmerId: farmerId,
+      type: { $in: WALLET_TYPES },
       ...periodTs,
     };
 
     const ledgerHistory = await Ledger.find(ledgerQuery)
-      .sort({ timestamp: -1 })
+      .sort({ postingSeq: -1, timestamp: -1, _id: -1 })
       .limit(limit)
       .lean();
 

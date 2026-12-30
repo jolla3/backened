@@ -40,6 +40,14 @@ const farmerSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Ledger'
   },
+  // Last wallet posting ordinal assigned to this farmer. On legacy farmers
+  // missing this field the first new posting initializes from the highest
+  // existing Ledger.postingSeq (or 1 when none exists).
+  lastPostingSeq: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
   createdAt: {
     type: Date,
     default: Date.now

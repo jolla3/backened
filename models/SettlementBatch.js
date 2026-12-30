@@ -18,6 +18,7 @@ const settlementBatchSchema = new mongoose.Schema(
     status: {
       type: String,
       enum: [
+        'OPEN',
         'GENERATING',
         'GENERATED',
         'APPROVED',
@@ -31,6 +32,10 @@ const settlementBatchSchema = new mongoose.Schema(
       default: 'GENERATING',
       index: true,
     },
+
+    // Period-guard revision. Incremented atomically only while the batch is
+    // OPEN; settlement lock transitions the row out of OPEN in one update.
+    allocationRevision: { type: Number, default: 0, min: 0 },
 
     // Generation concurrency lock
     generationLockedAt: { type: Date, default: null },
@@ -50,7 +55,6 @@ const settlementBatchSchema = new mongoose.Schema(
     // Legacy report aliases retained for the existing batch screen.
     totalPayableToFarmers: { type: Number, default: 0 },
     totalOwedByFarmers: { type: Number, default: 0 },
-
     averageMilkRate: { type: Number, default: 0 },
     averageMilkRatePerLitre: { type: Number, default: 0 }, // alias used by service
     highestSettlement: { type: Number, default: 0 },

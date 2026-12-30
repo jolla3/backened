@@ -19,9 +19,20 @@ router.post('/batches/:batchId/close', settlementController.closeBatch);
 
 router.get('/overrides/pending', settlementController.getPendingOverrides);
 
-// Payment lifecycle (pending -> confirmed)
+// Payment lifecycle (PENDING -> CONFIRMED/FAILED/CANCELLED; CONFIRMED -> REVERSED)
+router.get('/payments', settlementController.listPayments);
+router.get('/payments/:paymentId', settlementController.getPayment);
 router.post('/:settlementId/payments', settlementController.recordPayment);
 router.put('/payments/:paymentId/confirm', settlementController.confirmPayment);
+router.put('/payments/:paymentId/cancel', settlementController.cancelPayment);
+router.put('/payments/:paymentId/fail', settlementController.failPayment);
+router.put('/payments/:paymentId/reverse', settlementController.reversePayment);
+
+// Noncash liability adjustments (dual control)
+router.get('/liability-adjustments', settlementController.listLiabilityAdjustments);
+router.post('/:settlementId/liability-adjustments', settlementController.requestLiabilityAdjustment);
+router.post('/liability-adjustments/:adjustmentId/approve', settlementController.approveLiabilityAdjustment);
+router.post('/liability-adjustments/:adjustmentId/reject', settlementController.rejectLiabilityAdjustment);
 
 router.post('/:settlementId/override/request', settlementController.requestSettlementOverride);
 router.post('/:settlementId/override/approve', settlementController.approveSettlementOverride);

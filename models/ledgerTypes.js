@@ -8,19 +8,13 @@
 // If a new type is introduced in some other service without being added to
 // this file, settlementService will silently exclude it from netPayable —
 // exactly the class of bug this file exists to prevent.
-//
-// OPEN STRUCTURAL ISSUE (not fixed by this file): amount/runningBalance are
-// still plain JS numbers. round2() in settlementService keeps this service's
-// own writes to two decimal places, but it cannot retroactively make every
-// OTHER writer's numbers financial-grade, and float arithmetic can still
-// accumulate error across thousands of entries. The durable fix is
-// representing money as integer minor-units (cents) or Mongo Decimal128 on
-// the Ledger/Settlement/SettlementBatch schemas themselves — a migration
-// that has to happen at the schema layer, across every writer, not inside
-// one service.
 
 // Types that increase a farmer's wallet, stored with a positive amount.
 const CREDIT_TYPES = ['MILK_CREDIT', 'BONUS'];
+
+// Balance-funded feed return credit. It is a wallet credit (positive amount)
+// but is attributed through the feed recovery subledger, not as milk earnings.
+const FEED_REVERSAL_CREDIT_TYPES = ['FEED_REVERSAL_CREDIT'];
 
 // Types that decrease a farmer's wallet, stored with a negative amount.
 const DEBIT_TYPES = ['FEED_DEBIT', 'LOAN', 'INTEREST', 'PENALTY'];
@@ -40,13 +34,80 @@ const OTHER_TYPES = ['FEED_CASH_SALE', 'PAYMENT'];
 // reversal never happened. So it's trusted-signed, same as MANUAL_ADJUSTMENT.
 const REVERSAL_TYPES = ['REVERSAL'];
 
-const ALL_TYPES = [...CREDIT_TYPES, ...DEBIT_TYPES, ...SIGNED_TYPES, ...REVERSAL_TYPES, ...SETTLEMENT_TYPES, ...OTHER_TYPES];
+const ALL_TYPES = [
+  ...CREDIT_TYPES,
+  ...FEED_REVERSAL_CREDIT_TYPES,
+  ...DEBIT_TYPES,
+  ...SIGNED_TYPES,
+  ...REVERSAL_TYPES,
+  ...SETTLEMENT_TYPES,
+  ...OTHER_TYPES,
+];
 
-// Everything a monthly settlement should sum into netPayable.
+// Legacy settleable set. V2 settlement calculations use MILK_EARNING_TYPES
+// and OTHER_DEDUCTION_TYPES below; feed recovery is driven exclusively by
+// FeedRecoveryAllocation records, never by summing FEED_DEBIT ledger rows.
 const SETTLEABLE_TYPES = [...CREDIT_TYPES, ...DEBIT_TYPES, ...SIGNED_TYPES, ...REVERSAL_TYPES];
+
+// Ledger types that belong to the calendar milk settlement entitlement.
+const MILK_EARNING_TYPES = ['MILK_CREDIT', 'BONUS', 'MANUAL_ADJUSTMENT', 'REVERSAL'];
+// Non-feed deductions assigned to the settlement month.
+const OTHER_DEDUCTION_TYPES = ['LOAN', 'INTEREST', 'PENALTY'];
+// Feed-side wallet/journal types. FEED_CASH_SALE is legacy/non-wallet.
+const FEED_TYPES = ['FEED_DEBIT', 'FEED_REVERSAL_CREDIT', 'FEED_CASH_SALE'];
+
+// Authoritative wallet membership. Wallet rows are signed economic movements;
+// SETTLEMENT is the wallet-to-disbursement transfer row. Legacy FEED_CASH_SALE
+// and PAYMENT rows are reporting/audit records, never wallet movements.
+const WALLET_TYPES = [
+  ...SETTLEABLE_TYPES,
+  ...FEED_REVERSAL_CREDIT_TYPES,
+  ...SETTLEMENT_TYPES,
+];
+const NON_WALLET_TYPES = [...OTHER_TYPES];
+
+const isWalletLedgerType = (type) => WALLET_TYPES.includes(type);
+const isNonWalletLedgerType = (type) => NON_WALLET_TYPES.includes(type);
+
+// Coerce a ledger row (or type + amount) into its signed wallet movement.
+// Non-wallet rows contribute zero and are ignored by wallet arithmetic.
+const getWalletMovementAmount = (typeOrRow, maybeAmount) => {
+  let type;
+  let amount;
+  if (typeOrRow && typeof typeOrRow === 'object') {
+    type = typeOrRow.type;
+    amount = typeOrRow.amount;
+  } else {
+    type = typeOrRow;
+    amount = maybeAmount;
+  }
+  if (!isWalletLedgerType(type)) return 0;
+  const value = Number(amount);
+  return Number.isFinite(value) ? value : 0;
+};
+
+const classifyLedgerType = (type) => {
+  if (isWalletLedgerType(type)) {
+    return {
+      type,
+      affectsWallet: true,
+      category: SETTLEMENT_TYPES.includes(type)
+        ? 'settlement'
+        : FEED_REVERSAL_CREDIT_TYPES.includes(type)
+          ? 'feed_credit'
+          : DEBIT_TYPES.includes(type)
+            ? 'debit'
+            : CREDIT_TYPES.includes(type)
+              ? 'credit'
+              : 'signed',
+    };
+  }
+  return { type, affectsWallet: false, category: 'non_wallet' };
+};
 
 module.exports = {
   CREDIT_TYPES,
+  FEED_REVERSAL_CREDIT_TYPES,
   DEBIT_TYPES,
   SIGNED_TYPES,
   REVERSAL_TYPES,
@@ -54,4 +115,13 @@ module.exports = {
   OTHER_TYPES,
   ALL_TYPES,
   SETTLEABLE_TYPES,
+  MILK_EARNING_TYPES,
+  OTHER_DEDUCTION_TYPES,
+  FEED_TYPES,
+  WALLET_TYPES,
+  NON_WALLET_TYPES,
+  isWalletLedgerType,
+  isNonWalletLedgerType,
+  getWalletMovementAmount,
+  classifyLedgerType,
 };

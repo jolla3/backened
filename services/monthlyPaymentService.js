@@ -23,7 +23,7 @@ const mongoose = require('mongoose');
 const Farmer = require('../models/farmer');
 const Ledger = require('../models/ledger');
 const Cooperative = require('../models/cooperative');
-const { SETTLEABLE_TYPES } = require('../models/ledgerTypes');
+const { SETTLEABLE_TYPES, WALLET_TYPES } = require('../models/ledgerTypes');
 const {
   getPeriodBounds,
   computePeriodSettlement,
@@ -41,9 +41,8 @@ const requireCooperativeId = (cooperativeId) => {
 };
 
 /**
- * Opening wallet position per farmer: sum of ALL ledger amounts
- * with timestamp strictly before periodStart.
- * Matches settlementService.getOpeningBalanceFromAmounts (no type filter).
+ * Opening wallet position per farmer: sum of wallet ledger amounts
+ * with timestamp strictly before periodStart. Legacy non-wallet rows are excluded.
  */
 const loadOpeningBalancesByFarmer = async (cooperativeId, farmerIds, periodStart) => {
   if (!farmerIds.length) return new Map();
@@ -53,6 +52,7 @@ const loadOpeningBalancesByFarmer = async (cooperativeId, farmerIds, periodStart
       $match: {
         cooperativeId,
         farmerId: { $in: farmerIds },
+        type: { $in: WALLET_TYPES },
         timestamp: { $lt: periodStart },
       },
     },
@@ -239,6 +239,9 @@ const calculateMonthlyPayments = async ({ cooperativeId, year, month }) => {
   });
 
   return {
+    basis: 'month_only_wallet_activity_analysis',
+    isBankInstruction: false,
+    warning: 'Month-only wallet ledger analysis. Not a locked settlement payout or bank instruction.',
     cooperative: { id: cooperative._id, name: cooperative.name },
     period: {
       year: y,

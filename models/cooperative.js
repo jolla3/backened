@@ -13,6 +13,19 @@ const cooperativeSchema = new mongoose.Schema({
     min: 1,
     max: 28,
   },
+  // Effective-dated feed closing-day policy history. Each entry applies from
+  // effectiveFrom (Nairobi business date YYYY-MM-DD) inclusive until replaced.
+  // Historical sales keep their frozen period snapshot; offline clients can
+  // validate a captured policy reference against this history.
+  feedClosingDayHistory: [
+    {
+      closingDay: { type: Number, min: 1, max: 28, required: true },
+      effectiveFrom: { type: String, match: /^\d{4}-\d{2}-\d{2}$/ },
+      changedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      changedAt: Date,
+      note: String,
+    },
+  ],
   // SMS receipts are enabled by default for every cooperative. An explicit
   // false remains an administrator-controlled opt-out.
   smsEnabled: { type: Boolean, default: true },

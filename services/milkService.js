@@ -7,7 +7,7 @@ const Farmer = require('../models/farmer');
 const Porter = require('../models/porter');
 const RateVersion = require('../models/rateVersion');
 const Ledger = require('../models/ledger');
-const { updateFarmerBalance } = require('../utils/ledgerUtils');
+const { postWalletMovements, runWalletTransaction } = require('../utils/walletLedger');
 const { generateServerSeqNum, getActiveRateVersion } = require('../services/transactionService');
 const { generateReceiptNum } = require('../utils/receiptNumberGenerator'); // ← correct source
 const receiptFormatter = require('../utils/receiptFormatter');
@@ -103,10 +103,7 @@ const addManualMilkEntry = async ({
   zone,
   createdBy,
 }) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
+  const outcome = await runWalletTransaction(async (session) => {
     // ── 1. Validate inputs ──────────────────────────────────
     if (!cooperativeId) throw new Error('cooperativeId is required');
     if (!farmerId) throw new Error('farmerId is required');
@@ -220,32 +217,32 @@ const addManualMilkEntry = async ({
       throw error;
     }
 
-    // ── 10. Balance & Ledger ────────────────────────────────
-    const previousBalance = farmer.currentBalance || 0;
-    const newBalance = previousBalance + payout;
-
-    const [ledgerEntry] = await Ledger.create([{
+    // ── 10. Guarded wallet journal + projection ────────────
+    const wallet = await postWalletMovements({
       cooperativeId: cooperative._id,
       farmerId: farmer._id,
-      transactionId: transaction._id,
-      type: 'MILK_CREDIT',
-      amount: payout,
-      runningBalance: newBalance,
-      description: `Milk delivery ${receiptNum}`,
-      reference: receiptNum,
-      createdBy,
-      metadata: {
-        litres: litresNum,
-        rate: rateInfo.rate,
-        rate_version_id: rateInfo.rate_version_id,
-        porter_id: porter._id,
-        collectionShift,
-        collectionDate,
-      },
-      timestamp: new Date(),
-    }], { session });
-
-    await updateFarmerBalance(farmer._id, newBalance, ledgerEntry._id, session);
+      session,
+      movements: [{
+        transactionId: transaction._id,
+        type: 'MILK_CREDIT',
+        amount: payout,
+        description: `Milk delivery ${receiptNum}`,
+        reference: receiptNum,
+        createdBy,
+        metadata: {
+          litres: litresNum,
+          rate: rateInfo.rate,
+          rate_version_id: rateInfo.rate_version_id,
+          porter_id: porter._id,
+          collectionShift,
+          collectionDate,
+        },
+        timestamp: new Date(),
+      }],
+    });
+    const ledgerEntry = wallet.entry;
+    const previousBalance = wallet.previousBalance;
+    const newBalance = wallet.newBalance;
 
     // ── 11. Porter totals ───────────────────────────────────
     await Porter.findByIdAndUpdate(
@@ -259,112 +256,129 @@ const addManualMilkEntry = async ({
       { session }
     );
 
-    // ── 12. Commit ──────────────────────────────────────────
-    await session.commitTransaction();
-    session.endSession();
-
-    // ── 13. Receipt + SMS (outside transaction) ─────────────
-    let receipt = null;
-    if (farmer.phone) {
-      try {
-        const cumulative = await getCumulativeMilk({
-          farmerId: farmer._id,
-          cooperativeId: cooperative._id,
-          asOfDate: collectionDate,
-          asOfShift: collectionShift,
-        });
-        const cumulativeLitres = cumulative.litres;
-
-        const receiptData = {
-          cooperativeName: cooperative.name,
-          receiptNumber: receiptNum,
-          farmerName: farmer.name,
-          farmerCode: farmer.farmer_code || farmer.code || 'N/A',
-          litres: litresNum,
-          payout,
-          walletBalance: newBalance,
-          cumulativeMilk: cumulativeLitres,
-          collectionDate,
-          collectionShift,
-        };
-
-        receipt = receiptFormatter.formatMilkReceipt(receiptData);
-
-        logger.info('FINAL MILK SMS', {
-          receiptNum,
-          length: receipt.smsLength,
-          message: receipt.sms,
-          cumulativeMilk: cumulativeLitres,
-          collectionDate,
-          collectionShift,
-        });
-
-        await smsService.queueSMS({
-          to: farmer.phone,
-          message: receipt.sms,
-          type: 'milk_receipt',
-          cooperativeId: cooperative._id,
-          farmerId: farmer._id,
-          metadata: {
-            receiptNumber: receiptNum,
-            collectionDate,
-            collectionShift,
-            litres: litresNum,
-            cumulativeMilk: cumulativeLitres,
-            entryMethod: 'manual',
-          },
-        });
-
-        logger.info('Manual milk receipt SMS queued', {
-          phone: farmer.phone,
-          receiptNum,
-          cumulative: cumulativeLitres,
-        });
-      } catch (err) {
-        logger.warn('Receipt generation or SMS queue failed (non-critical)', {
-          farmerId: farmer._id,
-          error: err.message,
-        });
-      }
-    }
-
-    logger.info('✅ Manual milk entry added', {
-      transactionId: transaction._id,
-      receiptNum,
-      litres: litresNum,
-      payout,
-      farmer: farmer.name,
-      porter: porter.name,
-      createdBy,
-      collectionShift,
-      collectionDate,
-    });
-
     return {
-      success: true,
+      cooperative,
+      farmer,
+      porter,
       transaction,
-      receiptNum,
-      payout,
-      farmerName: farmer.name,
-      porterName: porter.name,
+      ledgerEntry,
       previousBalance,
       newBalance,
-      ledgerEntry,
-      receipt,
+      receiptNum,
+      litresNum,
+      payout,
+      collectionDate,
+      collectionShift,
+      createdBy,
     };
-  } catch (error) {
-    if (session.inTransaction()) {
-      await session.abortTransaction();
-    }
-    session.endSession();
-
-    if (error.code === 'DUPLICATE_MILK_ENTRY') {
-      throw error;
-    }
-
+  }, { maxAttempts: 3 }).catch((error) => {
+    if (error.code === 'DUPLICATE_MILK_ENTRY') throw error;
     logger.error('Manual milk entry failed', { error: error.message });
     throw error;
+  });
+
+  const {
+    cooperative,
+    farmer,
+    porter,
+    transaction,
+    ledgerEntry,
+    previousBalance,
+    newBalance,
+    receiptNum,
+    litresNum,
+    payout,
+  } = outcome;
+
+  // ── Receipt + SMS (outside transaction) ─────────────
+  let receipt = null;
+  if (farmer.phone) {
+    try {
+      const cumulative = await getCumulativeMilk({
+        farmerId: farmer._id,
+        cooperativeId: cooperative._id,
+        asOfDate: collectionDate,
+        asOfShift: collectionShift,
+      });
+      const cumulativeLitres = cumulative.litres;
+
+      const receiptData = {
+        cooperativeName: cooperative.name,
+        receiptNumber: receiptNum,
+        farmerName: farmer.name,
+        farmerCode: farmer.farmer_code || farmer.code || 'N/A',
+        litres: litresNum,
+        payout,
+        walletBalance: newBalance,
+        cumulativeMilk: cumulativeLitres,
+        collectionDate,
+        collectionShift,
+      };
+
+      receipt = receiptFormatter.formatMilkReceipt(receiptData);
+
+      logger.info('FINAL MILK SMS', {
+        receiptNum,
+        length: receipt.smsLength,
+        message: receipt.sms,
+        cumulativeMilk: cumulativeLitres,
+        collectionDate,
+        collectionShift,
+      });
+
+      await smsService.queueSMS({
+        to: farmer.phone,
+        message: receipt.sms,
+        type: 'milk_receipt',
+        cooperativeId: cooperative._id,
+        farmerId: farmer._id,
+        metadata: {
+          receiptNumber: receiptNum,
+          collectionDate,
+          collectionShift,
+          litres: litresNum,
+          cumulativeMilk: cumulativeLitres,
+          entryMethod: 'manual',
+        },
+      });
+
+      logger.info('Manual milk receipt SMS queued', {
+        phone: farmer.phone,
+        receiptNum,
+        cumulative: cumulativeLitres,
+      });
+    } catch (err) {
+      logger.warn('Receipt generation or SMS queue failed (non-critical)', {
+        farmerId: farmer._id,
+        error: err.message,
+      });
+    }
   }
+
+  logger.info('✅ Manual milk entry added', {
+    transactionId: transaction._id,
+    receiptNum,
+    litres: litresNum,
+    payout,
+    farmer: farmer.name,
+    porter: porter.name,
+    createdBy,
+    collectionShift,
+    collectionDate,
+  });
+
+  return {
+    success: true,
+    transaction,
+    receiptNum,
+    payout,
+    farmerName: farmer.name,
+    porterName: porter.name,
+    previousBalance,
+    newBalance,
+    ledgerEntry,
+    receipt,
+  };
 };
 
 /**
@@ -420,11 +434,9 @@ const addManualMilkEntryBatch = async ({
   // Run the idempotent SMS defaults migration before opening a transaction.
   await ensureCooperativeSmsDefaults();
 
-  const session = await mongoose.startSession();
-  session.startTransaction();
   const batchId = crypto.randomUUID();
-
-  try {
+  const outcome = await runWalletTransaction(async (session) => {
+    try {
     const cooperative = await Cooperative.findById(cooperativeId).session(session);
     if (!cooperative) throw new Error('Cooperative not found');
 
@@ -458,7 +470,8 @@ const addManualMilkEntryBatch = async ({
     }
 
     let runningBalance = Number(farmer.currentBalance) || 0;
-    const previousBalance = runningBalance;
+    let previousBalance = runningBalance;
+    const ledgerMovements = [];
     let totalLitres = 0;
     let totalPayout = 0;
     const createdEntries = [];
@@ -503,14 +516,10 @@ const addManualMilkEntryBatch = async ({
         idempotency_key: idempotencyKeys[index],
       }], { session });
 
-      const nextBalance = Math.round((runningBalance + payout + Number.EPSILON) * 100) / 100;
-      const [ledgerEntry] = await Ledger.create([{
-        cooperativeId: cooperative._id,
-        farmerId: farmer._id,
+      ledgerMovements.push({
         transactionId: transaction._id,
         type: 'MILK_CREDIT',
         amount: payout,
-        runningBalance: nextBalance,
         description: `Missed milk delivery ${receiptNum}`,
         reference: receiptNum,
         createdBy,
@@ -524,19 +533,8 @@ const addManualMilkEntryBatch = async ({
           missedCollectionBatchId: batchId,
         },
         timestamp: new Date(),
-      }], { session });
+      });
 
-      const balanceUpdate = await updateFarmerBalance(
-        farmer._id, nextBalance, ledgerEntry._id, session, { currentBalance: runningBalance }
-      );
-      if (!balanceUpdate) {
-        const conflict = new Error('Farmer balance changed during this batch. No entries were saved; retry the submission.');
-        conflict.code = 'FARMER_BALANCE_CONFLICT';
-        conflict.statusCode = 409;
-        throw conflict;
-      }
-
-      runningBalance = nextBalance;
       totalLitres = Math.round((totalLitres + entry.litres + Number.EPSILON) * 100) / 100;
       totalPayout = Math.round((totalPayout + payout + Number.EPSILON) * 100) / 100;
       createdEntries.push({
@@ -549,6 +547,17 @@ const addManualMilkEntryBatch = async ({
         payout,
       });
     }
+
+    const postedBatch = await postWalletMovements({
+      cooperativeId: cooperative._id,
+      farmerId: farmer._id,
+      session,
+      movements: ledgerMovements,
+      conflictCode: 'FARMER_BALANCE_CONFLICT',
+      conflictMessage: 'Farmer balance changed during this batch. No entries were saved; retry the submission.',
+    });
+    previousBalance = postedBatch.previousBalance;
+    runningBalance = postedBatch.newBalance;
 
     await Porter.findByIdAndUpdate(porter._id, {
       $inc: {
@@ -610,11 +619,6 @@ const addManualMilkEntryBatch = async ({
       smsJobId = queued?.jobId || null;
     }
 
-    await session.commitTransaction();
-    logger.info('Missed milk collection batch committed', {
-      batchId, farmerId, porterId, entryCount: createdEntries.length,
-      totalLitres, totalPayout, smsQueued,
-    });
     return {
       success: true,
       batchId,
@@ -633,26 +637,32 @@ const addManualMilkEntryBatch = async ({
       smsReason,
       receipt: batchReceipt,
     };
-  } catch (error) {
-    if (session.inTransaction()) await session.abortTransaction();
-    if (error.code === 11000) {
-      const duplicate = new Error('A collection record for one of these farmer dates/shifts was saved by another request. Reload the history and retry only the missing shifts.');
-      duplicate.code = 'DUPLICATE_MILK_ENTRY';
-      duplicate.statusCode = 409;
-      error = duplicate;
-    } else if (error.code === 112) {
-      const conflict = new Error('Another transaction changed this farmer account during the batch. No entries were saved; reload and retry.');
-      conflict.code = 'FARMER_BALANCE_CONFLICT';
-      conflict.statusCode = 409;
-      error = conflict;
+    } catch (error) {
+      if (error.code === 11000) {
+        const duplicate = new Error('A collection record for one of these farmer dates/shifts was saved by another request. Reload the history and retry only the missing shifts.');
+        duplicate.code = 'DUPLICATE_MILK_ENTRY';
+        duplicate.statusCode = 409;
+        error = duplicate;
+      } else if (error.code === 112) {
+        const conflict = new Error('Another transaction changed this farmer account during the batch. No entries were saved; reload and retry.');
+        conflict.code = 'FARMER_BALANCE_CONFLICT';
+        conflict.statusCode = 409;
+        error = conflict;
+      }
+      throw error;
     }
+  }, { maxAttempts: 3 }).catch((error) => {
     logger.error('Missed milk collection batch failed', {
       farmerId, porterId, entryCount: normalizedEntries.length, error: error.message,
     });
     throw error;
-  } finally {
-    await session.endSession();
-  }
+  });
+
+  logger.info('Missed milk collection batch committed', {
+    batchId, farmerId, porterId, entryCount: outcome.entryCount,
+    totalLitres: outcome.totalLitres, totalPayout: outcome.totalPayout, smsQueued: outcome.smsQueued,
+  });
+  return outcome;
 };
 
 module.exports = {

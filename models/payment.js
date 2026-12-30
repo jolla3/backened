@@ -38,7 +38,7 @@ const paymentSchema = new mongoose.Schema(
 
     status: {
       type: String,
-      enum: ['PENDING', 'CONFIRMED', 'FAILED', 'CANCELLED'],
+      enum: ['PENDING', 'CONFIRMED', 'FAILED', 'CANCELLED', 'REVERSED'],
       default: 'PENDING',
       index: true,
     },
@@ -50,7 +50,16 @@ const paymentSchema = new mongoose.Schema(
     },
     confirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     confirmedAt: Date,
+    cancelledBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    cancelledAt: Date,
+    cancelReason: String,
+    failedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    failedAt: Date,
     failureReason: String,
+    reversedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    reversedAt: Date,
+    reversalReason: String,
+    reversalReference: String,
     notes: String,
 
     // No index: true here — unique sparse index is declared below

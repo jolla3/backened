@@ -7,11 +7,32 @@ const Ledger = require('../models/ledger');
 const smsService = require('./smsService');
 const transactionService = require('./transactionService');
 const logger = require('../utils/logger');
-const { updateFarmerBalance } = require('../utils/ledgerUtils');
+const { WALLET_TYPES } = require('../models/ledgerTypes');
+const { postWalletMovements, getWalletBalance } = require('../utils/walletLedger');
 const { formatFeedReceipt } = require('../utils/receiptFormatter');
 const { generateReceiptNum } = require('../utils/receiptNumberGenerator');
   const { getKenyaDateString, getKenyaHour } = require('../utils/dateUtils');
 const { getFeedPeriodForDate } = require('../utils/feedPeriodUtils');
+const FeedRecoveryAllocation = require('../models/feedRecoveryAllocation');
+const { createOriginalAllocationForTransaction } = require('./feedAccountingService');
+
+const serializeRecoveryAllocation = (allocation) => {
+  if (!allocation) return null;
+  const a = typeof allocation.toObject === 'function' ? allocation.toObject() : allocation;
+  return {
+    _id: a._id,
+    kind: a.kind,
+    originalFeedPeriodKey: a.originalFeedPeriodKey || null,
+    intendedYear: a.intendedYear ?? null,
+    intendedMonth: a.intendedMonth ?? null,
+    year: a.year,
+    month: a.month,
+    amount: a.amount,
+    delta: a.delta,
+    status: a.status,
+    createsWalletMovement: false,
+  };
+};
 
 // ── Helper ──────────────────────────────────────────────
 const getFeedPurchaseFarmer = async (identifier, cooperativeId) => {
@@ -39,8 +60,9 @@ const getFeedPurchaseFarmer = async (identifier, cooperativeId) => {
   const lastLedger = await Ledger.findOne({
     cooperativeId: coop._id,
     farmerId: farmer._id,
+    type: { $in: WALLET_TYPES },
   })
-    .sort({ timestamp: -1 })
+    .sort({ postingSeq: -1, timestamp: -1, _id: -1 })
     .lean();
 
   const currentBalance = lastLedger ? lastLedger.runningBalance : farmer.currentBalance;
@@ -176,6 +198,18 @@ const purchaseFeed = async (data, session) => {
       isReprint: true,
     });
 
+    const existingAllocations =
+      related.some((t) => t.paymentMethod === 'balance') &&
+      typeof FeedRecoveryAllocation.find === 'function'
+        ? await FeedRecoveryAllocation.find({
+            cooperativeId,
+            transactionId: { $in: related.map((t) => t._id) },
+          })
+            .sort({ createdAt: 1 })
+            .session(session)
+            .lean()
+        : [];
+    const feedPeriodSnapshot = existing.feedPeriod || null;
     return {
       success: true,
       duplicate: true,
@@ -189,7 +223,14 @@ const purchaseFeed = async (data, session) => {
       collectedBy: collectedByName,
       totalCost,
       paymentMethod: existing.paymentMethod,
-      feedPeriod: existing.feedPeriod || null,
+      feedPeriod: feedPeriodSnapshot,
+      businessDate:
+        feedPeriodSnapshot?.businessDate || existing.collectionDate || null,
+      postedAt:
+        (existing.createdAt && new Date(existing.createdAt).toISOString()) ||
+        (existing.timestamp_server && new Date(existing.timestamp_server).toISOString()) ||
+        null,
+      recoveryAllocations: existingAllocations.map(serializeRecoveryAllocation).filter(Boolean),
       balanceBefore,
       balanceAfter,
       paymentSummary: {
@@ -339,7 +380,7 @@ const purchaseFeed = async (data, session) => {
         stock: { $gte: quantity },
       },
       { $inc: { stock: -quantity }, $set: { updated_by: adminId, updatedAt: new Date() } },
-      { new: true, session }
+      { returnDocument: 'after', session }
     );
     if (!decremented) {
       throw new Error(`Insufficient stock: ${product.name}`);
@@ -355,106 +396,85 @@ const purchaseFeed = async (data, session) => {
     });
   }
 
-  // Atomic balance from latest ledger (same session)
-  const lastLedger = await Ledger.findOne({
+  // Refresh the wallet projection from the authoritative wallet journal.
+  // Cash sales are not wallet rows and create no Ledger entry.
+  const walletSnapshot = await getWalletBalance({
     cooperativeId: cooperative._id,
     farmerId: farmer._id,
-  })
-    .sort({ timestamp: -1, _id: -1 })
-    .session(session)
-    .lean();
-
-  const currentRunningBalance = lastLedger
-    ? lastLedger.runningBalance
-    : (farmer.currentBalance || 0);
+    session,
+  });
+  const currentRunningBalance = walletSnapshot.balance;
 
   let balanceBefore = currentRunningBalance;
   let balanceAfter = currentRunningBalance;
 
   if (paymentMethod === 'balance') {
-    const newRunningBalance = parseFloat((currentRunningBalance - totalCost).toFixed(2));
-
-    if (!ALLOW_NEGATIVE_BALANCE && newRunningBalance < 0) {
-      throw new Error(
-        `Insufficient balance. Available: KES ${currentRunningBalance.toFixed(2)}, required: KES ${totalCost.toFixed(2)}`
-      );
-    }
-
-    // One ledger line per transaction line so product-level financial reports
-    // attribute revenue to the correct product rather than the whole basket to
-    // the first line.
-    let running = currentRunningBalance;
-    const ledgerDocs = transactions.map((tx) => {
-      running = parseFloat((running - (tx.cost || 0)).toFixed(2));
-      return {
-        cooperativeId: cooperative._id,
-        farmerId: farmer._id,
-        transactionId: tx._id,
-        type: 'FEED_DEBIT',
-        amount: -(tx.cost || 0),
-        runningBalance: running,
-        description: `Feed purchase - ${purchaseReceiptNum}`,
-        reference: purchaseReceiptNum,
-        createdBy: adminId,
-        metadata: {
-          productId: tx.product_id ? tx.product_id.toString() : null,
-          quantity: tx.quantity,
-          paymentMethod: 'balance',
-          clientIdempotencyKey,
-          purchaseId: purchaseId.toString(),
-        },
-        timestamp: new Date(),
-      };
-    });
-
-    const ledgerEntries = await Ledger.create(ledgerDocs, { session, ordered: true });
-    const lastEntry = ledgerEntries[ledgerEntries.length - 1];
-
-    await updateFarmerBalance(farmer._id, running, lastEntry._id, session);
-
-    balanceBefore = currentRunningBalance;
-    balanceAfter = running;
-
-    logger.info('Ledger entries created for feed purchase (balance)', {
-      farmerId,
-      amount: -totalCost,
-      runningBalance: running,
-      ledgerCount: ledgerEntries.length,
-    });
-  } else {
-    // Cash: record the sale as a ledger movement so cash feed revenue is
-    // visible to the same financial reports as balance-funded sales, without
-    // changing the farmer's wallet balance.
-    const cashEntries = transactions.map((tx) => ({
-      cooperativeId: cooperative._id,
-      farmerId: farmer._id,
+    // One wallet ledger line per transaction line so product-level financial
+    // reports attribute revenue to the correct product. All rows are appended
+    // in one guarded, ordered wallet posting.
+    const movements = transactions.map((tx) => ({
       transactionId: tx._id,
-      type: 'FEED_CASH_SALE',
-      amount: Math.abs(tx.cost || 0),
-      runningBalance: currentRunningBalance,
-      description: `Cash feed sale - ${purchaseReceiptNum}`,
+      type: 'FEED_DEBIT',
+      amount: -(tx.cost || 0),
+      description: `Feed purchase - ${purchaseReceiptNum}`,
       reference: purchaseReceiptNum,
       createdBy: adminId,
       metadata: {
         productId: tx.product_id ? tx.product_id.toString() : null,
         quantity: tx.quantity,
-        paymentMethod: 'cash',
+        paymentMethod: 'balance',
         clientIdempotencyKey,
         purchaseId: purchaseId.toString(),
       },
       timestamp: new Date(),
     }));
-    await Ledger.create(cashEntries, { session, ordered: true });
+    const posted = await postWalletMovements({
+      cooperativeId: cooperative._id,
+      farmerId: farmer._id,
+      movements,
+      session,
+      allowNegativeBalance: ALLOW_NEGATIVE_BALANCE,
+      insufficientBalanceMessage: `Insufficient balance. Required: KES ${totalCost.toFixed(2)}`,
+    });
 
+    balanceBefore = posted.previousBalance;
+    balanceAfter = posted.newBalance;
+
+    logger.info('Ledger entries created for feed purchase (balance)', {
+      farmerId,
+      amount: -totalCost,
+      runningBalance: balanceAfter,
+      ledgerCount: posted.entries.length,
+    });
+  } else {
+    // Cash-funded feed sales are reported from Transaction facts, not Ledger.
     balanceBefore = currentRunningBalance;
     balanceAfter = currentRunningBalance;
 
-    logger.info('Cash feed sale ledger entries created', {
+    logger.info('Cash feed sale recorded without wallet ledger movement', {
       farmerId,
       totalCost,
       receiptNum: purchaseReceiptNum,
-      ledgerCount: cashEntries.length,
+      ledgerCount: 0,
     });
+  }
+
+  // Feed recovery allocation subledger (balance-funded lines only). This runs
+  // in the same transaction as the wallet debit and stock decrement; cash
+  // sales create no allocation. Late/offline acceptance is handled by the
+  // sync path using the same frozen feedPeriod snapshot.
+  const recoveryAllocations = [];
+  if (paymentMethod === 'balance') {
+    for (const tx of transactions) {
+      const allocation = await createOriginalAllocationForTransaction({
+        transaction: tx,
+        cooperativeId: cooperative._id,
+        createdBy: adminId,
+        reason: `Feed purchase ${purchaseReceiptNum}`,
+        session,
+      });
+      if (allocation) recoveryAllocations.push(allocation);
+    }
   }
 
   // Receipt (compact SMS via formatFeedReceipt). Persist the exact receipt
@@ -539,6 +559,9 @@ const purchaseFeed = async (data, session) => {
     reprint: false,
     transactionReference: purchaseId.toString(),
     feedPeriod,
+    businessDate: feedPeriod.businessDate,
+    postedAt: purchaseTimestamp.toISOString(),
+    recoveryAllocations: recoveryAllocations.map(serializeRecoveryAllocation).filter(Boolean),
     farmerName: farmer.name,
     transactions,
     purchaseId: purchaseId.toString(),

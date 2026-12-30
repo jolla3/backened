@@ -20,15 +20,21 @@ const reconciliationId = '64b000000000000000000003';
 const targetRateVersionId = '64b000000000000000000004';
 const sourceRateVersionId = '64b000000000000000000005';
 const session = {
-  withTransaction: jest.fn(async (callback) => callback()),
+  startTransaction: jest.fn(),
+  commitTransaction: jest.fn().mockResolvedValue(undefined),
+  abortTransaction: jest.fn().mockResolvedValue(undefined),
+  inTransaction: jest.fn(() => true),
   endSession: jest.fn().mockResolvedValue(undefined),
 };
 
 const query = (value) => {
+  const promise = Promise.resolve(value);
   const chain = {
     select: jest.fn(() => chain),
     session: jest.fn(() => chain),
-    lean: jest.fn().mockResolvedValue(value),
+    lean: jest.fn(() => promise),
+    then: (resolve, reject) => promise.then(resolve, reject),
+    catch: (reject) => promise.catch(reject),
   };
   return chain;
 };
@@ -118,7 +124,12 @@ describe('milk rate reconciliation transactional adjustment writes', () => {
       amountCredited: 90,
     });
     expect(Ledger.create).toHaveBeenCalledWith(
-      expect.arrayContaining([expect.objectContaining({ amount: 90, type: 'MANUAL_ADJUSTMENT' })]),
+      expect.arrayContaining([expect.objectContaining({
+        amount: 90,
+        type: 'MANUAL_ADJUSTMENT',
+        runningBalance: 190,
+        postingSeq: 1,
+      })]),
       { session, ordered: true },
     );
     expect(MilkRateAdjustment.create).toHaveBeenCalledWith(
@@ -133,7 +144,8 @@ describe('milk rate reconciliation transactional adjustment writes', () => {
       190,
       '64b000000000000000000099',
       session,
-      { currentBalance: 100 },
+      { cooperativeId, currentBalance: 100, lastLedgerId: null },
+      { lastPostingSeq: 1 },
     );
     expect(session.endSession).toHaveBeenCalledTimes(1);
   });

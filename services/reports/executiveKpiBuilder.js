@@ -14,24 +14,49 @@ const buildExecutiveKpis = (operational, financial, settlement) => {
   const collectionEfficiency = totalFarmers > 0 ? (activeFarmers / totalFarmers) * 100 : 0;
   const transactions = overview.totalMilkTransactions || 0;
 
-  // ── Financial from Ledger ──
-  const feedDebitAmount = movementBreakdown?.FEED_DEBIT?.amount || 0;
-  const feedCashSaleAmount = movementBreakdown?.FEED_CASH_SALE?.amount || 0;
-  const totalFeedRevenue = feedDebitAmount + feedCashSaleAmount;
-  const balanceFeedSales = feedDebitAmount;
-  const cashFeedSales = feedCashSaleAmount;
+  // ── Feed revenue from completed Transaction feed sales (not legacy ledger) ──
+  const productFeedRows = Array.isArray(financial.feedRevenueByProduct)
+    ? financial.feedRevenueByProduct
+    : [];
+  const productFeedRevenue = productFeedRows.reduce(
+    (sum, p) => sum + (Number(p.totalRevenue) || 0),
+    0
+  );
+  const operationalFeedRevenue = operational.feedRevenue || {};
+  const totalFeedRevenue = Number(
+    operationalFeedRevenue.total != null ? operationalFeedRevenue.total : productFeedRevenue
+  ) || 0;
+  const cashFeedSales = Number(
+    operationalFeedRevenue.cash != null
+      ? operationalFeedRevenue.cash
+      : productFeedRows.reduce((sum, p) => sum + (Number(p.cashRevenue) || 0), 0)
+  ) || 0;
+  const balanceFeedSales = Number(
+    operationalFeedRevenue.balance != null
+      ? operationalFeedRevenue.balance
+      : productFeedRows.reduce((sum, p) => sum + (Number(p.balanceRevenue) || 0), 0)
+  ) || 0;
 
-  // ── Liability ──
-  const currentLiabilityValue = currentLiability || 0;
-  const farmerDebtValue = farmerDebt || 0;
+  // ── Liability: cooperative payable liability L from v2 locked settlements ──
+  const outstandingPayableLiability = Number(
+    settlementSummary.totalOutstandingLiability ??
+      financial.cooperativePayableLiability ??
+      0
+  ) || 0;
+  const liveWalletPositive = Number(financial.liveWalletPositiveTotal ?? currentLiability ?? 0) || 0;
+  const farmerDebtValue = Number(financial.liveWalletDeficitTotal ?? farmerDebt ?? 0) || 0;
   const farmersInDebtCount = farmersInDebt || 0;
 
-  // ── Settlements ──
-  const settlementsPaid = settlementSummary.totalPaid || 0;
-  const pendingSettlements = settlementSummary.totalPendingAmount || 0;
-  const settlementCompletionRate = settlementSummary.totalNetPayable > 0
-    ? (settlementSummary.totalPaid / settlementSummary.totalNetPayable) * 100
+  // ── Settlements: confirmed cash is separate from locked S / outstanding L ──
+  const settlementsPaid = Number(settlementSummary.totalConfirmedPaid) || 0;
+  const pendingSettlements = outstandingPayableLiability;
+  const totalSettlementAmount = Number(settlementSummary.totalSettlementAmount) || 0;
+  const pendingPaymentReservations = Number(settlementSummary.totalPendingReserved) || 0;
+  const writtenOffNet = Number(settlementSummary.totalWrittenOffNet) || 0;
+  const settlementCompletionRate = totalSettlementAmount > 0
+    ? (settlementsPaid / totalSettlementAmount) * 100
     : 0;
+  const legacyWalletLiabilityAlias = liveWalletPositive;
 
   // ── Movement Breakdown ──
   const milkCredits = movementBreakdown?.MILK_CREDIT?.amount || 0;
@@ -60,17 +85,37 @@ const buildExecutiveKpis = (operational, financial, settlement) => {
     cooperativeRevenue: {
       feedRevenue: totalFeedRevenue,
       cashFeedSales,
-      balanceFeedSales
+      balanceFeedSales,
+      basis: 'Completed Transaction feed sales in calendar month; legacy FEED_CASH_SALE ledger rows excluded'
     },
     cooperativeLiability: {
-      currentLiability: currentLiabilityValue,
+      // Cooperative payable liability from locked settlements (not live wallet)
+      currentLiability: outstandingPayableLiability,
+      outstandingSettlementLiability: outstandingPayableLiability,
+      confirmedCashPaid: settlementsPaid,
+      pendingPaymentReservations,
+      writtenOffNet,
+      settlementAmountTotal: totalSettlementAmount,
+      // Live wallet is a separate view and never a settlement payable
+      liveWalletPositive: liveWalletPositive,
+      liveWalletAlias: legacyWalletLiabilityAlias,
       farmerDebt: farmerDebtValue,
+      liveWalletDeficit: farmerDebtValue,
       farmersInDebt: farmersInDebtCount
     },
     financialHealth: {
       settlementsPaid,
+      totalSettlementAmount,
       pendingSettlements,
-      settlementCompletionRate: parseFloat(settlementCompletionRate.toFixed(1))
+      pendingPaymentReservations,
+      writtenOffNet,
+      outstandingLiability: outstandingPayableLiability,
+      settlementCompletionRate: parseFloat(settlementCompletionRate.toFixed(1)),
+      labels: {
+        settlementsPaid: 'Confirmed cash payments net of full reversals, never SETTLED settlement amount',
+        pendingSettlements: 'Outstanding cooperative payable liability L, never open drafts',
+        settlementCompletionRate: 'confirmed cash paid / locked settlement amount S'
+      }
     },
     movementBreakdown: {
       MILK_CREDIT: movementBreakdown?.MILK_CREDIT || { amount: 0, count: 0 },

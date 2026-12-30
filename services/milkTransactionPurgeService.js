@@ -12,6 +12,7 @@ const OutboundSms = require('../models/OutboundSms');
 const SmsUsageLedger = require('../models/SmsUsageLedger');
 const AuditLog = require('../models/auditLog');
 const { updateFarmerBalance } = require('../utils/ledgerUtils');
+const { isWalletLedgerType, getWalletMovementAmount } = require('../models/ledgerTypes');
 
 const idOf = (value) => value == null ? null : String(value._id || value);
 const round2 = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
@@ -104,17 +105,24 @@ const buildSmsRetentionOperations = ({ jobs = [], cooperativeId, farmerId,
 
 
 const compareLedgerRows = (a, b) => {
+  const aSeq = Number(a.postingSeq);
+  const bSeq = Number(b.postingSeq);
+  const aHasSeq = Number.isFinite(aSeq) && a.postingSeq != null;
+  const bHasSeq = Number.isFinite(bSeq) && b.postingSeq != null;
+  if (aHasSeq && bHasSeq && aSeq !== bSeq) {
+    return aSeq - bSeq;
+  }
+  // Legacy rows have no postingSeq and always precede newly sequenced rows,
+  // matching the legacy first-sequence initialization rule.
+  if (aHasSeq !== bHasSeq) return aHasSeq ? 1 : -1;
   const aTime = new Date(a.timestamp).getTime();
   const bTime = new Date(b.timestamp).getTime();
   return (aTime - bTime) || idOf(a._id).localeCompare(idOf(b._id));
 };
 
-// FEED_CASH_SALE is a reporting/revenue record, not a wallet debit. Its
-// runningBalance intentionally remains unchanged when it is written.
-const isWalletBalanceEntry = (row) => row?.type !== 'FEED_CASH_SALE';
-const getWalletMovementAmount = (row) => isWalletBalanceEntry(row)
-  ? Number(row?.amount || 0)
-  : 0;
+// Shared authoritative wallet classifier: legacy FEED_CASH_SALE/PAYMENT rows
+// remain replayable audit events but contribute zero wallet movement.
+const isWalletBalanceEntry = (row) => isWalletLedgerType(row?.type);
 
 /**
  * Rebuild a farmer's running balances from the signed ledger movements.
@@ -299,7 +307,7 @@ const buildPlan = async (selector, session = null) => {
   if (transaction.porter_id && !porter) addBlocker(blockers, 'PORTER_RELATIONSHIP_MISSING', 'The linked porter is missing or belongs to another cooperative.');
 
   const farmerLedgerRows = farmer ? await withSession(Ledger.find({ cooperativeId, farmerId })
-    .sort({ timestamp: 1, _id: 1 }), session).lean() : [];
+    .sort({ postingSeq: 1, timestamp: 1, _id: 1 }), session).lean() : [];
   const linkedLedgerRows = farmerLedgerRows.filter((row) => idOf(row.transactionId) === idOf(transaction._id));
   if (!linkedLedgerRows.length) {
     addBlocker(blockers, 'LEDGER_MISSING', 'No farmer ledger rows are linked to this transaction.');
@@ -528,7 +536,11 @@ const executeMilkTransactionPurge = async ({ transactionId, previewHash, receipt
         const error = new Error('Transaction changed during purge.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
       }
       const farmerUpdated = await updateFarmerBalance(plan.farmer._id, plan.ledgerReplay.finalBalance,
-        plan.ledgerReplay.finalLedgerId, session, { currentBalance: plan.farmer.currentBalance, lastLedgerId: plan.farmer.lastLedgerId || null });
+        plan.ledgerReplay.finalLedgerId, session, {
+          cooperativeId: plan.transaction.cooperativeId,
+          currentBalance: plan.farmer.currentBalance,
+          lastLedgerId: plan.farmer.lastLedgerId || null,
+        });
       if (!farmerUpdated) {
         const error = new Error('Farmer wallet changed during purge.'); error.code = 'PURGE_CONCURRENCY_CONFLICT'; error.statusCode = 409; throw error;
       }

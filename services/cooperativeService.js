@@ -4,6 +4,17 @@ const logger = require('../utils/logger');
 
 const flatten = (coop) => {
   const c = coop && coop.toObject ? coop.toObject() : (coop || {});
+  const closingDayHistory = Array.isArray(c.feedClosingDayHistory)
+    ? c.feedClosingDayHistory
+      .filter((entry) => entry && Number.isInteger(Number(entry.closingDay)))
+      .map((entry) => ({
+        closingDay: Number(entry.closingDay),
+        effectiveFrom: entry.effectiveFrom || null,
+        changedAt: entry.changedAt || null,
+        note: entry.note || '',
+      }))
+      .sort((a, b) => String(a.effectiveFrom || '').localeCompare(String(b.effectiveFrom || '')))
+    : [];
   return {
     id: c._id,
     name: c.name,
@@ -19,6 +30,9 @@ const flatten = (coop) => {
     senderName: c.senderName || '',
     allowNegativeBalances: c.allowNegativeBalances === true,
     feedClosingDay: Number.isInteger(c.feedClosingDay) ? c.feedClosingDay : 22,
+    feedClosingDayHistory: closingDayHistory,
+    feedClosingDayPolicyNote:
+      'Changes apply only to new sales accepted from the effective date. Existing sales retain their frozen feed period; offline sales validate the policy effective at their original business date.',
     smsEnabled: c.smsEnabled === true,
     isActive: c.isActive !== false,
     location: c.location || {},
@@ -86,9 +100,58 @@ const updateProfile = async (cooperativeId, data, actor = null) => {
   const before = await Cooperative.findById(cooperativeId).lean();
   if (!before) throw new Error('Cooperative not found');
 
+  const updateDoc = { $set: updates };
+  if (
+    updates.feedClosingDay !== undefined &&
+    Number(before.feedClosingDay ?? 22) !== Number(updates.feedClosingDay)
+  ) {
+    const { getKenyaDateString, isValidDateString } = require('../utils/dateUtils');
+    const requestedEffectiveFrom = data?.feedClosingEffectiveFrom;
+    if (
+      requestedEffectiveFrom !== undefined &&
+      requestedEffectiveFrom !== null &&
+      requestedEffectiveFrom !== '' &&
+      !isValidDateString(requestedEffectiveFrom)
+    ) {
+      const error = new Error('feedClosingEffectiveFrom must be a YYYY-MM-DD date');
+      error.statusCode = 400;
+      throw error;
+    }
+    const effectiveFrom =
+      requestedEffectiveFrom && isValidDateString(requestedEffectiveFrom)
+        ? requestedEffectiveFrom
+        : getKenyaDateString(new Date());
+    const previousClosingDay = Number.isInteger(Number(before.feedClosingDay))
+      ? Number(before.feedClosingDay)
+      : 22;
+    const beforeHistory = Array.isArray(before.feedClosingDayHistory)
+      ? before.feedClosingDayHistory
+      : [];
+    const historyEntry = {
+      closingDay: updates.feedClosingDay,
+      effectiveFrom,
+      ...(actor?.id ? { changedBy: actor.id } : {}),
+      changedAt: new Date(),
+      note: String(data?.feedClosingNote || 'Closing day updated').trim().slice(0, 500),
+    };
+    const historyEntries = [];
+    if (beforeHistory.length === 0) {
+      // Record the previously effective policy so offline sales captured
+      // before the first recorded change still resolve to the old closing day.
+      historyEntries.push({
+        closingDay: previousClosingDay,
+        effectiveFrom: '1970-01-01',
+        changedAt: new Date(),
+        note: 'Baseline policy before effective-dated closing-day change',
+      });
+    }
+    historyEntries.push(historyEntry);
+    updateDoc.$push = { feedClosingDayHistory: { $each: historyEntries } };
+  }
+
   const coop = await Cooperative.findByIdAndUpdate(
     cooperativeId,
-    { $set: updates },
+    updateDoc,
     { new: true, runValidators: true }
   );
   if (!coop) throw new Error('Cooperative not found');

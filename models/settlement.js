@@ -84,8 +84,30 @@ const settlementSchema = new mongoose.Schema(
     // After settlement / override: what remains unpaid (if any)
     closingOutstandingBalance: { type: Number, default: 0 },
 
+    // ── V2 accounting snapshot ────────────────────────────
+    accountingVersion: { type: Number, default: 1, min: 1 },
+    // Signed opening position <= 0 (i.e. -priorDebtCarried).
+    openingDebtCarry: { type: Number, default: 0 },
+    milkEarnings: { type: Number, default: 0 },
+    feedRecovery: { type: Number, default: 0 },
+    otherDeductions: { type: Number, default: 0 },
+    settlementEntitlement: { type: Number, default: 0 },
+    settlementAmount: { type: Number, default: 0 },
+    // Positive debt carried to the next settlement.
+    debtCarry: { type: Number, default: 0 },
+    appliedAllocationIds: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'FeedRecoveryAllocation',
+      },
+    ],
+    lockedAt: Date,
+
     // Optional payment tracking (separate from ledger clearance)
+    // V2: confirmed cash net of reversed payments; never prefilled from payable.
     amountPaid: { type: Number, default: 0 },
+    pendingReserved: { type: Number, default: 0, min: 0 },
+    writtenOffNet: { type: Number, default: 0, min: 0 },
     paymentStatus: {
       type: String,
       enum: ['UNPAID', 'PARTIALLY_PAID', 'PAID'],

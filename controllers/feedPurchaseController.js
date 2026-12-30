@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const feedPurchaseService = require('../services/feedPurchaseService');
 const logger = require('../utils/logger');
+const { runWalletTransaction } = require('../utils/walletLedger');
 
 const getFeedPurchaseFarmers = async (req, res) => {
   try {
@@ -17,10 +18,7 @@ const getFeedPurchaseFarmers = async (req, res) => {
 };
 
 const purchaseFeed = async (req, res) => {
-  const session = await mongoose.startSession();
   try {
-    session.startTransaction();
-
     const { farmerId, products, paymentMethod = 'balance', collectedBy } = req.body;
     const adminId = req.user.id;
     const cooperativeId = req.user.cooperativeId;
@@ -30,24 +28,24 @@ const purchaseFeed = async (req, res) => {
       throw new Error('Products array is required and cannot be empty');
     }
 
-    const result = await feedPurchaseService.purchaseFeed(
-      {
-        farmerId,
-        products,
-        adminId,
-        cooperativeId,
-        paymentMethod,
-        collectedBy,
-        clientIdempotencyKey:
-          req.body?.clientIdempotencyKey ||
-          req.body?.idempotencyKey ||
-          req.get('x-idempotency-key') ||
-          req.get('x-request-id'),
-      },
-      session
-    );
-
-    await session.commitTransaction();
+    const result = await runWalletTransaction(async (session) => (
+      feedPurchaseService.purchaseFeed(
+        {
+          farmerId,
+          products,
+          adminId,
+          cooperativeId,
+          paymentMethod,
+          collectedBy,
+          clientIdempotencyKey:
+            req.body?.clientIdempotencyKey ||
+            req.body?.idempotencyKey ||
+            req.get('x-idempotency-key') ||
+            req.get('x-request-id'),
+        },
+        session
+      )
+    ), { maxAttempts: 3 });
 
     // Queue the receipt only after the business transaction is durable. A
     // failed commit must never leave an SMS for a purchase that did not happen.
@@ -76,15 +74,12 @@ const purchaseFeed = async (req, res) => {
     if (result.smsContext) delete result.smsContext;
     res.json(result);
   } catch (error) {
-    await session.abortTransaction();
     logger.error('Feed purchase failed', {
       error: error.message,
       adminId: req.user?.id,
       farmerId: req.body?.farmerId
     });
-    res.status(400).json({ error: error.message });
-  } finally {
-    session.endSession();
+    res.status(error.statusCode || 400).json({ error: error.message });
   }
 };
 

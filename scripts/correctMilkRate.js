@@ -4,6 +4,9 @@ const Transaction = require('../models/transaction');
 const Ledger = require('../models/ledger');
 const Farmer = require('../models/farmer');
 const RateVersion = require('../models/rateVersion');
+const { postWalletMovements, runWalletTransaction } = require('../utils/walletLedger');
+
+const DB_URL = process.env.DB_URL || process.env.MONGO_URI;
 
 // ============================================================
 // DATABASE
@@ -163,142 +166,122 @@ async function correctMilkAmounts() {
   // ==========================================================
 
   console.log('🚀 APPLY=true');
-  console.log('Updating transactions and ledger amounts...\n');
+  console.log('Appending guarded rate-correction movements...\n');
 
   let transactionUpdated = 0;
   let ledgerUpdated = 0;
-  let farmerBalanceUpdated = 0;
+  let skipped = 0;
 
-  // ----------------------------------------------------------
-  // Process each transaction
-  // ----------------------------------------------------------
+  // Each transaction is corrected atomically: the historical Transaction is
+  // updated and an append-only REVERSAL captures the payout delta. Existing
+  // Ledger amounts/running balances are treated as immutable history.
+  for (const listedTx of transactions) {
+    const oldPayout = Math.round((Number(listedTx.payout) + Number.EPSILON) * 100) / 100;
+    const newPayout = Math.round((Number(listedTx.litres) * NEW_RATE + Number.EPSILON) * 100) / 100;
+    const diff = Math.round((newPayout - oldPayout + Number.EPSILON) * 100) / 100;
 
-  for (const tx of transactions) {
-
-    const oldPayout = Number(tx.payout);
-    const newPayout = Number(tx.litres) * NEW_RATE;
-
-    const diff = newPayout - oldPayout;
-
-    // --------------------------------------------------------
-    // 1. Update Transaction
-    // --------------------------------------------------------
-
-    const txResult = await Transaction.updateOne(
-      {
-        _id: tx._id,
+    const outcome = await runWalletTransaction(async (session) => {
+      const tx = await Transaction.findOne({
+        _id: listedTx._id,
         cooperativeId: COOP_ID,
-        payout: oldPayout
-      },
-      {
-        $set: {
-          payout: newPayout,
-          rate_version_id: NEW_RATE_VERSION_ID
-        }
+        type: 'milk',
+        status: 'completed',
+      }).session(session).lean();
+
+      if (!tx) return { skipped: true };
+      const currentPayout = Math.round((Number(tx.payout) + Number.EPSILON) * 100) / 100;
+      const targetVersion = String(NEW_RATE_VERSION_ID);
+      if (
+        currentPayout === newPayout &&
+        String(tx.rate_version_id || '') === targetVersion
+      ) {
+        return { skipped: true, alreadyCorrected: true };
       }
-    );
+      if (currentPayout !== oldPayout) {
+        return { skipped: true, changedPayout: true };
+      }
 
-    if (txResult.matchedCount !== 1) {
+      let ledgerRow = null;
+      let ledgerReplayed = false;
+      if (Math.abs(diff) >= 0.01) {
+        const posted = await postWalletMovements({
+          cooperativeId: COOP_ID,
+          farmerId: tx.farmer_id,
+          session,
+          movements: [{
+            transactionId: tx._id,
+            type: 'REVERSAL',
+            amount: diff,
+            description: `Milk rate correction ${tx.receipt_num || tx._id} (KES ${OLD_RATE} -> KES ${NEW_RATE})`,
+            reference: `RATE-CORRECTION-${tx._id}`,
+            createdBySource: 'DEVELOPER',
+            createdByDeveloperId: String(process.env.RATE_CORRECTION_DEVELOPER_ID || 'script'),
+            idempotencyKey: `milk-rate-correction:${COOP_ID}:${tx._id}`,
+            metadata: {
+              source: 'MILK_RATE_CORRECTION_SCRIPT',
+              originalTransactionId: String(tx._id),
+              previousPayout: oldPayout,
+              newPayout,
+              deltaPayout: diff,
+              oldRate: OLD_RATE,
+              newRate: NEW_RATE,
+              newRateVersionId: String(NEW_RATE_VERSION_ID),
+            },
+            timestamp: new Date(),
+          }],
+        });
+        ledgerRow = posted.entry;
+        ledgerReplayed = posted.wasAlreadyDone;
+      }
 
-      console.log(
-        `⚠️ Transaction ${tx._id} skipped.`
+      const txResult = await Transaction.updateOne(
+        {
+          _id: tx._id,
+          cooperativeId: COOP_ID,
+          payout: oldPayout,
+        },
+        {
+          $set: {
+            payout: newPayout,
+            rate_version_id: NEW_RATE_VERSION_ID,
+            'metadata.milkRateCorrection': {
+              previousPayout: oldPayout,
+              newPayout,
+              deltaPayout: diff,
+              oldRate: OLD_RATE,
+              newRate: NEW_RATE,
+              newRateVersionId: String(NEW_RATE_VERSION_ID),
+              correctedAt: new Date().toISOString(),
+              ledgerId: ledgerRow ? String(ledgerRow._id) : null,
+            },
+          },
+        },
+        { session }
       );
+      if (txResult.matchedCount !== 1) {
+        const conflict = new Error(`Transaction ${tx._id} changed concurrently during correction`);
+        conflict.code = 'WALLET_CONCURRENCY_CONFLICT';
+        conflict.statusCode = 409;
+        throw conflict;
+      }
 
+      return { skipped: false, ledgerReplayed, diff };
+    }, { maxAttempts: 3 });
+
+    if (outcome.skipped) {
+      skipped += 1;
+      console.log(`⚠️ Transaction ${listedTx._id} skipped.`);
       continue;
     }
 
-    transactionUpdated++;
-
-    // --------------------------------------------------------
-    // 2. Update Ledger amount
-    // --------------------------------------------------------
-
-    const ledgerResult = await Ledger.updateMany(
-      {
-        cooperativeId: COOP_ID,
-        transactionId: tx._id,
-        type: 'MILK_CREDIT'
-      },
-      {
-        $set: {
-          amount: newPayout
-        }
-      }
-    );
-
-    ledgerUpdated += ledgerResult.modifiedCount;
-
-    // --------------------------------------------------------
-    // 3. Update Farmer current balance
-    // --------------------------------------------------------
-
-    if (diff !== 0) {
-
-      const farmerResult = await Farmer.updateOne(
-        {
-          _id: tx.farmer_id,
-          cooperativeId: COOP_ID
-        },
-        {
-          $inc: {
-            currentBalance: diff
-          }
-        }
-      );
-
-      if (farmerResult.modifiedCount === 1) {
-        farmerBalanceUpdated++;
-      }
+    transactionUpdated += 1;
+    if (Math.abs(outcome.diff) >= 0.01 && !outcome.ledgerReplayed) {
+      ledgerUpdated += 1;
     }
-
     console.log(
-      `✅ ${tx._id} | ${tx.litres}L | ` +
+      `✅ ${listedTx._id} | ${listedTx.litres}L | ` +
       `KES ${oldPayout} → KES ${newPayout}`
     );
-  }
-
-  // ==========================================================
-  // RECALCULATE LEDGER RUNNING BALANCES
-  // ==========================================================
-
-  console.log('\n🔄 Recalculating ledger running balances...');
-
-  const farmers = await Transaction.distinct(
-    'farmer_id',
-    {
-      cooperativeId: COOP_ID,
-      type: 'milk',
-      status: 'completed',
-      collectionDate: {
-        $gte: DATE_START,
-        $lte: DATE_END
-      }
-    }
-  );
-
-  for (const farmerId of farmers) {
-
-    const entries = await Ledger.find({
-      cooperativeId: COOP_ID,
-      farmerId
-    }).sort({
-      timestamp: 1,
-      _id: 1
-    });
-
-    let running = 0;
-
-    for (const entry of entries) {
-
-      running += Number(entry.amount);
-
-      if (entry.runningBalance !== running) {
-
-        entry.runningBalance = running;
-
-        await entry.save();
-      }
-    }
   }
 
   // ==========================================================
@@ -314,11 +297,11 @@ async function correctMilkAmounts() {
   );
 
   console.log(
-    `Ledger amounts updated: ${ledgerUpdated}`
+    `Historical rows left immutable; correction Ledger rows appended: ${ledgerUpdated}`
   );
 
   console.log(
-    `Farmer balances updated: ${farmerBalanceUpdated}`
+    `Skipped transactions : ${skipped}`
   );
 
   console.log(

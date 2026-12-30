@@ -3,16 +3,17 @@ const Farmer = require('../models/farmer');
 const Porter = require('../models/porter');
 const Inventory = require('../models/inventory');
 const Cooperative = require('../models/cooperative');
-const Ledger = require('../models/ledger');
-const { updateFarmerBalance } = require('../utils/ledgerUtils');
+const { postWalletMovements, getWalletBalance } = require('../utils/walletLedger');
 const { getActiveRateVersion } = require('../services/transactionService');
 const {
   isValidDateString,
   getKenyaDateString,
   getKenyaShift,
+  parseKenyaDate,
 } = require('../utils/dateUtils');
 const logger = require('../utils/logger');
 const { getFeedPeriodForDate } = require('../utils/feedPeriodUtils');
+const { createOriginalAllocationForTransaction } = require('./feedAccountingService');
 const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
 const { buildMilkReceiptSnapshot, deriveCanonicalMilkData } = require('./milkReceiptContract');
 
@@ -334,10 +335,68 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
     }
 
     // ── 8. Create the business record ─────────────────────
-    const purchaseTimestamp = hasValidTimestamp ? timestampDate : new Date();
+    let offlineFeedClosingDay = null;
+    if (type === 'feed') {
+      const rawCapturedClosingDay =
+        delta.feedClosingDay ??
+        delta.feed_closing_day ??
+        delta.feedPeriod?.closingDay ??
+        delta.feedPeriod?.closing_day ??
+        delta.feedPolicy?.closingDay;
+      let capturedClosingDay = null;
+      if (rawCapturedClosingDay != null && rawCapturedClosingDay !== '') {
+        const parsed = Number(rawCapturedClosingDay);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 28) {
+          conflicts.push({ idempotency_key: idempotencyKey, reason: 'invalid_feed_closing_day' });
+          continue;
+        }
+        capturedClosingDay = parsed;
+      }
+
+      const history = Array.isArray(cooperative.feedClosingDayHistory)
+        ? cooperative.feedClosingDayHistory
+          .filter((entry) => entry && Number.isInteger(Number(entry.closingDay)))
+          .sort((a, b) => String(a.effectiveFrom || '').localeCompare(String(b.effectiveFrom || '')))
+        : [];
+      if (history.length > 0) {
+        const effective = [...history]
+          .reverse()
+          .find((entry) => !entry.effectiveFrom || String(entry.effectiveFrom) <= collectionDate);
+        if (!effective) {
+          conflicts.push({ idempotency_key: idempotencyKey, reason: 'feed_policy_unverifiable' });
+          continue;
+        }
+        const effectiveClosingDay = Number(effective.closingDay);
+        if (capturedClosingDay != null && capturedClosingDay !== effectiveClosingDay) {
+          conflicts.push({ idempotency_key: idempotencyKey, reason: 'feed_policy_mismatch' });
+          continue;
+        }
+        offlineFeedClosingDay = capturedClosingDay ?? effectiveClosingDay;
+      } else {
+        const currentClosingDay = Number(cooperative.feedClosingDay || 22);
+        if (capturedClosingDay != null) {
+          if (capturedClosingDay !== currentClosingDay) {
+            conflicts.push({ idempotency_key: idempotencyKey, reason: 'feed_policy_unverifiable' });
+            continue;
+          }
+          offlineFeedClosingDay = capturedClosingDay;
+        } else {
+          // Legacy delta without a captured policy reference and no recorded
+          // history: preserve previously accepted sync behaviour. New clients
+          // send the captured closing day and are validated above.
+          offlineFeedClosingDay = currentClosingDay;
+        }
+      }
+    }
+
+    const purchaseTimestamp = hasValidTimestamp
+      ? timestampDate
+      : type === 'feed' && isValidDateString(collectionDate)
+        ? parseKenyaDate(collectionDate)
+        : new Date();
     const feedPeriodRaw =
       type === 'feed'
-        ? getFeedPeriodForDate(purchaseTimestamp, cooperative.feedClosingDay)
+        ? getFeedPeriodForDate(purchaseTimestamp, offlineFeedClosingDay ?? cooperative.feedClosingDay)
         : null;
     const feedPeriod = feedPeriodRaw
       ? {
@@ -398,69 +457,60 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
     };
 
     const [tx] = await Transaction.create([transactionData], { session });
+    let walletBalanceAfter = farmerDoc ? Number(farmerDoc.currentBalance || 0) : 0;
 
     // ── 9. Farmer ledger movement ─────────────────────────
     if (type === 'feed' && paymentMethod === 'cash' && farmerDoc) {
-      const currentBalance = Number(farmerDoc.currentBalance || 0);
-      await Ledger.create([{
+      // Cash feed sale is not a wallet movement and writes no Ledger row.
+      // Keep the Transaction balance snapshot aligned with the wallet journal.
+      const walletSnapshot = await getWalletBalance({
         cooperativeId: cooperative._id,
         farmerId: farmerDoc._id,
-        transactionId: tx._id,
-        type: 'FEED_CASH_SALE',
-        amount: amount,
-        runningBalance: currentBalance,
-        description: `Cash feed sale ${tx.receipt_num} (sync)`,
-        reference: tx.receipt_num,
-        createdBy: actorId,
-        metadata: {
-          productId: productDoc._id.toString(),
-          quantity,
-          paymentMethod: 'cash',
-        },
-        timestamp: new Date(),
-      }], { session });
+        session,
+      });
+      walletBalanceAfter = walletSnapshot.balance;
       await Transaction.updateOne(
         { _id: tx._id },
-        { $set: { wallet_balance_before: currentBalance, wallet_balance_after: currentBalance } },
+        { $set: { wallet_balance_before: walletBalanceAfter, wallet_balance_after: walletBalanceAfter } },
         { session }
       );
     }
 
     if (farmerDoc && (type === 'milk' || (type === 'feed' && paymentMethod === 'balance'))) {
-      const previousBalance = farmerDoc.currentBalance || 0;
       const signedAmount = type === 'milk' ? amount : -amount;
-      const newBalance = parseFloat((previousBalance + signedAmount).toFixed(2));
-
-      if (type === 'feed' && !toBool(cooperative.allowNegativeBalances) && newBalance < 0) {
-        throw new Error(`insufficient_balance:${idempotencyKey}`);
-      }
-
-      const [ledgerEntry] = await Ledger.create([{
+      const posted = await postWalletMovements({
         cooperativeId: cooperative._id,
         farmerId: farmerDoc._id,
-        transactionId: tx._id,
-        type: type === 'milk' ? 'MILK_CREDIT' : 'FEED_DEBIT',
-        amount: signedAmount,
-        runningBalance: newBalance,
-        description:
-          type === 'milk'
-            ? `Milk delivery ${tx.receipt_num} (sync)`
-            : `Feed purchase ${tx.receipt_num} (sync)`,
-        reference: tx.receipt_num,
-        createdBy: actorId,
-        metadata: {
-          litres: type === 'milk' ? litres : undefined,
-          quantity: type === 'feed' ? quantity : undefined,
-          rate: rateInfo.rate,
-          rate_version_id: rateInfo.rate_version_id,
-          porter_id: delta.porter_id || null,
-          collectionShift: transactionData.collectionShift,
-          collectionDate,
-        },
-        timestamp: new Date(),
-      }], { session });
-
-      await updateFarmerBalance(farmerDoc._id, newBalance, ledgerEntry._id, session);
+        session,
+        allowNegativeBalance: type === 'milk' ? true : toBool(cooperative.allowNegativeBalances),
+        insufficientBalanceMessage: `insufficient_balance:${idempotencyKey}`,
+        movements: [{
+          transactionId: tx._id,
+          type: type === 'milk' ? 'MILK_CREDIT' : 'FEED_DEBIT',
+          amount: signedAmount,
+          description:
+            type === 'milk'
+              ? `Milk delivery ${tx.receipt_num} (sync)`
+              : `Feed purchase ${tx.receipt_num} (sync)`,
+          reference: tx.receipt_num,
+          createdBy: actorId,
+          metadata: {
+            litres: type === 'milk' ? litres : undefined,
+            quantity: type === 'feed' ? quantity : undefined,
+            rate: rateInfo.rate,
+            rate_version_id: rateInfo.rate_version_id,
+            porter_id: delta.porter_id || null,
+            collectionShift: transactionData.collectionShift,
+            collectionDate,
+            businessDate: collectionDate,
+            feedPeriod: type === 'feed' ? feedPeriod : undefined,
+          },
+          timestamp: new Date(),
+          businessDate: collectionDate,
+        }],
+      });
+      const { previousBalance, newBalance, entry: ledgerEntry } = posted;
+      walletBalanceAfter = newBalance;
 
       const txSet = {
         wallet_balance_before: previousBalance,
@@ -568,7 +618,7 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
           deleted: { $ne: true },
         },
         { $inc: { stock: -quantity } },
-        { new: true, session }
+        { returnDocument: 'after', session }
       );
       if (!updated) {
         // Abort the whole batch rather than committing a transaction whose
@@ -578,6 +628,27 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
     }
 
     if (type === 'feed') {
+      if (paymentMethod === 'balance' && farmerDoc) {
+        await createOriginalAllocationForTransaction({
+          transaction: {
+            ...tx.toObject?.() ?? tx,
+            cooperativeId: cooperative._id,
+            farmer_id: farmerDoc._id,
+            type: 'feed',
+            status: 'completed',
+            paymentMethod,
+            cost: amount,
+            quantity,
+            feedPeriod,
+            receipt_num: transactionData.receipt_num,
+            product_id: productDoc._id,
+          },
+          cooperativeId: cooperative._id,
+          createdBy: actorId,
+          reason: `Feed purchase ${transactionData.receipt_num} (sync)`,
+          session,
+        });
+      }
       const receiptSnapshot = {
         cooperativeName: cooperative.name,
         receiptNumber: tx.receipt_num,
@@ -592,7 +663,7 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
           lineTotal: amount,
         }],
         total: amount,
-        walletBalance: farmerDoc ? Number(farmerDoc.currentBalance || 0) + (paymentMethod === 'balance' ? -amount : 0) : 0,
+        walletBalance: farmerDoc ? walletBalanceAfter : 0,
         paymentMethod,
         collectedBy: transactionData.collectedBy || '',
         issuedAt: purchaseTimestamp.toISOString(),

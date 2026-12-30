@@ -8,6 +8,7 @@ const Zone = require('../models/zone');
 const logger = require('../utils/logger');
 const { getKenyaDateString, isValidDateString } = require('../utils/dateUtils');
 const { resolvePosFarmer } = require('./posFarmerIdentity');
+const { WALLET_TYPES } = require('../models/ledgerTypes');
 
 // ── HMAC helper ──────────────────────────────────────────
 function generateHMAC(data) {
@@ -306,8 +307,9 @@ class POSAnalytics {
     const lastLedger = await Ledger.findOne({
       cooperativeId: farmer.cooperativeId,
       farmerId: farmer._id,
+      type: { $in: WALLET_TYPES },
     })
-      .sort({ timestamp: -1 })
+      .sort({ postingSeq: -1, timestamp: -1, _id: -1 })
       .lean();
 
     const currentBalance = lastLedger ? lastLedger.runningBalance : 0;
@@ -317,6 +319,7 @@ class POSAnalytics {
         $match: {
           cooperativeId: farmer.cooperativeId,
           farmerId: farmer._id,
+          type: { $in: WALLET_TYPES },
         },
       },
       {

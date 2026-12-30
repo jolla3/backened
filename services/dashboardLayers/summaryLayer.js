@@ -9,6 +9,7 @@ const Ledger = require('../../models/ledger');
 const Inventory = require('../../models/inventory');
 const Settlement = require('../../models/settlement');
 const logger = require('../../utils/logger');
+const { WALLET_TYPES } = require('../../models/ledgerTypes');
 const { getKenyaDateString, isValidDateString, parseKenyaDate } = require('../../utils/dateUtils');
 
 const getSummary = async (cooperativeId) => {
@@ -125,8 +126,8 @@ const getSummary = async (cooperativeId) => {
     // ─── 5. Financial from Ledger (uses server timestamp for audit) ──
     const [latestBalances, todayLedger, feedRevenue, pendingSettlements, openSettlementAgg] = await Promise.all([
       Ledger.aggregate([
-        { $match: { cooperativeId: cooperative._id } },
-        { $sort: { timestamp: -1 } },
+        { $match: { cooperativeId: cooperative._id, type: { $in: WALLET_TYPES } } },
+        { $sort: { postingSeq: -1, timestamp: -1, _id: -1 } },
         { $group: { _id: '$farmerId', runningBalance: { $first: '$runningBalance' } } },
       ]),
       Ledger.aggregate([

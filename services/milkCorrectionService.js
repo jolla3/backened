@@ -11,11 +11,10 @@
  */
 const mongoose = require('mongoose');
 const Transaction = require('../models/transaction');
-const Ledger = require('../models/ledger');
 const Farmer = require('../models/farmer');
 const Porter = require('../models/porter');
 const Cooperative = require('../models/cooperative');
-const { updateFarmerBalance } = require('../utils/ledgerUtils');
+const { postWalletMovements, runWalletTransaction } = require('../utils/walletLedger');
 const { getActiveRateVersion } = require('./transactionService');
 const { isValidDateString, getKenyaDateString } = require('../utils/dateUtils');
 const { getCumulativeMilk } = require('./cumulativeMilkService');
@@ -126,10 +125,7 @@ const correctMilkEntry = async ({
     throw new Error('collectionShift must be AM or PM');
   }
 
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
+  const outcome = await runWalletTransaction(async (session) => {
     const coopId = new mongoose.Types.ObjectId(cooperativeId);
     const fid = new mongoose.Types.ObjectId(farmerId);
 
@@ -185,20 +181,6 @@ const correctMilkEntry = async ({
     const deltaPayout = round2(newPayout - oldPayout);
     const deltaLitres = round2(litresNum - oldLitres);
 
-    // Latest wallet from ledger (source of truth)
-    const lastLedger = await Ledger.findOne({
-      cooperativeId: coopId,
-      farmerId: fid,
-    })
-      .sort({ timestamp: -1, _id: -1 })
-      .session(session)
-      .lean();
-
-    const previousBalance = lastLedger
-      ? round2(lastLedger.runningBalance)
-      : round2(farmer.currentBalance || 0);
-    const newBalance = round2(previousBalance + deltaPayout);
-
     // ── Update transaction metrics ─────────────────────────
     const priorMeta = transaction.metadata && typeof transaction.metadata === 'object'
       ? { ...transaction.metadata }
@@ -233,52 +215,37 @@ const correctMilkEntry = async ({
     await transaction.save({ session });
 
     let ledgerEntry = null;
+    let newBalance = round2(farmer.currentBalance || 0);
     if (Math.abs(deltaPayout) >= 0.01) {
-      const [created] = await Ledger.create(
-        [
-          {
-            cooperativeId: coopId,
-            farmerId: fid,
-            transactionId: transaction._id,
-            type: 'REVERSAL',
-            amount: deltaPayout, // signed: + credit farmer, − debit farmer
-            runningBalance: newBalance,
-            description: `Milk correction ${transaction.receipt_num || transaction._id} (${oldLitres}L→${litresNum}L)`,
-            reference: transaction.receipt_num || String(transaction._id),
-            createdBy: userId,
-            metadata: {
-              correction: true,
-              originalTransactionId: String(transaction._id),
-              oldLitres,
-              newLitres: litresNum,
-              oldPayout,
-              newPayout,
-              deltaPayout,
-              rate,
-              reason: reason || '',
-            },
-            timestamp: new Date(),
-          },
-        ],
-        { session }
-      );
-      ledgerEntry = created;
-
-      const updated = await updateFarmerBalance(
-        fid,
-        newBalance,
-        ledgerEntry._id,
+      const posted = await postWalletMovements({
+        cooperativeId: coopId,
+        farmerId: fid,
         session,
-        { cooperativeId: coopId }
-      );
-      if (!updated) {
-        // Soft path: force update without optimistic currentBalance match
-        await Farmer.findOneAndUpdate(
-          { _id: fid, cooperativeId: coopId },
-          { $set: { currentBalance: newBalance, lastLedgerId: ledgerEntry._id } },
-          { session }
-        );
-      }
+        conflictCode: 'FARMER_BALANCE_CONFLICT',
+        conflictMessage: 'Farmer wallet changed during this correction. Retry with a fresh read.',
+        movements: [{
+          transactionId: transaction._id,
+          type: 'REVERSAL',
+          amount: deltaPayout, // signed: + credit farmer, − debit farmer
+          description: `Milk correction ${transaction.receipt_num || transaction._id} (${oldLitres}L→${litresNum}L)`,
+          reference: transaction.receipt_num || String(transaction._id),
+          createdBy: userId,
+          metadata: {
+            correction: true,
+            originalTransactionId: String(transaction._id),
+            oldLitres,
+            newLitres: litresNum,
+            oldPayout,
+            newPayout,
+            deltaPayout,
+            rate,
+            reason: reason || '',
+          },
+          timestamp: new Date(),
+        }],
+      });
+      ledgerEntry = posted.entry;
+      newBalance = posted.newBalance;
     }
 
     // Porter volume totals (best-effort, cooperative-scoped)
@@ -290,80 +257,104 @@ const correctMilkEntry = async ({
       );
     }
 
-    await session.commitTransaction();
-    session.endSession();
-
-    // ── Optional SMS (outside transaction) ─────────────────
-    let smsQueued = false;
-    if (resendSms && farmer.phone) {
-      try {
-        const cumulative = await getCumulativeMilk({
-          farmerId: fid,
-          cooperativeId: coopId,
-          asOfDate: effectiveDate,
-          asOfShift: effectiveShift,
-        });
-        const message = receiptFormatter.formatMilkReceipt({
-          cooperativeName: cooperative.name,
-          receiptNumber: transaction.receipt_num,
-          farmerName: farmer.name,
-          farmerCode: farmer.farmer_code || farmer.code || '',
-          litres: litresNum,
-          payout: newPayout,
-          walletBalance: newBalance,
-          cumulativeMilk: cumulative?.litres,
-          collectionDate: effectiveDate,
-          collectionShift: effectiveShift,
-        });
-        await smsService.queueSMS({
-          to: farmer.phone,
-          message,
-          type: 'milk_receipt',
-          cooperativeId: coopId,
-          farmerId: fid,
-          metadata: {
-            correction: true,
-            transactionId: String(transaction._id),
-          },
-        });
-        smsQueued = true;
-      } catch (smsErr) {
-        logger.warn('Milk correction SMS failed', { error: smsErr.message });
-      }
-    }
-
-    logger.info('Milk entry corrected', {
-      farmerId: String(fid),
-      transactionId: String(transaction._id),
-      oldLitres,
-      newLitres: litresNum,
-      oldPayout,
-      newPayout,
-      deltaPayout,
-      newBalance,
-    });
-
     return {
-      success: true,
-      farmerId: fid,
-      transactionId: transaction._id,
+      cooperative,
+      farmer,
+      transaction,
+      effectiveDate,
+      effectiveShift,
       oldLitres,
-      newLitres: litresNum,
       oldPayout,
       newPayout,
       deltaPayout,
       deltaLitres,
-      balanceAfter: newBalance,
-      ledgerEntryId: ledgerEntry?._id || null,
-      smsQueued,
-      collectionDate: effectiveDate,
-      collectionShift: effectiveShift,
+      newBalance,
+      ledgerEntry,
     };
-  } catch (error) {
-    await session.abortTransaction().catch(() => {});
-    session.endSession();
-    throw error;
+  }, { maxAttempts: 3 });
+
+  const {
+    cooperative,
+    farmer,
+    transaction,
+    effectiveDate,
+    effectiveShift,
+    oldLitres,
+    newPayout,
+    deltaPayout,
+    deltaLitres,
+    newBalance,
+    ledgerEntry,
+  } = outcome;
+  const fid = new mongoose.Types.ObjectId(farmerId);
+  const coopId = new mongoose.Types.ObjectId(cooperativeId);
+
+  // ── Optional SMS (outside transaction) ─────────────────
+  let smsQueued = false;
+  if (resendSms && farmer.phone) {
+    try {
+      const cumulative = await getCumulativeMilk({
+        farmerId: fid,
+        cooperativeId: coopId,
+        asOfDate: effectiveDate,
+        asOfShift: effectiveShift,
+      });
+      const message = receiptFormatter.formatMilkReceipt({
+        cooperativeName: cooperative.name,
+        receiptNumber: transaction.receipt_num,
+        farmerName: farmer.name,
+        farmerCode: farmer.farmer_code || farmer.code || '',
+        litres: litresNum,
+        payout: newPayout,
+        walletBalance: newBalance,
+        cumulativeMilk: cumulative?.litres,
+        collectionDate: effectiveDate,
+        collectionShift: effectiveShift,
+      });
+      await smsService.queueSMS({
+        to: farmer.phone,
+        message,
+        type: 'milk_receipt',
+        cooperativeId: coopId,
+        farmerId: fid,
+        metadata: {
+          correction: true,
+          transactionId: String(transaction._id),
+        },
+      });
+      smsQueued = true;
+    } catch (smsErr) {
+      logger.warn('Milk correction SMS failed', { error: smsErr.message });
+    }
   }
+
+  logger.info('Milk entry corrected', {
+    farmerId: String(fid),
+    transactionId: String(transaction._id),
+    oldLitres,
+    newLitres: litresNum,
+    oldPayout: outcome.oldPayout,
+    newPayout,
+    deltaPayout,
+    newBalance,
+  });
+
+  return {
+    success: true,
+    farmerId: fid,
+    transactionId: transaction._id,
+    oldLitres,
+    newLitres: litresNum,
+    oldPayout: outcome.oldPayout,
+    newPayout,
+    deltaPayout,
+    deltaLitres,
+    balanceAfter: newBalance,
+    ledgerEntryId: ledgerEntry?._id || null,
+    smsQueued,
+    collectionDate: effectiveDate,
+    collectionShift: effectiveShift,
+  };
 };
 
 module.exports = {

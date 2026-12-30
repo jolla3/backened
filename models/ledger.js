@@ -11,6 +11,7 @@ const ledgerSchema = new mongoose.Schema({
         enum: [
             'MILK_CREDIT',
             'FEED_DEBIT',
+            'FEED_REVERSAL_CREDIT',
             'FEED_CASH_SALE',
             'PAYMENT', 
             'SETTLEMENT',             // ✅ NEW: when settlement is actually paid
@@ -32,8 +33,16 @@ const ledgerSchema = new mongoose.Schema({
         type: Number,
         required: true,
     },
+    // Monotonic per cooperative + farmer wallet posting ordinal. New rows get
+    // the next value inside the guarded farmer transaction. Historical rows
+    // intentionally remain without a value and are never rewritten.
+    postingSeq: { type: Number, min: 1 },
     description: { type: String },
     reference: { type: String },
+    // Original Nairobi business date (YYYY-MM-DD). Posting timestamp orders
+    // the live wallet chain; settlement attribution uses this business date
+    // where present so late offline sync does not move milk/feed economics.
+    businessDate: { type: String, match: /^\d{4}-\d{2}-\d{2}$/ },
     // Retry-safe key for generated movements (settlements, overrides). Older
     // entries simply omit it; uniqueness is scoped per cooperative.
     idempotencyKey: { type: String },
@@ -54,6 +63,10 @@ ledgerSchema.pre('validate', function validateLedgerActor() {
 });
 
 ledgerSchema.index({ cooperativeId: 1, farmerId: 1, timestamp: -1 });
+ledgerSchema.index({ cooperativeId: 1, farmerId: 1, postingSeq: 1 }, {
+    unique: true,
+    partialFilterExpression: { postingSeq: { $type: 'number' } },
+});
 ledgerSchema.index({ cooperativeId: 1, timestamp: -1 });
 ledgerSchema.index({ cooperativeId: 1, type: 1, timestamp: -1 });
 ledgerSchema.index(

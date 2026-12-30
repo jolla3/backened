@@ -593,6 +593,13 @@ const buildOperational = (data) => {
       cashTransactions: feedActivity.cashTransactions || 0,
       balanceTransactions: feedActivity.balanceTransactions || 0
     },
+    feedRevenue: {
+      total: feedRevenue?.totalRevenue || 0,
+      cash: feedRevenue?.cash || 0,
+      balance: feedRevenue?.balance || 0,
+      totalQuantity: feedRevenue?.totalQuantity || 0,
+      label: 'Completed feed Transaction sales in calendar month (not legacy FEED_CASH_SALE ledger rows)'
+    },
     farmerPerformance: {
       topFarmers: topFarmers.map(f => ({
         farmerId: f.farmerId ? String(f.farmerId) : '',

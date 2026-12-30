@@ -1,16 +1,18 @@
 const mongoose = require('mongoose');
 const Farmer = require('../models/farmer');
-const Ledger = require('../models/ledger');
 const Inventory = require('../models/inventory');
 const Cooperative = require('../models/cooperative');
 const { queueSMS } = require('../services/smsService');
 const { formatDeductionReceipt } = require('../utils/receiptFormatter');
 const { generateReceiptNum } = require('../utils/receiptNumberGenerator');
-const { updateFarmerBalance } = require('../utils/ledgerUtils');
+const { postWalletMovements, runWalletTransaction } = require('../utils/walletLedger');
 const logger = require('../utils/logger');
 
 const ALLOWED_REASONS = {
-  feeds: 'FEED_DEBIT',
+  // `feeds` is intentionally not accepted here: inventory feed handouts must
+  // use the feed purchase workflow so stock, receipt, wallet and feed period
+  // attribution stay linked. Ledger-only corrections use explicit non-feed
+  // adjustment reasons.
   loan: 'LOAN',
   interest: 'INTEREST',
   penalty: 'PENALTY',
@@ -39,6 +41,14 @@ async function createManualDeduction({
   }
 
   const normalizedReason = String(reason).toLowerCase().trim();
+  if (normalizedReason === 'feeds') {
+    const err = new Error(
+      'Manual feed deductions are disabled. Record inventory feed handouts through the feed purchase workflow.'
+    );
+    err.code = 'MANUAL_FEED_DEDUCTION_DISABLED';
+    err.statusCode = 400;
+    throw err;
+  }
   const ledgerType = ALLOWED_REASONS[normalizedReason];
   if (!ledgerType) {
     throw new Error(
@@ -46,10 +56,7 @@ async function createManualDeduction({
     );
   }
 
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
+  return await runWalletTransaction(async (session) => {
     // ─── Cooperative ──────────────────────────────────────
     const cooperative = await Cooperative.findById(cooperativeId)
       .select('name allowNegativeBalances')
@@ -157,53 +164,59 @@ async function createManualDeduction({
       }
     }
 
-    // ─── Ledger balance calculation ──────────────────────
-    const previousBalance = farmer.currentBalance || 0;
-    const newBalance = previousBalance - deductionAmount;
-
-    if (!allowNeg && newBalance < 0) {
-      throw new Error('Insufficient farmer balance');
-    }
-
     // ─── Generate coded receipt number ───────────────────
     const receiptNum = await generateReceiptNum(cooperative.name);
 
-    // ─── Create ONE Ledger entry ─────────────────────────
-    const [ledgerEntry] = await Ledger.create(
-      [
-        {
-          cooperativeId,
-          farmerId: farmer._id,
-          type: ledgerType,
-          amount: -deductionAmount,
-          runningBalance: newBalance,
-          description: description || `${normalizedReason} deduction`,
-          reference: receiptNum,                 // use the coded receipt as reference
-          createdBy: adminId,
-          metadata: {
-            ...metadata,
-            receipt_num: receiptNum,
-          },
-          timestamp: new Date(),
-        },
-      ],
-      { session }
-    );
-
-    // ─── Update Farmer cache ─────────────────────────────
-    const updatedFarmer = await updateFarmerBalance(
-      farmer._id,
-      newBalance,
-      ledgerEntry._id,
+    // ─── Create ONE guarded wallet movement ──────────────
+    const posted = await postWalletMovements({
+      cooperativeId,
+      farmerId: farmer._id,
       session,
-      { currentBalance: previousBalance }
-    );
+      allowNegativeBalance: allowNeg,
+      insufficientBalanceMessage: 'Insufficient farmer balance',
+      conflictMessage: 'Concurrent modification detected. Please retry the deduction.',
+      movements: [{
+        type: ledgerType,
+        amount: -deductionAmount,
+        description: description || `${normalizedReason} deduction`,
+        reference: receiptNum,                 // use the coded receipt as reference
+        createdBy: adminId,
+        metadata: {
+          ...metadata,
+          receipt_num: receiptNum,
+        },
+        timestamp: new Date(),
+      }],
+    });
+    const ledgerEntry = posted.entry;
+    const previousBalance = posted.previousBalance;
+    const newBalance = posted.newBalance;
 
-    if (!updatedFarmer) {
-      throw new Error('Concurrent modification detected. Please retry the deduction.');
-    }
-
-    await session.commitTransaction();
+    return {
+      cooperative,
+      farmer,
+      ledgerEntry,
+      previousBalance,
+      newBalance,
+      deductionAmount,
+      receiptNum,
+      normalizedReason,
+      ledgerType,
+      productSnapshots,
+    };
+  }, { maxAttempts: 3 }).then(async (outcome) => {
+    const {
+      cooperative,
+      farmer,
+      ledgerEntry,
+      previousBalance,
+      newBalance,
+      deductionAmount,
+      receiptNum,
+      normalizedReason,
+      ledgerType,
+      productSnapshots,
+    } = outcome;
 
     // ─── SMS after commit ────────────────────────────────
     let smsQueued = false;
@@ -267,10 +280,7 @@ async function createManualDeduction({
       },
       smsQueued,
     };
-  } catch (err) {
-    if (session.inTransaction()) {
-      await session.abortTransaction();
-    }
+  }).catch((err) => {
     logger.error('Manual deduction failed – rolled back', {
       error: err.message,
       farmerId,
@@ -278,9 +288,7 @@ async function createManualDeduction({
       cooperativeId,
     });
     throw err;
-  } finally {
-    session.endSession();
-  }
+  });
 }
 
 module.exports = { createManualDeduction };

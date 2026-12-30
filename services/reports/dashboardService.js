@@ -14,12 +14,12 @@ const buildCards = (executiveKpis) => {
       { id: 'balance_feed_sales', title: 'Balance Feed Sales', value: cooperativeRevenue.balanceFeedSales, currency: 'KES', color: '#16A34A' }
     ],
     cooperativeLiability: [
-      { id: 'current_liability', title: 'Current Farmer Liability', value: cooperativeLiability.currentLiability, currency: 'KES', color: '#7C3AED' },
+      { id: 'current_liability', title: 'Outstanding Settlement Liability', value: cooperativeLiability.currentLiability, currency: 'KES', color: '#7C3AED' },
       { id: 'farmer_debt', title: 'Farmer Debt', value: cooperativeLiability.farmerDebt, currency: 'KES', color: '#EF4444' },
       { id: 'farmers_in_debt', title: 'Farmers in Debt', value: cooperativeLiability.farmersInDebt, unit: 'farmers', color: '#EF4444' }
     ],
     financialHealth: [
-      { id: 'settlements_paid', title: 'Settlements Paid', value: financialHealth.settlementsPaid, currency: 'KES', color: '#16A34A' },
+      { id: 'settlements_paid', title: 'Confirmed Settlement Cash Paid', value: financialHealth.settlementsPaid, currency: 'KES', color: '#16A34A' },
       { id: 'pending_settlements', title: 'Pending Settlements', value: financialHealth.pendingSettlements, currency: 'KES', color: '#D97706' },
       { id: 'settlement_completion', title: 'Settlement Completion', value: financialHealth.settlementCompletionRate, unit: '%', color: '#00B4D8' }
     ]

@@ -114,9 +114,14 @@ const buildGraphs = (operational, financial, settlement) => {
   };
 
   // ── Settlement Gauge ──
-  const totalNetPayable = settlementSummary.totalNetPayable || 0;
-  const completionRate = totalNetPayable > 0
-    ? ((settlementSummary.totalPaid || 0) / totalNetPayable) * 100
+  const totalSettlementAmount = settlementSummary.totalSettlementAmount != null
+    ? settlementSummary.totalSettlementAmount
+    : (settlementSummary.totalNetPayable || 0);
+  const confirmedCashPaid = settlementSummary.totalConfirmedPaid != null
+    ? settlementSummary.totalConfirmedPaid
+    : (settlementSummary.totalPaid || 0);
+  const completionRate = totalSettlementAmount > 0
+    ? (confirmedCashPaid / totalSettlementAmount) * 100
     : 0;
 
   const settlementGauge = {

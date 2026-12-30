@@ -249,6 +249,7 @@ require('dotenv').config();
 const mongoose = require('mongoose');
 const Farmer = require('../models/farmer');
 const Ledger = require('../models/ledger');
+const { postWalletMovements, runWalletTransaction } = require('../utils/walletLedger');
 
 const FARMER_ID = new mongoose.Types.ObjectId('6a6efd3b02f2cdf43b709459');
 const COOP_ID = new mongoose.Types.ObjectId('6a6dad832531603e65d5394f');
@@ -279,21 +280,20 @@ async function main() {
   // Bring balance to 0 with one audited adjustment (append-only)
   const delta = round2(0 - live); // if live is -88, delta = +88
 
-  const session = await mongoose.startSession();
-  session.startTransaction();
   try {
-    const [entry] = await Ledger.create(
-      [
-        {
-          cooperativeId: COOP_ID,
-          farmerId: FARMER_ID,
+    const outcome = await runWalletTransaction(async (session) => (
+      postWalletMovements({
+        cooperativeId: COOP_ID,
+        farmerId: FARMER_ID,
+        session,
+        movements: [{
           type: 'MANUAL_ADJUSTMENT',
           amount: delta,
-          runningBalance: 0,
           description:
             'Repair: clear erroneous negative balance after overstated SETTLEMENT (SET-74Q36CBQXQTD)',
-          reference: `REPAIR-KELVIN-${Date.now()}`,
+          reference: 'REPAIR-KELVIN',
           createdBy: REPAIR_USER_ID,
+          idempotencyKey: `repair-zero-kelvin:${COOP_ID}:${FARMER_ID}:${round2(live)}`,
           metadata: {
             source: 'REPAIR_SCRIPT',
             farmerCode: '103',
@@ -302,34 +302,16 @@ async function main() {
             relatedSettlementRef: 'SET-74Q36CBQXQTD',
           },
           timestamp: new Date(),
-        },
-      ],
-      { session }
-    );
+        }],
+      })
+    ), { maxAttempts: 3 });
 
-    await Farmer.updateOne(
-      { _id: FARMER_ID, cooperativeId: COOP_ID },
-      {
-        $set: {
-          currentBalance: 0,
-          lastLedgerId: entry._id,
-          balanceUpdatedAt: new Date(),
-        },
-      },
-      { session }
-    );
-
-    await session.commitTransaction();
     console.log('Done', {
-      ledgerId: entry._id.toString(),
+      ledgerId: outcome.entry._id.toString(),
       adjustment: delta,
-      newBalance: 0,
+      newBalance: outcome.newBalance,
     });
-  } catch (err) {
-    await session.abortTransaction();
-    throw err;
   } finally {
-    session.endSession();
     await mongoose.disconnect();
   }
 }

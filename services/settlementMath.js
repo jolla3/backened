@@ -2,17 +2,23 @@
 //
 // Pure accounting helpers. No mongoose.
 //
-// Model:
-//   periodNet       = activity in [periodStart, nextPeriodStart) only
-//   closingBalance  = openingBalance + periodNet
-//   amountPayable   = max(closingBalance, 0)   // cooperative may pay this
-//   amountOwedToCoop = max(-closingBalance, 0) // farmer debt; never paid out
+// V2 settlement model (calendar milk month in Africa/Nairobi):
+//   E = openingDebtCarry (<= 0) + milkEarnings - feedRecovery - otherDeductions
+//   S = max(E, 0)               // settlement amount / wallet transfer magnitude
+//   D = max(-E, 0)              // debt carried to the next settlement
+//   L = S - amountPaid - writtenOffNet
 //
-const { DEBIT_TYPES, SIGNED_TYPES } = require('../models/ledgerTypes');
+const {
+  DEBIT_TYPES,
+  SIGNED_TYPES,
+  MILK_EARNING_TYPES,
+  OTHER_DEDUCTION_TYPES,
+} = require('../models/ledgerTypes');
+const { getKenyaDateString, parseKenyaDate } = require('../utils/dateUtils');
 
 const CENT = 0.01;
 
-const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 const createFarmerBalanceSnapshot = (storedBalance) => {
   const rawBalance = Number(storedBalance ?? 0);
@@ -35,24 +41,63 @@ const money = (n) => {
   return v;
 };
 
-/** UTC half-open period: [periodStart, nextPeriodStart) */
+const toYearMonthString = (year, month) => (
+  `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`
+);
+
+const addMonths = (year, month, delta) => {
+  const index = Number(year) * 12 + (Number(month) - 1) + delta;
+  return { year: Math.floor(index / 12), month: (index % 12) + 1 };
+};
+
+/** Africa/Nairobi calendar month half-open period: [month start, next month start) */
 const getPeriodBounds = (year, month) => {
   const y = Number(year);
   const m = Number(month);
   if (!Number.isInteger(y) || !Number.isInteger(m) || m < 1 || m > 12) {
     throw new Error(`Invalid period year/month: ${year}-${month}`);
   }
-  const periodStart = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0));
-  const nextPeriodStart = new Date(
-    Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1, 0, 0, 0, 0)
-  );
+  const periodStartYmd = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-01`;
+  const next = addMonths(y, m, 1);
+  const nextPeriodStartYmd = `${String(next.year).padStart(4, '0')}-${String(next.month).padStart(2, '0')}-01`;
+  const periodStart = parseKenyaDate(periodStartYmd);
+  const nextPeriodStart = parseKenyaDate(nextPeriodStartYmd);
   const periodEnd = new Date(nextPeriodStart.getTime() - 1); // display only
-  return { periodStart, periodEnd, nextPeriodStart };
+  return {
+    periodStart,
+    periodEnd,
+    nextPeriodStart,
+    periodStartYmd,
+    nextPeriodStartYmd,
+    year: y,
+    month: m,
+    yearMonth: toYearMonthString(y, m),
+  };
+};
+
+/** Nairobi calendar year/month for a Date or ISO string. */
+const getNairobiYearMonth = (input) => {
+  const date = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error('Invalid date for Nairobi year-month resolution');
+  }
+  const ymd = getKenyaDateString(date);
+  const [year, month] = ymd.split('-').map(Number);
+  return { year, month, yearMonth: toYearMonthString(year, month), ymd };
+};
+
+/** A period is closed once its exclusive nextPeriodStart is at/before now. */
+const isPeriodClosed = (nextPeriodStart, now = new Date()) => {
+  const boundary = nextPeriodStart instanceof Date
+    ? nextPeriodStart
+    : new Date(nextPeriodStart);
+  if (Number.isNaN(boundary.getTime())) return false;
+  return boundary.getTime() <= now.getTime();
 };
 
 /**
  * perTypeTotals: { [ledgerType]: { total, litres? } } for ONE period only.
- * Debit types are assumed stored as negative amounts on the ledger.
+ * Legacy helper retained for compatibility; v2 uses computeSettlementEntitlement.
  */
 const computePeriodSettlement = (perTypeTotals = {}) => {
   const grossMilkLitres = Number(perTypeTotals.MILK_CREDIT?.litres) || 0;
@@ -96,6 +141,61 @@ const computePeriodSettlement = (perTypeTotals = {}) => {
     // aliases for older call sites
     netPayable: periodNet,
     hadActivity,
+  };
+};
+
+/**
+ * V2 entitlement calculation.
+ * openingDebtCarry is the signed opening position (<= 0, i.e. -priorDebtCarry).
+ * feedRecovery is the net positive recovery due (can be negative when recovery
+ * credits exceed charges in the period).
+ */
+const computeSettlementEntitlement = ({
+  openingDebtCarry = 0,
+  milkEarnings = 0,
+  feedRecovery = 0,
+  otherDeductions = 0,
+} = {}) => {
+  const opening = money(openingDebtCarry);
+  if (opening > 0.001) {
+    throw new Error('openingDebtCarry can never be a positive prior entitlement');
+  }
+  const normalizedOpening = opening > 0 ? 0 : opening;
+  const milk = money(milkEarnings);
+  const feed = money(feedRecovery);
+  const other = money(otherDeductions);
+  const entitlement = round2(normalizedOpening + milk - feed - other);
+  const settlementAmount = entitlement > 0 ? entitlement : 0;
+  const debtCarry = entitlement < 0 ? money(-entitlement) : 0;
+  return {
+    openingDebtCarry: normalizedOpening,
+    milkEarnings: milk,
+    feedRecovery: feed,
+    otherDeductions: other,
+    settlementEntitlement: entitlement,
+    settlementAmount,
+    debtCarry,
+  };
+};
+
+/** Per-settlement liability derived from locked v2 fields (never stored twice). */
+const computeOutstandingLiability = (settlement = {}) => {
+  if (Number(settlement.accountingVersion) !== 2) return null;
+  const settlementAmount = money(settlement.settlementAmount || 0);
+  const amountPaid = money(settlement.amountPaid || 0);
+  const writtenOffNet = money(settlement.writtenOffNet || 0);
+  const pendingReserved = money(settlement.pendingReserved || 0);
+  const outstanding = round2(settlementAmount - amountPaid - writtenOffNet);
+  return {
+    settlementAmount,
+    amountPaid,
+    writtenOffNet,
+    pendingReserved,
+    outstandingLiability: outstanding,
+    unreservedLiability: round2(outstanding - pendingReserved),
+    totalUnallocatedCapacity: round2(
+      settlementAmount - amountPaid - pendingReserved - writtenOffNet
+    ),
   };
 };
 
@@ -178,11 +278,18 @@ module.exports = {
   createFarmerBalanceSnapshot,
   money,
   amountsMatch,
+  addMonths,
   getPeriodBounds,
+  getNairobiYearMonth,
+  isPeriodClosed,
   computePeriodSettlement,
+  computeSettlementEntitlement,
+  computeOutstandingLiability,
   splitPosition,
   computeSettlementPosition,
   computeClosingBalances,
   computeTotalPayable,
   computeClosingOutstandingBalance,
+  MILK_EARNING_TYPES,
+  OTHER_DEDUCTION_TYPES,
 };

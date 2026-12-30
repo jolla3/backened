@@ -5,6 +5,7 @@ const Ledger = require('../models/ledger');
 const Transaction = require('../models/transaction');
 const logger = require('../utils/logger');
 const transactionService = require('./transactionService');
+const { WALLET_TYPES } = require('../models/ledgerTypes');
 
 // ─── Helpers ──────────────────────────────────────────────────────
 
@@ -28,8 +29,13 @@ const toProfile = (farmer) => ({
  */
 const getAllBalances = async (cooperativeId) => {
   const result = await Ledger.aggregate([
-    { $match: { cooperativeId: new mongoose.Types.ObjectId(cooperativeId) } },
-    { $sort: { timestamp: -1 } },
+    {
+      $match: {
+        cooperativeId: new mongoose.Types.ObjectId(cooperativeId),
+        type: { $in: WALLET_TYPES },
+      },
+    },
+    { $sort: { postingSeq: -1, timestamp: -1, _id: -1 } },
     { $group: { _id: '$farmerId', balance: { $first: '$runningBalance' } } },
   ]);
   const map = new Map();
@@ -46,8 +52,9 @@ const getBalanceForFarmer = async (farmerId, cooperativeId) => {
   const result = await Ledger.findOne({
     cooperativeId,
     farmerId,
+    type: { $in: WALLET_TYPES },
   })
-    .sort({ timestamp: -1 })
+    .sort({ postingSeq: -1, timestamp: -1, _id: -1 })
     .lean();
   return result ? result.runningBalance : 0;
 };

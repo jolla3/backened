@@ -55,6 +55,7 @@ const smsService = require('../services/smsService');
 const { getCumulativeMilkForMonth } = require('../services/cumulativeMilkService');
 const { reconcileDeltas } = require('../services/syncService');
 const { attachSmsStatusToSyncResults } = require('../services/transactionService');
+const { updateFarmerBalance } = require('../utils/ledgerUtils');
 
 const COOP = { _id: 'coop-1', name: 'Meru Dairy Cooperative', allowNegativeBalances: false };
 const FARMER = {
@@ -105,6 +106,7 @@ beforeEach(() => {
     lean: jest.fn(async () => FARMER),
   });
   Ledger.create.mockResolvedValue([{ _id: 'ledger-1' }]);
+  updateFarmerBalance.mockResolvedValue({ _id: 'farmer-1' });
   getCumulativeMilkForMonth.mockResolvedValue({ litres: 25 });
   Transaction.findOne.mockImplementation(() => chain(stored));
   Transaction.create.mockImplementation(async ([doc]) => {

@@ -65,6 +65,9 @@ const transactionSchema = new mongoose.Schema({
     index: true,
   },
   balanceAdjusted: { type: Boolean, default: false },
+  // Concurrency revision for immutable sale-line return processing. It is
+  // touched under a guarded update; original financial values never change.
+  returnRevision: { type: Number, default: 0, min: 0 },
 
   // Client-captured audit metadata for offline/POS collections. Financial
   // calculations always use the authoritative server rate below.

@@ -1223,6 +1223,16 @@ const getMonthlyReport = async (year, month, cooperativeId) => {
     const settlement = settlementService.buildSettlement(setData);
     const audit = auditService.buildAudit(auditData);
 
+    financial.cooperativePayableLiability = settlement.summary.totalOutstandingLiability ?? null;
+    financial.confirmedCashPaid = settlement.summary.totalConfirmedPaid ?? null;
+    financial.pendingPaymentReservations = settlement.summary.totalPendingReserved ?? null;
+    financial.labels = {
+      ...(financial.labels || {}),
+      cooperativePayableLiability: 'Cooperative payable liability L from locked v2 settlements',
+      confirmedCashPaid: 'Confirmed payments net of full reversals',
+      pendingPaymentReservations: 'Pending payment reservations inside unpaid liability',
+    };
+
     attachPayouts(operational, financial);
 
     // 3. Build Executive KPIs

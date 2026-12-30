@@ -46,11 +46,15 @@ const makeSession = () => ({
   inTransaction: jest.fn(() => true),
 });
 
-const thenable = (value) => ({
-  session: jest.fn().mockResolvedValue(value),
-  then: (resolve, reject) => Promise.resolve(value).then(resolve, reject),
-  catch: (reject) => Promise.resolve(value).catch(reject),
-});
+const thenable = (value) => {
+  const obj = {
+    session: jest.fn(() => obj),
+    lean: jest.fn(() => Promise.resolve(value)),
+    then: (resolve, reject) => Promise.resolve(value).then(resolve, reject),
+    catch: (reject) => Promise.resolve(value).catch(reject),
+  };
+  return obj;
+};
 
 const settlement = (overrides = {}) => ({
   _id: SETTLEMENT_ID,
@@ -59,9 +63,13 @@ const settlement = (overrides = {}) => ({
   batchId: 'batch-1',
   settlementNumber: 'SET-1',
   status: 'SETTLED',
+  accountingVersion: 2,
+  settlementAmount: 500,
   amountPayable: 500,
   totalPayable: 500,
   amountPaid: 0,
+  pendingReserved: 0,
+  writtenOffNet: 0,
   paymentStatus: 'UNPAID',
   ...overrides,
 });
@@ -71,11 +79,16 @@ describe('Batch 5 settlements and payments', () => {
     jest.clearAllMocks();
   });
 
-  it('records a pending payment without marking the settlement paid', async () => {
+  it('records a pending payment with an atomic reservation without marking the settlement paid', async () => {
+    const session = makeSession();
+    jest.spyOn(mongoose, 'startSession').mockResolvedValue(session);
     const doc = settlement();
-    Settlement.findOne.mockResolvedValue(doc);
-    Payment.findOne.mockResolvedValue(null);
-    Payment.create.mockResolvedValue({ _id: PAYMENT_ID, status: 'PENDING', amount: 200 });
+    Settlement.findOne.mockReturnValue(thenable(doc));
+    Settlement.findOneAndUpdate.mockResolvedValue(
+      settlement({ pendingReserved: 200, paymentStatus: 'UNPAID' })
+    );
+    Payment.findOne.mockReturnValue(thenable(null));
+    Payment.create.mockResolvedValue([{ _id: PAYMENT_ID, status: 'PENDING', amount: 200 }]);
 
     const result = await settlementService.recordPayment(
       SETTLEMENT_ID,
@@ -86,20 +99,26 @@ describe('Batch 5 settlements and payments', () => {
       'pay-key-1'
     );
 
-    const createArg = Payment.create.mock.calls[0][0];
+    const createArg = Payment.create.mock.calls[0][0][0];
     expect(String(createArg.cooperativeId)).toBe(COOP_ID);
     expect(createArg).toMatchObject({
       amount: 200,
       status: 'PENDING',
       idempotencyKey: 'pay-key-1',
     });
-    expect(doc.amountPaid).toBe(0);
+    const reservation = Settlement.findOneAndUpdate.mock.calls[0];
+    expect(reservation[1]).toEqual({ $inc: { pendingReserved: 200 } });
     expect(result.payment.status).toBe('PENDING');
+    expect(result.settlement.pendingReserved).toBe(200);
+    expect(result.settlement.amountPaid).toBe(0);
+    expect(session.commitTransaction).toHaveBeenCalled();
   });
 
   it('returns an existing payment for a repeated idempotency key', async () => {
-    Settlement.findOne.mockResolvedValue(settlement());
-    Payment.findOne.mockResolvedValue({ _id: PAYMENT_ID, status: 'PENDING' });
+    const session = makeSession();
+    jest.spyOn(mongoose, 'startSession').mockResolvedValue(session);
+    Settlement.findOne.mockReturnValue(thenable(settlement()));
+    Payment.findOne.mockReturnValue(thenable({ _id: PAYMENT_ID, status: 'PENDING', settlementId: SETTLEMENT_ID, amount: 200, method: 'CASH' }));
 
     const result = await settlementService.recordPayment(
       SETTLEMENT_ID,
@@ -111,23 +130,29 @@ describe('Batch 5 settlements and payments', () => {
     );
 
     expect(Payment.create).not.toHaveBeenCalled();
+    expect(Settlement.findOneAndUpdate).not.toHaveBeenCalled();
     expect(result.idempotentReplay).toBe(true);
   });
 
-  it('confirms payment atomically and updates settlement amountPaid', async () => {
+  it('confirms payment atomically, releases reservation and updates amountPaid', async () => {
     const session = makeSession();
     jest.spyOn(mongoose, 'startSession').mockResolvedValue(session);
 
+    Payment.findOne.mockReturnValue(thenable({
+      _id: PAYMENT_ID,
+      settlementId: SETTLEMENT_ID,
+      amount: 200,
+      status: 'PENDING',
+    }));
     Payment.findOneAndUpdate.mockResolvedValue({
       _id: PAYMENT_ID,
       settlementId: SETTLEMENT_ID,
       amount: 200,
       status: 'CONFIRMED',
     });
-    Settlement.findOne.mockReturnValue(thenable(settlement({ amountPayable: 500 })));
-    Settlement.findOneAndUpdate.mockResolvedValue(
-      settlement({ amountPaid: 200, paymentStatus: 'PARTIALLY_PAID' })
-    );
+    Settlement.findOneAndUpdate
+      .mockResolvedValueOnce(settlement({ pendingReserved: 0, amountPaid: 200 }))
+      .mockResolvedValueOnce(settlement({ pendingReserved: 0, amountPaid: 200, paymentStatus: 'PARTIALLY_PAID' }));
 
     const result = await settlementService.confirmPayment(
       PAYMENT_ID,
@@ -140,25 +165,33 @@ describe('Batch 5 settlements and payments', () => {
     expect(String(confirmCall[0].cooperativeId)).toBe(COOP_ID);
     expect(confirmCall[0]).toMatchObject({ _id: PAYMENT_ID, status: 'PENDING' });
     expect(confirmCall[1].$set.status).toBe('CONFIRMED');
-    expect(confirmCall[2]).toEqual(expect.objectContaining({ new: true }));
-    const settlementUpdate = Settlement.findOneAndUpdate.mock.calls[0];
-    expect(settlementUpdate[1].$set.amountPaid).toBe(200);
-    expect(settlementUpdate[1].$set.paymentStatus).toBe('PARTIALLY_PAID');
+    expect(confirmCall[2]).toEqual(expect.objectContaining({ returnDocument: 'after' }));
+    const reservationRelease = Settlement.findOneAndUpdate.mock.calls[0];
+    expect(reservationRelease[1]).toEqual({
+      $inc: { pendingReserved: -200, amountPaid: 200 },
+    });
+    expect(reservationRelease[2]).toEqual(expect.objectContaining({ returnDocument: 'after' }));
     expect(result.settlement.amountPaid).toBe(200);
+    expect(result.settlement.paymentStatus).toBe('PARTIALLY_PAID');
     expect(session.commitTransaction).toHaveBeenCalled();
   });
 
-  it('rejects confirmation when the settlement changed concurrently', async () => {
+  it('rejects confirmation when the settlement reservation changed concurrently', async () => {
     const session = makeSession();
     jest.spyOn(mongoose, 'startSession').mockResolvedValue(session);
 
+    Payment.findOne.mockReturnValue(thenable({
+      _id: PAYMENT_ID,
+      settlementId: SETTLEMENT_ID,
+      amount: 200,
+      status: 'PENDING',
+    }));
     Payment.findOneAndUpdate.mockResolvedValue({
       _id: PAYMENT_ID,
       settlementId: SETTLEMENT_ID,
       amount: 200,
       status: 'CONFIRMED',
     });
-    Settlement.findOne.mockReturnValue(thenable(settlement()));
     Settlement.findOneAndUpdate.mockResolvedValue(null);
 
     await expect(
@@ -167,22 +200,26 @@ describe('Batch 5 settlements and payments', () => {
     expect(session.abortTransaction).toHaveBeenCalled();
   });
 
-  it('rejects a payment that would exceed the payable amount', async () => {
+  it('rejects a payment reservation that would exceed the outstanding settlement amount', async () => {
     const session = makeSession();
     jest.spyOn(mongoose, 'startSession').mockResolvedValue(session);
 
-    Payment.findOneAndUpdate.mockResolvedValue({
-      _id: PAYMENT_ID,
-      settlementId: SETTLEMENT_ID,
-      amount: 400,
-      status: 'CONFIRMED',
-    });
-    Settlement.findOne.mockReturnValue(thenable(settlement({ amountPaid: 300, amountPayable: 500 })));
+    Settlement.findOne
+      .mockReturnValueOnce(thenable(settlement({ amountPaid: 300, pendingReserved: 100, settlementAmount: 500 })))
+      .mockReturnValueOnce(thenable(settlement({ amountPaid: 300, pendingReserved: 100, settlementAmount: 500 })));
+    Settlement.findOneAndUpdate.mockResolvedValue(null);
+    Payment.findOne.mockReturnValue(thenable(null));
 
     await expect(
-      settlementService.confirmPayment(PAYMENT_ID, 'user-1', null, COOP_ID)
-    ).rejects.toThrow(/exceed amountPayable/i);
-    expect(Settlement.findOneAndUpdate).not.toHaveBeenCalled();
+      settlementService.recordPayment(
+        SETTLEMENT_ID,
+        { amount: 200, method: 'BANK' },
+        'user-1',
+        COOP_ID
+      )
+    ).rejects.toThrow(/exceeds outstanding settlement capacity/i);
+    expect(Payment.create).not.toHaveBeenCalled();
+    expect(session.abortTransaction).toHaveBeenCalled();
   });
 
   it('report separates period net, current payable and feed deductions', () => {

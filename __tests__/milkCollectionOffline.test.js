@@ -129,7 +129,7 @@ describe('Offline milk collection acceptance, metadata and SMS ownership', () =>
     });
     Porter.findOne.mockReturnValue(chain({ _id: PORTER_ID }));
     Porter.updateOne.mockResolvedValue({});
-    Ledger.findOne.mockReturnValue(chain({ runningBalance: 100 }, { lean: true }));
+    Ledger.findOne.mockReturnValue(chain(null, { lean: true }));
     Ledger.create.mockImplementation(async ([doc]) => {
       events.push('ledger');
       return [{ _id: 'ledger-1', ...doc }];

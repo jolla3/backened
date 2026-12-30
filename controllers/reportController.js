@@ -1,6 +1,7 @@
 const reportService = require('../services/reportService');
 const comparisonService = require('../services/reports/comparisonService');
 const monthlyPaymentService = require('../services/monthlyPaymentService');
+const accountingReportService = require('../services/reports/accountingReportService');
 const {
   createMonthlySummaryWorkbook,
   createBankPaymentsZipByBank,
@@ -135,6 +136,9 @@ const getMonthlyPayment = async (req, res) => {
 
     res.json({
       success: true,
+      basis: 'month_only_wallet_activity_analysis',
+      isBankInstruction: false,
+      warning: 'Month-only analysis based on wallet ledger posting timestamps. It is not a locked settlement payout or bank instruction.',
       cooperative: result.cooperative,
       period: {
         year: result.period.year,
@@ -184,17 +188,51 @@ const exportMonthlySummaryExcel = async (req, res) => {
     const year = parseInt(req.query.year, 10) || new Date().getFullYear();
     const month = parseInt(req.query.month, 10) || new Date().getMonth() + 1;
 
-    const result = await monthlyPaymentService.calculateMonthlyPayments({
+    const { report, rows, excludedLegacyCount } = await accountingReportService.getBankPaymentInstructions({
       cooperativeId,
       year,
       month,
     });
-
-    const workbook = await createMonthlySummaryWorkbook(result);
+    const cooperative = await require('../models/cooperative').findById(cooperativeId).select('name').lean();
+    const workbook = await createMonthlySummaryWorkbook({
+      basis: 'locked_settlement_v2',
+      excludedLegacyCount,
+      rows: report.details.map((d) => ({
+        farmerCode: d.farmerCode,
+        farmerName: d.farmerName,
+        milkLitres: Number(d.grossMilkLitres) || 0,
+        milkEarnings: d.milkEarnings,
+        openingDebtCarry: d.priorDebtCarry,
+        feedRecovery: d.feedRecovery,
+        otherDeductions: d.otherDeductions,
+        settlementEntitlement: d.settlementEntitlement,
+        settlementAmount: d.settlementAmount ?? 0,
+        confirmedPaid: d.amountPaid ?? 0,
+        pendingReserved: d.pendingReserved ?? 0,
+        writtenOffNet: d.writtenOffNet ?? 0,
+        outstandingLiability: d.outstandingLiability ?? 0,
+        debtCarry: d.debtCarry,
+        status: d.status,
+      })),
+      totals: {
+        milkLitres: report.details.reduce((s, d) => s + (Number(d.grossMilkLitres) || 0), 0),
+        milkEarnings: report.summary.totalMilkEarnings,
+        openingDebtCarry: report.summary.totalOpeningDebtCarry,
+        feedRecovery: report.summary.totalFeedRecovery,
+        otherDeductions: report.summary.totalOtherDeductions,
+        settlementEntitlement: report.summary.totalEntitlement,
+        settlementAmount: report.summary.totalSettlementAmount,
+        confirmedPaid: report.summary.totalConfirmedPaid,
+        pendingReserved: report.summary.totalPendingReserved,
+        writtenOffNet: report.summary.totalWrittenOffNet,
+        outstandingLiability: report.summary.totalOutstandingLiability,
+        debtCarry: report.summary.totalDebtCarry,
+      },
+    });
     const filename = buildSummaryFilename({
       year,
       month,
-      cooperativeName: result.cooperative.name,
+      cooperativeName: cooperative?.name || 'Cooperative',
     });
 
     res.setHeader(
@@ -227,35 +265,57 @@ const exportBankPaymentExcel = async (req, res) => {
     const year = parseInt(req.query.year, 10) || new Date().getFullYear();
     const month = parseInt(req.query.month, 10) || new Date().getMonth() + 1;
 
-    const result = await monthlyPaymentService.calculateMonthlyPayments({
+    const { rows: instructionRows, excludedLegacyCount } = await accountingReportService.getBankPaymentInstructions({
       cooperativeId,
       year,
       month,
     });
+    const cooperative = await require('../models/cooperative').findById(cooperativeId).select('name').lean();
+    const farmerIds = instructionRows.map((r) => r.farmerId);
+    const farmers = farmerIds.length
+      ? await require('../models/farmer').find({ _id: { $in: farmerIds }, cooperativeId })
+          .select('_id bankName accountNumber')
+          .lean()
+      : [];
+    const bankById = new Map(farmers.map((f) => [String(f._id), f]));
+
+    const payableRows = instructionRows
+      .map((r) => {
+        const farmer = bankById.get(String(r.farmerId)) || {};
+        return {
+          farmerName: r.farmerName,
+          accountNumber: String(farmer.accountNumber || '').trim(),
+          netPayout: r.netPayout,
+          bankName: String(farmer.bankName || '').trim(),
+          settlementAmount: r.settlementAmount,
+          confirmedPaid: r.confirmedPaid,
+          pendingReserved: r.pendingReserved,
+          writtenOffNet: r.writtenOffNet,
+          outstandingLiability: r.outstandingLiability,
+        };
+      })
+      .filter((r) => r.netPayout > 0);
 
     // Payable farmers must have account numbers (bank file cannot omit them)
-    const missingBankDetails = monthlyPaymentService.findMissingBankDetails(result);
+    const missingBankDetails = payableRows
+      .filter((r) => !r.accountNumber)
+      .map((r) => ({
+        farmerName: r.farmerName,
+        netPayout: r.netPayout,
+        settlementAmount: r.settlementAmount,
+      }));
     if (missingBankDetails.length > 0) {
       return res.status(400).json({
         success: false,
-        message: 'Some farmers are missing bank account details',
+        message: 'Some farmers with locked settlement liability are missing bank account details',
         missingBankDetails,
+        excludedLegacyCount,
       });
     }
 
-    // Positive net payout only — amount is authoritative netPayout
-    const payableRows = result.rows
-      .filter((r) => r.netPayout > 0)
-      .map((r) => ({
-        farmerName: r.farmerName,
-        accountNumber: String(r.accountNumber).trim(),
-        netPayout: r.netPayout,
-        bankName: String(r.bankName || '').trim(),
-      }));
-
     // One Excel per bankName, packaged as a ZIP folder
     const { buffer, bankCount, banks } = await createBankPaymentsZipByBank(payableRows, {
-      cooperativeName: result.cooperative.name,
+      cooperativeName: cooperative?.name || 'Cooperative',
       year,
       month,
     });
@@ -263,7 +323,7 @@ const exportBankPaymentExcel = async (req, res) => {
     const filename = buildBankZipFilename({
       year,
       month,
-      cooperativeName: result.cooperative.name,
+      cooperativeName: cooperative?.name || 'Cooperative',
     });
 
     logger.info('Bank payment ZIP generated', {
@@ -290,6 +350,144 @@ const exportBankPaymentExcel = async (req, res) => {
   }
 };
 
+
+const parsePeriod = (req) => {
+  const year = req.query.year ? parseInt(req.query.year, 10) : null;
+  const month = req.query.month ? parseInt(req.query.month, 10) : null;
+  return { year, month };
+};
+
+const getAccountingOverview = async (req, res) => {
+  try {
+    const cooperativeId = req.user.cooperativeId;
+    const { year, month } = parsePeriod(req);
+    const feedPeriodYear = req.query.feedPeriodYear
+      ? parseInt(req.query.feedPeriodYear, 10)
+      : year;
+    const feedPeriodMonth = req.query.feedPeriodMonth
+      ? parseInt(req.query.feedPeriodMonth, 10)
+      : month;
+    const [settlements, payments, liabilities, feedRecovery, liveWallet] = await Promise.all([
+      accountingReportService.fetchSettlementReport({ cooperativeId, year, month }),
+      accountingReportService.fetchPaymentsReport({ cooperativeId, year, month, limit: 100 }),
+      accountingReportService.fetchLiabilitiesReport({ cooperativeId, year, month }),
+      accountingReportService.fetchFeedRecoveryReport({
+        cooperativeId,
+        year,
+        month,
+        feedPeriodYear,
+        feedPeriodMonth,
+      }),
+      accountingReportService.fetchLiveWalletSummary({ cooperativeId }),
+    ]);
+    return res.json({
+      success: true,
+      period: year && month ? { year, month } : null,
+      labels: {
+        liveWallet: liveWallet.labels.liveWallet,
+        calendarMilkMonth: settlements.labels.calendarMilkMonth,
+        feedPeriod: feedRecovery.labels.feedPeriod,
+        settlementAmount: settlements.labels.settlementAmount,
+        walletTransfer: settlements.labels.walletTransfer,
+        confirmedCashPaid: settlements.labels.confirmedCashPaid,
+        pendingInstruction: settlements.labels.pendingInstruction,
+        outstandingLiability: liabilities.labels.outstandingLiability,
+        feedRecovery: feedRecovery.labels.recoveryAllocation,
+      },
+      liveWallet: liveWallet.summary,
+      settlements,
+      payments,
+      liabilities,
+      feedRecovery,
+    });
+  } catch (error) {
+    logger.error('Get accounting overview failed', { error: error.message });
+    return res.status(error.statusCode || 400).json({ error: error.message });
+  }
+};
+
+const getAccountingSettlements = async (req, res) => {
+  try {
+    const { year, month } = parsePeriod(req);
+    const result = await accountingReportService.fetchSettlementReport({
+      cooperativeId: req.user.cooperativeId,
+      year,
+      month,
+    });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    logger.error('Get accounting settlement report failed', { error: error.message });
+    return res.status(error.statusCode || 400).json({ error: error.message });
+  }
+};
+
+const getAccountingPayments = async (req, res) => {
+  try {
+    const { year, month } = parsePeriod(req);
+    const result = await accountingReportService.fetchPaymentsReport({
+      cooperativeId: req.user.cooperativeId,
+      year,
+      month,
+      status: req.query.status,
+      settlementId: req.query.settlementId,
+      farmerId: req.query.farmerId,
+      page: req.query.page,
+      limit: req.query.limit,
+    });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    logger.error('Get accounting payments report failed', { error: error.message });
+    return res.status(error.statusCode || 400).json({ error: error.message });
+  }
+};
+
+const getAccountingLiabilities = async (req, res) => {
+  try {
+    const { year, month } = parsePeriod(req);
+    const result = await accountingReportService.fetchLiabilitiesReport({
+      cooperativeId: req.user.cooperativeId,
+      year,
+      month,
+    });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    logger.error('Get accounting liabilities report failed', { error: error.message });
+    return res.status(error.statusCode || 400).json({ error: error.message });
+  }
+};
+
+const getAccountingFeedRecovery = async (req, res) => {
+  try {
+    const { year, month } = parsePeriod(req);
+    const result = await accountingReportService.fetchFeedRecoveryReport({
+      cooperativeId: req.user.cooperativeId,
+      year,
+      month,
+      allocationYear: req.query.allocationYear ? parseInt(req.query.allocationYear, 10) : null,
+      allocationMonth: req.query.allocationMonth ? parseInt(req.query.allocationMonth, 10) : null,
+      feedPeriodYear: req.query.feedPeriodYear ? parseInt(req.query.feedPeriodYear, 10) : null,
+      feedPeriodMonth: req.query.feedPeriodMonth ? parseInt(req.query.feedPeriodMonth, 10) : null,
+      farmerId: req.query.farmerId,
+    });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    logger.error('Get accounting feed recovery report failed', { error: error.message });
+    return res.status(error.statusCode || 400).json({ error: error.message });
+  }
+};
+
+const getAccountingLiveWallet = async (req, res) => {
+  try {
+    const result = await accountingReportService.fetchLiveWalletSummary({
+      cooperativeId: req.user.cooperativeId,
+    });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    logger.error('Get live wallet report failed', { error: error.message });
+    return res.status(error.statusCode || 400).json({ error: error.message });
+  }
+};
+
 module.exports = {
   getMonthly,
   getMonthOverMonth,
@@ -297,4 +495,10 @@ module.exports = {
   getMonthlyPayment,
   exportMonthlySummaryExcel,
   exportBankPaymentExcel,
+  getAccountingOverview,
+  getAccountingSettlements,
+  getAccountingPayments,
+  getAccountingLiabilities,
+  getAccountingFeedRecovery,
+  getAccountingLiveWallet,
 };

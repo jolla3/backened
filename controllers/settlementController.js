@@ -1,4 +1,5 @@
 const settlementService = require('../services/settlementService');
+const liabilityAdjustmentService = require('../services/liabilityAdjustmentService');
 const logger = require('../utils/logger');
 
 const generateMonthlySettlements = async (req, res) => {
@@ -17,7 +18,7 @@ const generateMonthlySettlements = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Generate settlements failed', { error: error.message, stack: error.stack });
-    const status = error.code === 'PERIOD_LOCKED' ? 409 : 400;
+    const status = statusFor(error, 400);
     return res.status(status).json({ error: error.message || 'Generation failed' });
   }
 };
@@ -32,7 +33,7 @@ const approveBatch = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Approve batch failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -46,7 +47,7 @@ const settleBatch = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Settle batch failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -63,7 +64,7 @@ const requestSettlementOverride = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Request settlement override failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -82,7 +83,7 @@ const approveSettlementOverride = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Approve settlement override failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -98,7 +99,7 @@ const rejectSettlementOverride = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Reject settlement override failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -112,7 +113,7 @@ const closeBatch = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Close batch failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -125,7 +126,7 @@ const getBatch = async (req, res) => {
     return res.status(200).json({ success: true, batch });
   } catch (error) {
     logger.error('Get batch failed', { error: error.message });
-    return res.status(404).json({ error: error.message });
+    return res.status(statusFor(error, 404)).json({ error: error.message });
   }
 };
 
@@ -139,7 +140,7 @@ const getBatchSettlements = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Get batch settlements failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -152,7 +153,7 @@ const getPendingOverrides = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Get pending overrides failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -179,7 +180,7 @@ const recordPayment = async (req, res) => {
     return res.status(201).json(result);
   } catch (error) {
     logger.error('Record payment failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -200,7 +201,7 @@ const confirmPayment = async (req, res) => {
     return res.status(200).json(result);
   } catch (error) {
     logger.error('Confirm payment failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -215,7 +216,7 @@ const getFarmerSettlements = async (req, res) => {
     return res.status(200).json({ success: true, settlements });
   } catch (error) {
     logger.error('Get farmer settlements failed', { error: error.message });
-    return res.status(400).json({ error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -228,7 +229,145 @@ const getBatches = async (req, res) => {
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
     logger.error('Get batches failed', { error: error.message });
-    return res.status(500).json({ error: error.message });
+    return res.status(statusFor(error, 500)).json({ error: error.message });
+  }
+};
+
+
+const statusFor = (error, fallback = 400) => error.statusCode || (error.code === 'PERIOD_LOCKED' ? 409 : fallback);
+
+const cancelPayment = async (req, res) => {
+  try {
+    const result = await settlementService.cancelPayment(
+      req.params.paymentId,
+      req.user.id,
+      req.user.cooperativeId,
+      req.body?.reason || '',
+      req.ip
+    );
+    return res.status(200).json(result);
+  } catch (error) {
+    logger.error('Cancel payment failed', { error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
+  }
+};
+
+const failPayment = async (req, res) => {
+  try {
+    const result = await settlementService.failPayment(
+      req.params.paymentId,
+      req.user.id,
+      req.user.cooperativeId,
+      req.body?.reason || '',
+      req.ip
+    );
+    return res.status(200).json(result);
+  } catch (error) {
+    logger.error('Fail payment failed', { error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
+  }
+};
+
+const reversePayment = async (req, res) => {
+  try {
+    const result = await settlementService.reversePayment(
+      req.params.paymentId,
+      req.user.id,
+      req.user.cooperativeId,
+      req.body?.reason || '',
+      req.body?.reversalReference || req.body?.reference || '',
+      req.ip
+    );
+    return res.status(200).json(result);
+  } catch (error) {
+    logger.error('Reverse payment failed', { error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
+  }
+};
+
+const getPayment = async (req, res) => {
+  try {
+    const payment = await settlementService.getPayment(req.params.paymentId, req.user.cooperativeId);
+    return res.status(200).json({ success: true, payment });
+  } catch (error) {
+    logger.error('Get payment failed', { error: error.message });
+    return res.status(statusFor(error, 404)).json({ error: error.message });
+  }
+};
+
+const listPayments = async (req, res) => {
+  try {
+    const result = await settlementService.listPayments(req.user.cooperativeId, req.query);
+    return res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    logger.error('List payments failed', { error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
+  }
+};
+
+const requestLiabilityAdjustment = async (req, res) => {
+  try {
+    const { settlementId } = req.params;
+    const { kind, amount, reason, notes, idempotencyKey } = req.body || {};
+    const result = await liabilityAdjustmentService.requestLiabilityAdjustment({
+      settlementId,
+      kind,
+      amount,
+      reason: reason || notes,
+      requestedBy: req.user.id,
+      cooperativeId: req.user.cooperativeId,
+      idempotencyKey: idempotencyKey || req.get('x-idempotency-key') || req.get('x-request-id'),
+      ip: req.ip,
+    });
+    return res.status(result.idempotentReplay ? 200 : 201).json(result);
+  } catch (error) {
+    logger.error('Request liability adjustment failed', { error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
+  }
+};
+
+const approveLiabilityAdjustment = async (req, res) => {
+  try {
+    const result = await liabilityAdjustmentService.approveLiabilityAdjustment({
+      adjustmentId: req.params.adjustmentId,
+      approverId: req.user.id,
+      cooperativeId: req.user.cooperativeId,
+      notes: req.body?.notes || '',
+      ip: req.ip,
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    logger.error('Approve liability adjustment failed', { error: error.message });
+    return res.status(statusFor(error, 409)).json({ error: error.message });
+  }
+};
+
+const rejectLiabilityAdjustment = async (req, res) => {
+  try {
+    const result = await liabilityAdjustmentService.rejectLiabilityAdjustment({
+      adjustmentId: req.params.adjustmentId,
+      approverId: req.user.id,
+      cooperativeId: req.user.cooperativeId,
+      reason: req.body?.reason || req.body?.notes || '',
+      ip: req.ip,
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    logger.error('Reject liability adjustment failed', { error: error.message });
+    return res.status(statusFor(error, 409)).json({ error: error.message });
+  }
+};
+
+const listLiabilityAdjustments = async (req, res) => {
+  try {
+    const adjustments = await liabilityAdjustmentService.listLiabilityAdjustments(
+      req.user.cooperativeId,
+      req.query
+    );
+    return res.status(200).json({ success: true, adjustments });
+  } catch (error) {
+    logger.error('List liability adjustments failed', { error: error.message });
+    return res.status(statusFor(error)).json({ error: error.message });
   }
 };
 
@@ -247,4 +386,13 @@ module.exports = {
   getFarmerSettlements,
   recordPayment,
   confirmPayment,
+  cancelPayment,
+  failPayment,
+  reversePayment,
+  getPayment,
+  listPayments,
+  requestLiabilityAdjustment,
+  approveLiabilityAdjustment,
+  rejectLiabilityAdjustment,
+  listLiabilityAdjustments,
 };

@@ -1,15 +1,15 @@
 // services/reports/comparisonService.js
-//
-// Lightweight month-over-month read. It deliberately reuses the same status,
-// business-date and ledger rules as the monthly report but avoids rebuilding
-// charts, forecasts and audit sections.
-
+// Month-over-month read. Explicitly labels wallet ledger activity, calendar
+// milk month, feed sales, locked settlement amounts and confirmed cash alone.
 const mongoose = require('mongoose');
 const Transaction = require('../../models/transaction');
 const Ledger = require('../../models/ledger');
 const Settlement = require('../../models/settlement');
+const Payment = require('../../models/payment');
+const FeedReturn = require('../../models/feedReturn');
 const { getPeriodBounds } = require('../settlementMath');
-const { OPEN_STATUSES, SETTLED_STATUSES } = require('./settlementService');
+
+const r2 = (n) => Math.round(((Number(n) || 0) + Number.EPSILON) * 100) / 100;
 
 const pctChange = (current, previous) => {
   const curr = Number(current) || 0;
@@ -18,14 +18,6 @@ const pctChange = (current, previous) => {
   return Number((((curr - prev) / prev) * 100).toFixed(1));
 };
 
-const payableOf = (settlement) =>
-  Number(
-    settlement.amountPayable ??
-      settlement.payableToFarmer ??
-      settlement.totalPayable ??
-      0
-  ) || 0;
-
 const periodMetrics = async (year, month, cooperativeId) => {
   const { periodStart, nextPeriodStart, periodEnd } = getPeriodBounds(year, month);
   const coopId = new mongoose.Types.ObjectId(cooperativeId);
@@ -33,7 +25,7 @@ const periodMetrics = async (year, month, cooperativeId) => {
   const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
   const endDateStr = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
-  const [milk, feed, payouts, feedLedger, settlements] = await Promise.all([
+  const [milk, feed, milkLedger, feedReturns, settlements, confirmedPayments] = await Promise.all([
     Transaction.aggregate([
       {
         $match: {
@@ -55,6 +47,7 @@ const periodMetrics = async (year, month, cooperativeId) => {
           litres: { $sum: '$litres' },
           transactions: { $sum: 1 },
           farmerIds: { $addToSet: '$farmer_id' },
+          milkValue: { $sum: { $ifNull: ['$payout', 0] } },
         },
       },
     ]),
@@ -77,6 +70,7 @@ const periodMetrics = async (year, month, cooperativeId) => {
         $group: {
           _id: null,
           quantity: { $sum: { $ifNull: ['$quantity', 0] } },
+          revenue: { $sum: { $ifNull: ['$cost', 0] } },
         },
       },
     ]),
@@ -96,21 +90,18 @@ const periodMetrics = async (year, month, cooperativeId) => {
         },
       },
     ]),
-    // Feed revenue is read from the ledger, matching the monthly report's
-    // cooperativeRevenue block. Transaction cost is not used because a single
-    // FEED_DEBIT row can settle several receipts, which would understate revenue.
-    Ledger.aggregate([
+    FeedReturn.aggregate([
       {
         $match: {
           cooperativeId: coopId,
-          type: { $in: ['FEED_DEBIT', 'FEED_CASH_SALE'] },
-          timestamp: { $gte: periodStart, $lte: periodEnd },
+          createdAt: { $gte: periodStart, $lt: nextPeriodStart },
         },
       },
       {
         $group: {
-          _id: '$type',
-          amount: { $sum: { $abs: '$amount' } },
+          _id: null,
+          cashRefunds: { $sum: { $ifNull: ['$cashRefundAmount', 0] } },
+          returnAmount: { $sum: { $ifNull: ['$amount', 0] } },
         },
       },
     ]),
@@ -121,32 +112,64 @@ const periodMetrics = async (year, month, cooperativeId) => {
         { periodStart: { $gte: periodStart, $lt: nextPeriodStart } },
       ],
     })
-      .select('status amountPayable payableToFarmer totalPayable amountPaid')
+      .select('status accountingVersion settlementAmount amountPaid pendingReserved writtenOffNet')
       .lean(),
+    Payment.aggregate([
+      {
+        $match: {
+          cooperativeId: coopId,
+          status: 'CONFIRMED',
+          confirmedAt: { $gte: periodStart, $lt: nextPeriodStart },
+        },
+      },
+      { $group: { _id: null, amount: { $sum: '$amount' }, count: { $sum: 1 } } },
+    ]),
   ]);
 
-  let paid = 0;
-  let pending = 0;
-  for (const settlement of settlements) {
-    if (SETTLED_STATUSES.includes(settlement.status)) {
-      paid += settlement.amountPaid != null ? Number(settlement.amountPaid) : payableOf(settlement);
-    } else if (OPEN_STATUSES.includes(settlement.status)) {
-      pending += payableOf(settlement);
-    }
-  }
-
-  const feedRevenue = feedLedger.reduce((total, row) => total + (Number(row.amount) || 0), 0);
+  const v2Settled = settlements.filter(
+    (s) => Number(s.accountingVersion) === 2 && s.status === 'SETTLED'
+  );
+  const lockedSettlementAmount = r2(
+    v2Settled.reduce((sum, s) => sum + (Number(s.settlementAmount) || 0), 0)
+  );
+  const outstandingLiability = r2(
+    v2Settled.reduce(
+      (sum, s) =>
+        sum +
+        ((Number(s.settlementAmount) || 0) -
+          (Number(s.amountPaid) || 0) -
+          (Number(s.writtenOffNet) || 0)),
+      0
+    )
+  );
+  const pendingReserved = r2(
+    v2Settled.reduce((sum, s) => sum + (Number(s.pendingReserved) || 0), 0)
+  );
+  const feedCashRefunds = r2(feedReturns[0]?.cashRefunds || 0);
+  const feedSalesRevenue = r2(feed[0]?.revenue || 0);
 
   return {
     milkLitres: milk[0]?.litres || 0,
     milkTransactions: milk[0]?.transactions || 0,
     activeFarmers: milk[0]?.farmerIds?.length || 0,
-    milkPayout: payouts[0]?.total || 0,
-    farmersPaid: payouts[0]?.farmers?.length || 0,
-    feedRevenue,
+    milkPayout: milkLedger[0]?.total || 0,
+    milkLedgerCredits: milkLedger[0]?.total || 0,
+    farmersPaid: milkLedger[0]?.farmers?.length || 0,
+    feedRevenue: feedSalesRevenue,
+    feedSalesRevenue,
+    feedCashRefunds,
+    feedNetRevenue: r2(feedSalesRevenue - feedCashRefunds),
+    feedReturnAmount: r2(feedReturns[0]?.returnAmount || 0),
     feedQuantity: feed[0]?.quantity || 0,
-    settlementsPaid: paid,
-    settlementsPending: pending,
+    lockedSettlementAmount,
+    settlementsLockedAmount: lockedSettlementAmount,
+    confirmedCashPaid: r2(confirmedPayments[0]?.amount || 0),
+    confirmedPaymentCount: confirmedPayments[0]?.count || 0,
+    settlementsPaid: r2(confirmedPayments[0]?.amount || 0),
+    outstandingLiability,
+    pendingPaymentReservations: pendingReserved,
+    settlementsPending: outstandingLiability,
+    legacyUnbaselinedSettlementCount: settlements.filter((s) => Number(s.accountingVersion) !== 2).length,
   };
 };
 
@@ -161,6 +184,12 @@ const getPeriodComparison = async (year, month, cooperativeId) => {
   return {
     currentPeriod: { year: Number(year), month: Number(month) },
     period: { year: prevYear, month: prevMonth },
+    labels: {
+      feedRevenue: 'Completed feed sales in calendar month minus cash refunds',
+      settlementAmount: 'Locked v2 settlement amount; not cash paid',
+      confirmedCashPaid: 'CONFIRMED payments by confirmedAt in calendar month',
+      outstandingLiability: 'Unpaid cooperative liability at report time for that period settlements',
+    },
     current,
     previous,
     changes: {
@@ -168,9 +197,10 @@ const getPeriodComparison = async (year, month, cooperativeId) => {
       milkPayout: pctChange(current.milkPayout, previous.milkPayout),
       milkTransactions: pctChange(current.milkTransactions, previous.milkTransactions),
       activeFarmers: pctChange(current.activeFarmers, previous.activeFarmers),
-      feedRevenue: pctChange(current.feedRevenue, previous.feedRevenue),
+      feedRevenue: pctChange(current.feedNetRevenue, previous.feedNetRevenue),
       feedQuantity: pctChange(current.feedQuantity, previous.feedQuantity),
-      settlementsPaid: pctChange(current.settlementsPaid, previous.settlementsPaid),
+      settlementsLockedAmount: pctChange(current.lockedSettlementAmount, previous.lockedSettlementAmount),
+      confirmedCashPaid: pctChange(current.confirmedCashPaid, previous.confirmedCashPaid),
     },
   };
 };

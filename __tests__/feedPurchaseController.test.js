@@ -1,4 +1,7 @@
-jest.mock('mongoose', () => ({ startSession: jest.fn() }));
+jest.mock('mongoose', () => ({
+  ...jest.requireActual('mongoose'),
+  startSession: jest.fn(),
+}));
 jest.mock('../services/feedPurchaseService', () => ({
   purchaseFeed: jest.fn(),
   queuePurchaseSms: jest.fn(),
@@ -71,7 +74,7 @@ describe('Feed purchase controller commit ordering and replay status', () => {
       res
     );
 
-    expect(events).toEqual(['begin', 'purchase', 'commit', 'sms', 'end']);
+    expect(events).toEqual(['begin', 'purchase', 'commit', 'end', 'sms']);
     expect(res.status).not.toHaveBeenCalled();
     const payload = res.json.mock.calls[0][0];
     expect(payload).toMatchObject({

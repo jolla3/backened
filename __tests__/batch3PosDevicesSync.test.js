@@ -27,6 +27,17 @@ jest.mock('../services/transactionService', () => ({
   syncOfflineTransactions: jest.fn(),
 }));
 jest.mock('../utils/ledgerUtils', () => ({ updateFarmerBalance: jest.fn() }));
+jest.mock('../models/feedRecoveryAllocation', () => ({
+  findOne: jest.fn(),
+  create: jest.fn(),
+}));
+jest.mock('../models/SettlementBatch', () => ({
+  findOne: jest.fn(),
+  findOneAndUpdate: jest.fn(),
+}));
+jest.mock('../models/settlement', () => ({
+  findOne: jest.fn(),
+}));
 jest.mock('../services/gatewayService', () => ({
   ensureGatewayForDevice: jest.fn(),
   revokeGatewayForDevice: jest.fn(),
@@ -38,10 +49,13 @@ const Farmer = require('../models/farmer');
 const Porter = require('../models/porter');
 const Inventory = require('../models/inventory');
 const Ledger = require('../models/ledger');
+const FeedRecoveryAllocation = require('../models/feedRecoveryAllocation');
+const SettlementBatch = require('../models/SettlementBatch');
 const Cooperative = require('../models/cooperative');
 const Device = require('../models/device');
 const { getActiveRateVersion } = require('../services/transactionService');
 const gatewayService = require('../services/gatewayService');
+const { updateFarmerBalance } = require('../utils/ledgerUtils');
 
 const { reconcileDeltas } = require('../services/syncService');
 const posService = require('../services/posService');
@@ -88,6 +102,16 @@ describe('Batch 3 POS, devices and offline sync', () => {
     Transaction.create.mockImplementation(async ([doc]) => [{ _id: 'tx-1', ...doc }]);
     Transaction.updateOne.mockResolvedValue({});
     Porter.updateOne.mockResolvedValue({});
+    updateFarmerBalance.mockResolvedValue({ _id: 'farmer-1' });
+    const allocationQuery = (value) => ({
+      session: jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue(value),
+      }),
+    });
+    FeedRecoveryAllocation.findOne.mockReturnValue(allocationQuery(null));
+    FeedRecoveryAllocation.create.mockImplementation(async ([doc]) => [{ _id: 'alloc-1', ...doc }]);
+    SettlementBatch.findOne.mockReturnValue(sessionQuery({ _id: 'batch-1', status: 'OPEN', allocationRevision: 0 }));
+    SettlementBatch.findOneAndUpdate.mockReturnValue(thenableQuery({ _id: 'batch-1', status: 'OPEN', allocationRevision: 1 }));
   });
 
   it('POS analytics only count completed milk transactions', async () => {

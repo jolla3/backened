@@ -13,6 +13,7 @@ const {
   SETTLEMENT_TYPES,
   OTHER_TYPES,
   ALL_TYPES,
+  WALLET_TYPES,
 } = require('../../models/ledgerTypes');
 
 const LEDGER_TYPES = ALL_TYPES;
@@ -36,8 +37,8 @@ const fetchFinancialData = async (year, month, cooperativeId, farmerIds = []) =>
 
   // ── 1. Get the latest runningBalance for each farmer ──
   const latestBalances = await Ledger.aggregate([
-    { $match: { cooperativeId: coopId } },
-    { $sort: { timestamp: -1 } },
+    { $match: { cooperativeId: coopId, type: { $in: WALLET_TYPES } } },
+    { $sort: { postingSeq: -1, timestamp: -1, _id: -1 } },
     { $group: { _id: '$farmerId', runningBalance: { $first: '$runningBalance' } } }
   ]);
 
@@ -105,7 +106,10 @@ const fetchFinancialData = async (year, month, cooperativeId, farmerIds = []) =>
   const debtDetails = await getFarmersInDebtDetails(coopId, negativeFarmers);
 
   // ── 4. Feed Revenue by Product (with quantity) ──
-  const feedRevenueByProduct = await getFeedRevenueByProduct(coopId, startDate, endDate);
+  const startDateStr = `${Number(year)}-${String(Number(month)).padStart(2, '0')}-01`;
+  const lastDay = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
+  const endDateStr = `${Number(year)}-${String(Number(month)).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+  const feedRevenueByProduct = await getFeedRevenueByProduct(coopId, startDateStr, endDateStr, startDate, endDate);
 
   // ── 5. Farmer Ledger Summaries (for provided farmerIds) ──
   let farmerSummaries = {};
@@ -116,8 +120,8 @@ const fetchFinancialData = async (year, month, cooperativeId, farmerIds = []) =>
 
     // Get the latest runningBalance for these farmers
     const balances = await Ledger.aggregate([
-      { $match: { cooperativeId: coopId, farmerId: { $in: objectIds } } },
-      { $sort: { timestamp: -1 } },
+      { $match: { cooperativeId: coopId, farmerId: { $in: objectIds }, type: { $in: WALLET_TYPES } } },
+      { $sort: { postingSeq: -1, timestamp: -1, _id: -1 } },
       { $group: { _id: '$farmerId', runningBalance: { $first: '$runningBalance' } } }
     ]);
     for (const fb of balances) {
@@ -217,12 +221,13 @@ const getFarmersInDebtDetails = async (coopId, negativeFarmers) => {
                 $and: [
                   { $eq: ['$farmerId', '$$farmerId'] },
                   { $eq: ['$cooperativeId', coopId] },
+                  { $in: ['$type', WALLET_TYPES] },
                   { $lt: ['$amount', 0] }
                 ]
               }
             }
           },
-          { $sort: { timestamp: -1 } },
+          { $sort: { postingSeq: -1, timestamp: -1, _id: -1 } },
           { $limit: 1 },
           { $project: { type: 1, description: 1, _id: 0 } }
         ],
@@ -255,56 +260,58 @@ const getFarmersInDebtDetails = async (coopId, negativeFarmers) => {
   }));
 };
 
-// ─── Feed revenue by product (includes total quantity) ────────────────
-const getFeedRevenueByProduct = async (coopId, startDate, endDate) => {
+// ─── Feed revenue by product (Transaction feed sales, not legacy ledger) ──
+const getFeedRevenueByProduct = async (coopId, startDateStr, endDateStr, startDate, endDate) => {
+  // Completed feed sale lines attributed by Kenya collection date (legacy
+  // rows fall back to timestamp_server). Legacy FEED_CASH_SALE/FEED_DEBIT
+  // ledger rows are never used as revenue evidence.
   const pipeline = [
     {
       $match: {
         cooperativeId: coopId,
-        timestamp: { $gte: startDate, $lte: endDate },
-        type: { $in: ['FEED_DEBIT', 'FEED_CASH_SALE'] }
-      }
+        type: 'feed',
+        status: 'completed',
+        $or: [
+          {
+            collectionDate: {
+              $gte: startDateStr,
+              $lte: endDateStr,
+            },
+          },
+          {
+            collectionDate: { $in: [null, ''] },
+            timestamp_server: { $gte: startDate, $lte: endDate },
+          },
+        ],
+      },
     },
-    {
-      $lookup: {
-        from: 'transactions',
-        localField: 'transactionId',
-        foreignField: '_id',
-        as: 'txn'
-      }
-    },
-    { $unwind: { path: '$txn', preserveNullAndEmptyArrays: true } },
-    { $match: { 'txn.product_id': { $exists: true } } },
     {
       $group: {
-        _id: '$txn.product_id',
+        _id: '$product_id',
+        productName: { $first: '$productName' },
         cashRevenue: {
-          $sum: {
-            $cond: [{ $eq: ['$type', 'FEED_CASH_SALE'] }, { $abs: '$amount' }, 0]
-          }
+          $sum: { $cond: [{ $eq: ['$paymentMethod', 'cash'] }, { $ifNull: ['$cost', 0] }, 0] },
         },
         balanceRevenue: {
-          $sum: {
-            $cond: [{ $eq: ['$type', 'FEED_DEBIT'] }, { $abs: '$amount' }, 0]
-          }
+          $sum: { $cond: [{ $ne: ['$paymentMethod', 'cash'] }, { $ifNull: ['$cost', 0] }, 0] },
         },
-        totalRevenue: { $sum: { $abs: '$amount' } },
+        totalRevenue: { $sum: { $ifNull: ['$cost', 0] } },
         transactionCount: { $sum: 1 },
-        totalQuantity: { $sum: '$txn.quantity' }
-      }
+        totalQuantity: { $sum: { $ifNull: ['$quantity', 0] } },
+      },
     },
     {
       $lookup: {
         from: 'inventories',
         localField: '_id',
         foreignField: '_id',
-        as: 'product'
-      }
+        as: 'product',
+      },
     },
     { $unwind: { path: '$product', preserveNullAndEmptyArrays: true } },
     {
       $project: {
-        productName: { $ifNull: ['$product.name', 'Unknown'] },
+        productName: { $ifNull: ['$productName', { $ifNull: ['$product.name', 'Unknown'] }] },
         cashRevenue: 1,
         balanceRevenue: 1,
         totalRevenue: 1,
@@ -314,15 +321,15 @@ const getFeedRevenueByProduct = async (coopId, startDate, endDate) => {
           $cond: [
             { $gt: ['$totalQuantity', 0] },
             { $divide: ['$totalRevenue', '$totalQuantity'] },
-            0
-          ]
-        }
-      }
+            0,
+          ],
+        },
+      },
     },
-    { $sort: { totalRevenue: -1 } }
+    { $sort: { totalRevenue: -1 } },
   ];
 
-  return await Ledger.aggregate(pipeline);
+  return await Transaction.aggregate(pipeline);
 };
 
 // ─── Farmer ledger summaries (returns object keyed by farmerId) ──────
@@ -415,8 +422,20 @@ const getFarmerLedgerSummaries = async (farmerObjectIds, startDate, endDate, coo
 // ─── Build function ────────────────────────────────────────────────────
 const buildFinancial = (data) => {
   return {
-    // Current wallet position (latest runningBalance) — NOT month-only
+    labels: {
+      currentLiability: 'Live wallet positive total from latest wallet journal row; not cooperative payable liability',
+      farmerDebt: 'Live wallet deficit (negative wallet position); not settlement debt carry',
+      feedRevenueByProduct: 'Completed Transaction feed sales; legacy FEED_CASH_SALE ledger rows excluded',
+    },
+    // Live wallet position (latest wallet runningBalance) — NOT month-only
     currentLiability: data.currentLiability || 0,
+    liveWalletPositiveTotal: data.currentLiability || 0,
+    liveWalletDeficitTotal: data.farmerDebt || 0,
+    outstandingWalletDeficit: data.farmerDebt || 0,
+    // Cooperative payable liability is reported separately from v2 settlements.
+    cooperativePayableLiability: data.cooperativePayableLiability ?? null,
+    confirmedCashPaid: data.confirmedCashPaid ?? null,
+    pendingPaymentReservations: data.pendingPaymentReservations ?? null,
     farmerDebt: data.farmerDebt || 0,
     farmersInDebt: data.farmersInDebt || 0,
     farmersWithPositive: data.farmersWithPositive || 0,

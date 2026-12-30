@@ -78,12 +78,19 @@ beforeEach(() => {
   Porter.findOne.mockReturnValue({ session: jest.fn().mockResolvedValue(porter) });
   Transaction.find.mockReturnValue(makeExistingQuery([]));
   Transaction.create.mockImplementation(async ([document]) => ([{ _id: `transaction-${Transaction.create.mock.calls.length}`, ...document }]));
-  Ledger.create.mockImplementation(async ([document]) => ([{ _id: `ledger-${Ledger.create.mock.calls.length}`, ...document }]));
+  Ledger.create.mockImplementation(async (documents) =>
+    (Array.isArray(documents) ? documents : [documents]).map((document, index) => ({
+      _id: `ledger-${Ledger.create.mock.calls.length}-${index}`,
+      ...document,
+    }))
+  );
   Porter.findByIdAndUpdate.mockResolvedValue(null);
   updateFarmerBalance.mockResolvedValue({ _id: farmer._id });
-  getActiveRateVersion
-    .mockResolvedValueOnce({ rate: 40, rate_version_id: 'rate-1' })
-    .mockResolvedValueOnce({ rate: 45, rate_version_id: 'rate-2' });
+  getActiveRateVersion.mockReset().mockImplementation(async (_coop, _type, date) => (
+    date === '2026-12-01'
+      ? { rate: 40, rate_version_id: 'rate-1' }
+      : { rate: 45, rate_version_id: 'rate-2' }
+  ));
   generateReceiptNum.mockImplementation(async () => `RCPT-${generateReceiptNum.mock.calls.length}`);
   generateServerSeqNum.mockImplementation(async () => `SEQ-${generateServerSeqNum.mock.calls.length}`);
   receiptFormatter.formatMilkBatchReceipt.mockReturnValue({
@@ -117,9 +124,23 @@ describe('addManualMilkEntryBatch', () => {
 
     expect(getActiveRateVersion).toHaveBeenNthCalledWith(1, 'coop-1', 'milk', '2026-12-01');
     expect(getActiveRateVersion).toHaveBeenNthCalledWith(2, 'coop-1', 'milk', '2026-12-02');
-    expect(Ledger.create).toHaveBeenCalledTimes(2);
-    expect(updateFarmerBalance).toHaveBeenNthCalledWith(1, 'farmer-1', 920, expect.anything(), expect.anything(), { currentBalance: 100 });
-    expect(updateFarmerBalance).toHaveBeenNthCalledWith(2, 'farmer-1', 1763.75, expect.anything(), expect.anything(), { currentBalance: 920 });
+    expect(Ledger.create).toHaveBeenCalledTimes(1);
+    const ledgerDocs = Ledger.create.mock.calls[0][0];
+    expect(ledgerDocs).toHaveLength(2);
+    expect(ledgerDocs.map((row) => [row.type, row.amount, row.runningBalance, row.postingSeq])).toEqual([
+      ['MILK_CREDIT', 820, 920, 1],
+      ['MILK_CREDIT', 843.75, 1763.75, 2],
+    ]);
+    expect(Ledger.create.mock.calls[0][1]).toEqual({ session: expect.anything(), ordered: true });
+    expect(updateFarmerBalance).toHaveBeenCalledTimes(1);
+    expect(updateFarmerBalance).toHaveBeenCalledWith(
+      'farmer-1',
+      1763.75,
+      expect.anything(),
+      expect.anything(),
+      { cooperativeId: 'coop-1', currentBalance: 100, lastLedgerId: null },
+      { lastPostingSeq: 2 },
+    );
     expect(Porter.findByIdAndUpdate).toHaveBeenCalledWith('porter-1', {
       $inc: { 'totals.litresCollected': 39.25, 'totals.transactionsCount': 2 },
     }, { session: expect.anything() });
@@ -204,16 +225,14 @@ describe('addManualMilkEntryBatch', () => {
 
     const session = await mongoose.startSession.mock.results[0].value;
     expect(Transaction.create).toHaveBeenCalledTimes(1);
-    expect(Ledger.create).toHaveBeenCalledTimes(1);
+    expect(Ledger.create).not.toHaveBeenCalled();
     expect(session.abortTransaction).toHaveBeenCalledTimes(1);
     expect(session.commitTransaction).not.toHaveBeenCalled();
     expect(smsService.queueSMS).not.toHaveBeenCalled();
   });
 
   it('aborts all writes when the farmer balance changed concurrently', async () => {
-    updateFarmerBalance
-      .mockResolvedValueOnce({ _id: farmer._id })
-      .mockResolvedValueOnce(null);
+    updateFarmerBalance.mockResolvedValue(null);
 
     await expect(milkService.addManualMilkEntryBatch(validInput)).rejects.toMatchObject({
       code: 'FARMER_BALANCE_CONFLICT',
@@ -221,7 +240,8 @@ describe('addManualMilkEntryBatch', () => {
     });
 
     const session = await mongoose.startSession.mock.results[0].value;
-    expect(session.abortTransaction).toHaveBeenCalledTimes(1);
+    expect(session.startTransaction).toHaveBeenCalledTimes(3);
+    expect(session.abortTransaction).toHaveBeenCalledTimes(3);
     expect(session.commitTransaction).not.toHaveBeenCalled();
     expect(smsService.queueSMS).not.toHaveBeenCalled();
   });
@@ -233,7 +253,7 @@ describe('addManualMilkEntryBatch', () => {
 
     const session = await mongoose.startSession.mock.results[0].value;
     expect(Transaction.create).toHaveBeenCalledTimes(2);
-    expect(Ledger.create).toHaveBeenCalledTimes(2);
+    expect(Ledger.create).toHaveBeenCalledTimes(1);
     expect(session.abortTransaction).toHaveBeenCalledTimes(1);
     expect(session.commitTransaction).not.toHaveBeenCalled();
     expect(session.endSession).toHaveBeenCalledTimes(1);

@@ -74,6 +74,7 @@ describe('Offline sync collection metadata and feed snapshots', () => {
     Transaction.findOne.mockReturnValue(chain(null));
     Transaction.updateOne.mockResolvedValue({});
     Ledger.create.mockResolvedValue([{ _id: 'ledger-1' }]);
+    updateFarmerBalance.mockResolvedValue({ _id: 'farmer-1' });
     Inventory.findOneAndUpdate.mockResolvedValue({ _id: 'product-1', stock: 8 });
     Transaction.create.mockImplementation(async ([doc]) => [{
       _id: doc.type === 'feed' ? 'tx-feed-1' : 'tx-milk-1',
@@ -175,10 +176,18 @@ describe('Offline sync collection metadata and feed snapshots', () => {
         type: 'MILK_CREDIT',
         amount: 250,
         runningBalance: 350,
+        postingSeq: 1,
       })],
-      { session }
+      { session, ordered: true }
     );
-    expect(updateFarmerBalance).toHaveBeenCalledWith('farmer-1', 350, 'ledger-1', session);
+    expect(updateFarmerBalance).toHaveBeenCalledWith(
+      'farmer-1',
+      350,
+      'ledger-1',
+      session,
+      { cooperativeId: 'coop-1', currentBalance: 100, lastLedgerId: null },
+      { lastPostingSeq: 1 }
+    );
     expect(result.results[0]).toMatchObject({
       idempotency_key: 'milk-valid-1',
       status: 'success',
@@ -239,14 +248,7 @@ describe('Offline sync collection metadata and feed snapshots', () => {
       },
     });
     expect(doc.timestamp_local.toISOString()).toBe('2026-12-22T21:30:00.000Z');
-    expect(Ledger.create).toHaveBeenCalledWith(
-      [expect.objectContaining({
-        type: 'FEED_CASH_SALE',
-        amount: 2400,
-        runningBalance: 100,
-      })],
-      { session }
-    );
+    expect(Ledger.create).not.toHaveBeenCalled();
     expect(updateFarmerBalance).not.toHaveBeenCalled();
 
     const receiptUpdate = Transaction.updateOne.mock.calls

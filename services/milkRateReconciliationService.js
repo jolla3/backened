@@ -8,7 +8,7 @@ const Transaction = require('../models/transaction');
 const AuditLog = require('../models/auditLog');
 const MilkRateReconciliation = require('../models/milkRateReconciliation');
 const MilkRateAdjustment = require('../models/milkRateAdjustment');
-const { updateFarmerBalance } = require('../utils/ledgerUtils');
+const { postWalletMovements, runWalletTransaction } = require('../utils/walletLedger');
 const { isValidDateString } = require('../utils/dateUtils');
 const { roundPayout, calculateRemainingCredit } = require('../utils/milkRateReconciliationMath');
 const logger = require('../utils/logger');
@@ -330,102 +330,96 @@ const createPreview = async ({
 };
 
 const applyFarmerGroup = async ({ reconciliation, farmerId, candidates, developerId }) => {
-  const session = await mongoose.startSession();
-  let result = null;
+  return runWalletTransaction(async (session) => {
+    const farmer = await Farmer.findOne({
+      _id: farmerId,
+      cooperativeId: reconciliation.cooperativeId,
+    }).session(session).lean();
+    if (!farmer) throw new Error('Farmer no longer exists in the selected cooperative');
 
-  try {
-    await session.withTransaction(async () => {
-      const farmer = await Farmer.findOne({
-        _id: farmerId,
-        cooperativeId: reconciliation.cooperativeId,
-      }).session(session).lean();
-      if (!farmer) throw new Error('Farmer no longer exists in the selected cooperative');
+    const transactionIds = candidates.map((row) => row.transactionId);
+    // Do not run parallel operations on the same MongoDB session.
+    const transactions = await Transaction.find({
+      _id: { $in: transactionIds },
+      cooperativeId: reconciliation.cooperativeId,
+      type: 'milk',
+      status: 'completed',
+    }).select('_id farmer_id litres payout rate_version_id collectionDate').session(session).lean();
+    const priorItems = await MilkRateAdjustment.find({
+      cooperativeId: reconciliation.cooperativeId,
+      transactionId: { $in: transactionIds },
+    }).select('transactionId amount').session(session).lean();
 
-      const transactionIds = candidates.map((row) => row.transactionId);
-      // Do not run parallel operations on the same MongoDB session.
-      const transactions = await Transaction.find({
-        _id: { $in: transactionIds },
-        cooperativeId: reconciliation.cooperativeId,
-        type: 'milk',
-        status: 'completed',
-      }).select('_id farmer_id litres payout rate_version_id collectionDate').session(session).lean();
-      const priorItems = await MilkRateAdjustment.find({
-        cooperativeId: reconciliation.cooperativeId,
-        transactionId: { $in: transactionIds },
-      }).select('transactionId amount').session(session).lean();
+    const transactionsById = new Map(transactions.map((tx) => [asId(tx._id), tx]));
+    const priorById = new Map();
+    for (const item of priorItems) {
+      const key = asId(item.transactionId);
+      priorById.set(key, roundSum((priorById.get(key) || 0) + Number(item.amount || 0)));
+    }
 
-      const transactionsById = new Map(transactions.map((tx) => [asId(tx._id), tx]));
-      const priorById = new Map();
-      for (const item of priorItems) {
-        const key = asId(item.transactionId);
-        priorById.set(key, roundSum((priorById.get(key) || 0) + Number(item.amount || 0)));
+    const newItems = [];
+    for (const candidate of candidates) {
+      const tx = transactionsById.get(asId(candidate.transactionId));
+      if (!tx || asId(tx.farmer_id) !== asId(farmerId)) {
+        throw new Error('A previewed milk transaction is no longer available for this farmer');
       }
-
-      const newItems = [];
-      for (const candidate of candidates) {
-        const tx = transactionsById.get(asId(candidate.transactionId));
-        if (!tx || asId(tx.farmer_id) !== asId(farmerId)) {
-          throw new Error('A previewed milk transaction is no longer available for this farmer');
-        }
-        const sourceChanged =
-          asId(tx.rate_version_id) !== asId(candidate.sourceRateVersionId) ||
-          tx.collectionDate !== candidate.collectionDate ||
-          Number(tx.litres) !== candidate.litres ||
-          roundPayout(tx.payout) !== candidate.originalPayout;
-        if (sourceChanged) {
-          throw new Error('A previewed milk transaction changed after preview; create a fresh reconciliation preview');
-        }
-        const calculation = calculateRemainingCredit({
-          litres: tx.litres,
-          sourceRate: candidate.sourceRate,
-          targetRate: reconciliation.targetRate,
-          originalPayout: tx.payout,
-          previouslyCredited: priorById.get(asId(tx._id)) || 0,
-        });
-        if (!calculation.eligible) continue;
-
-        newItems.push({
-          cooperativeId: reconciliation.cooperativeId,
-          reconciliationId: reconciliation._id,
-          transactionId: tx._id,
-          farmerId: farmer._id,
-          targetRateVersionId: reconciliation.targetRateVersionId,
-          sourceRateVersionId: candidate.sourceRateVersionId,
-          sourceRate: candidate.sourceRate,
-          targetRate: reconciliation.targetRate,
-          litres: Number(tx.litres),
-          originalPayout: roundPayout(tx.payout),
-          targetPayout: calculation.targetPayout,
-          previouslyCredited: calculation.previouslyCredited,
-          amount: calculation.amountToCredit,
-        });
+      const sourceChanged =
+        asId(tx.rate_version_id) !== asId(candidate.sourceRateVersionId) ||
+        tx.collectionDate !== candidate.collectionDate ||
+        Number(tx.litres) !== candidate.litres ||
+        roundPayout(tx.payout) !== candidate.originalPayout;
+      if (sourceChanged) {
+        throw new Error('A previewed milk transaction changed after preview; create a fresh reconciliation preview');
       }
+      const calculation = calculateRemainingCredit({
+        litres: tx.litres,
+        sourceRate: candidate.sourceRate,
+        targetRate: reconciliation.targetRate,
+        originalPayout: tx.payout,
+        previouslyCredited: priorById.get(asId(tx._id)) || 0,
+      });
+      if (!calculation.eligible) continue;
 
-      if (!newItems.length) {
-        result = {
-          processed: false,
-          adjustedTransactionCount: 0,
-          litres: 0,
-          amountCredited: 0,
-        };
-        return;
-      }
-
-      const amountCredited = roundSum(newItems.reduce((sum, item) => sum + item.amount, 0));
-      const litres = roundSum(newItems.reduce((sum, item) => sum + item.litres, 0));
-      const previousBalance = Number.isFinite(Number(farmer.currentBalance))
-        ? Number(farmer.currentBalance)
-        : 0;
-      const newBalance = roundSum(previousBalance + amountCredited);
-      const farmerSuffix = asId(farmer._id).slice(-8);
-      const reconciliationSuffix = asId(reconciliation._id).slice(-12);
-
-      const [ledgerEntry] = await Ledger.create([{
+      newItems.push({
         cooperativeId: reconciliation.cooperativeId,
+        reconciliationId: reconciliation._id,
+        transactionId: tx._id,
         farmerId: farmer._id,
+        targetRateVersionId: reconciliation.targetRateVersionId,
+        sourceRateVersionId: candidate.sourceRateVersionId,
+        sourceRate: candidate.sourceRate,
+        targetRate: reconciliation.targetRate,
+        litres: Number(tx.litres),
+        originalPayout: roundPayout(tx.payout),
+        targetPayout: calculation.targetPayout,
+        previouslyCredited: calculation.previouslyCredited,
+        amount: calculation.amountToCredit,
+      });
+    }
+
+    if (!newItems.length) {
+      return {
+        processed: false,
+        adjustedTransactionCount: 0,
+        litres: 0,
+        amountCredited: 0,
+      };
+    }
+
+    const amountCredited = roundSum(newItems.reduce((sum, item) => sum + item.amount, 0));
+    const litres = roundSum(newItems.reduce((sum, item) => sum + item.litres, 0));
+    const farmerSuffix = asId(farmer._id).slice(-8);
+    const reconciliationSuffix = asId(reconciliation._id).slice(-12);
+
+    const posted = await postWalletMovements({
+      cooperativeId: reconciliation.cooperativeId,
+      farmerId: farmer._id,
+      session,
+      conflictCode: 'FARMER_BALANCE_CONFLICT',
+      conflictMessage: 'Farmer balance changed during reconciliation; this farmer group was not credited',
+      movements: [{
         type: 'MANUAL_ADJUSTMENT',
         amount: amountCredited,
-        runningBalance: newBalance,
         description: 'Milk rate reconciliation credit',
         reference: `MRR-${reconciliationSuffix}-${farmerSuffix}`,
         idempotencyKey: `milk-rate-reconciliation:${reconciliation._id}:${farmer._id}`,
@@ -443,47 +437,25 @@ const applyFarmerGroup = async ({ reconciliation, farmerId, candidates, develope
           litres,
         },
         timestamp: new Date(),
-      }], { session, ordered: true });
+      }],
+    });
+    const ledgerEntry = posted.entry;
 
-      const balanceCondition = farmer.currentBalance === undefined
-        ? { currentBalance: { $in: [null, 0] } }
-        : { currentBalance: farmer.currentBalance };
-      const priorFarmer = await updateFarmerBalance(
-        farmer._id,
-        newBalance,
-        ledgerEntry._id,
-        session,
-        balanceCondition,
-      );
-      if (!priorFarmer) {
-        const conflict = new Error('Farmer balance changed during reconciliation; this farmer group was not credited');
-        conflict.code = 'FARMER_BALANCE_CONFLICT';
-        throw conflict;
-      }
-
+    if (!posted.wasAlreadyDone) {
       await MilkRateAdjustment.create(
         newItems.map((item) => ({ ...item, ledgerId: ledgerEntry._id })),
         { session, ordered: true },
       );
+    }
 
-      result = {
-        processed: true,
-        adjustedTransactionCount: newItems.length,
-        litres,
-        amountCredited,
-        ledgerId: ledgerEntry._id,
-      };
-    });
-
-    return result || {
-      processed: false,
-      adjustedTransactionCount: 0,
-      litres: 0,
-      amountCredited: 0,
+    return {
+      processed: true,
+      adjustedTransactionCount: newItems.length,
+      litres,
+      amountCredited,
+      ledgerId: ledgerEntry._id,
     };
-  } finally {
-    await session.endSession();
-  }
+  }, { maxAttempts: 3 });
 };
 
 const applyReconciliation = async ({ id, developerId, ipAddress, userAgent }) => {

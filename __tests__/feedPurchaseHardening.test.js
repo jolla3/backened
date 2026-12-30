@@ -12,6 +12,17 @@ jest.mock('../models/inventory', () => ({
 jest.mock('../models/farmer', () => ({ findOne: jest.fn() }));
 jest.mock('../models/cooperative', () => ({ findById: jest.fn() }));
 jest.mock('../models/ledger', () => ({ findOne: jest.fn(), create: jest.fn() }));
+jest.mock('../models/feedRecoveryAllocation', () => ({
+  findOne: jest.fn(),
+  create: jest.fn(),
+}));
+jest.mock('../models/SettlementBatch', () => ({
+  findOne: jest.fn(),
+  findOneAndUpdate: jest.fn(),
+}));
+jest.mock('../models/settlement', () => ({
+  findOne: jest.fn(),
+}));
 jest.mock('../services/smsService', () => ({ sendSMS: jest.fn() }));
 jest.mock('../services/transactionService', () => ({ generateServerSeqNum: jest.fn() }));
 jest.mock('../utils/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
@@ -23,6 +34,8 @@ const Inventory = require('../models/inventory');
 const Farmer = require('../models/farmer');
 const Cooperative = require('../models/cooperative');
 const Ledger = require('../models/ledger');
+const FeedRecoveryAllocation = require('../models/feedRecoveryAllocation');
+const SettlementBatch = require('../models/SettlementBatch');
 const smsService = require('../services/smsService');
 const transactionService = require('../services/transactionService');
 const { generateReceiptNum } = require('../utils/receiptNumberGenerator');
@@ -40,10 +53,10 @@ const chain = (value, { lean = false } = {}) => {
     session: jest.fn(() => obj),
     sort: jest.fn(() => obj),
     select: jest.fn(() => obj),
+    lean: jest.fn(() => promise),
     then: (resolve, reject) => promise.then(resolve, reject),
     catch: (reject) => promise.catch(reject),
   };
-  if (lean) obj.lean = jest.fn(() => promise);
   return obj;
 };
 
@@ -80,6 +93,10 @@ describe('Feed purchase idempotency and receipt snapshots', () => {
     Farmer.findOne.mockReturnValue(chain(farmer));
     Transaction.findOne.mockReturnValue(chain(null));
     Transaction.updateMany.mockResolvedValue({});
+    FeedRecoveryAllocation.findOne.mockReturnValue(chain(null));
+    FeedRecoveryAllocation.create.mockImplementation(async ([doc]) => [{ _id: 'alloc-1', ...doc }]);
+    SettlementBatch.findOneAndUpdate.mockReturnValue(chain({ _id: 'batch-1', status: 'OPEN', allocationRevision: 1 }));
+    SettlementBatch.findOne.mockReturnValue(chain({ _id: 'batch-1', status: 'OPEN', allocationRevision: 1 }));
     generateReceiptNum.mockResolvedValue('FEED-RCPT-1');
     transactionService.generateServerSeqNum.mockResolvedValue('SEQ-1');
     Inventory.findOneAndUpdate.mockResolvedValue({ _id: PRODUCT_A, stock: 8 });
@@ -90,6 +107,7 @@ describe('Feed purchase idempotency and receipt snapshots', () => {
         ...doc,
       }))
     );
+    updateFarmerBalance.mockResolvedValue({ _id: FARMER_ID });
   });
 
   afterEach(() => {
@@ -193,6 +211,30 @@ describe('Feed purchase idempotency and receipt snapshots', () => {
         lineTotal: 500,
       },
     ]);
+
+    expect(Ledger.create).toHaveBeenCalledTimes(1);
+    const ledgerDocs = Ledger.create.mock.calls[0][0];
+    expect(ledgerDocs).toHaveLength(2);
+    expect(ledgerDocs[0]).toMatchObject({
+      type: 'FEED_DEBIT',
+      amount: -2400,
+      runningBalance: 7600,
+      postingSeq: 1,
+    });
+    expect(ledgerDocs[1]).toMatchObject({
+      type: 'FEED_DEBIT',
+      amount: -500,
+      runningBalance: 7100,
+      postingSeq: 2,
+    });
+    expect(updateFarmerBalance).toHaveBeenCalledWith(
+      FARMER_ID,
+      7100,
+      'ledger-1',
+      {},
+      { cooperativeId: COOP_ID, currentBalance: 10000, lastLedgerId: null },
+      { lastPostingSeq: 2 },
+    );
 
     expect(result.reprint).toBe(false);
     expect(result.transactionReference).toBe(result.purchaseId);
@@ -326,10 +368,7 @@ describe('Feed purchase idempotency and receipt snapshots', () => {
       {}
     );
 
-    expect(Ledger.create).toHaveBeenCalledWith(
-      [expect.objectContaining({ type: 'FEED_CASH_SALE', amount: 2400, runningBalance: 10000 })],
-      expect.any(Object)
-    );
+    expect(Ledger.create).not.toHaveBeenCalled();
     expect(updateFarmerBalance).not.toHaveBeenCalled();
     expect(Transaction.updateMany.mock.calls[0][1].$set.receiptSnapshot).toMatchObject({
       paymentMethod: 'cash',
