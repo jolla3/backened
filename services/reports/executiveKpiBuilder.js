@@ -72,6 +72,10 @@ const buildExecutiveKpis = (operational, financial, settlement) => {
 
   // ── Liability reductions (renamed) ──
   const liabilityReductions = feedDebits + loans + penalties + interest;
+  const movementLabels = {
+    FEED_DEBIT: 'Legacy wallet feed debits posted to Ledger; new deferred-debt feed purchases do not create FEED_DEBIT rows',
+    FEED_CASH_SALE: 'Legacy cash feed ledger rows; current feed revenue comes from completed feed Transactions',
+  };
 
   return {
     milkOperations: {
@@ -86,7 +90,7 @@ const buildExecutiveKpis = (operational, financial, settlement) => {
       feedRevenue: totalFeedRevenue,
       cashFeedSales,
       balanceFeedSales,
-      basis: 'Completed Transaction feed sales in calendar month; legacy FEED_CASH_SALE ledger rows excluded'
+      basis: 'Completed Transaction feed sales in calendar month; deferred balance feed debt is recovered in settlement and is not a wallet Ledger row; legacy FEED_CASH_SALE ledger rows excluded'
     },
     cooperativeLiability: {
       // Cooperative payable liability from locked settlements (not live wallet)
@@ -117,6 +121,7 @@ const buildExecutiveKpis = (operational, financial, settlement) => {
         settlementCompletionRate: 'confirmed cash paid / locked settlement amount S'
       }
     },
+    movementBreakdownLabels: movementLabels,
     movementBreakdown: {
       MILK_CREDIT: movementBreakdown?.MILK_CREDIT || { amount: 0, count: 0 },
       FEED_DEBIT: movementBreakdown?.FEED_DEBIT || { amount: 0, count: 0 },

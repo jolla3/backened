@@ -7,6 +7,7 @@ const Ledger = require('../models/ledger');
 const AuditLog = require('../models/auditLog');
 const { postWalletMovements, runWalletTransaction, getWalletBalance, createWalletConflictError } = require('../utils/walletLedger');
 const { createReversalCreditAllocation } = require('./feedAccountingService');
+const { isDeferredFeedDebt } = require('./feedDebtService');
 const { round2, getNairobiYearMonth } = require('./settlementMath');
 const { getKenyaDateString } = require('../utils/dateUtils');
 const logger = require('../utils/logger');
@@ -151,6 +152,13 @@ const createFeedReturnInSession = async (data, session) => {
   }
   if (!originalTransaction.farmer_id) {
     throw makeError('Original feed transaction has no farmer');
+  }
+  if (isDeferredFeedDebt(originalTransaction)) {
+    throw makeError(
+      'Deferred feed debt purchases did not debit the wallet and cannot use the legacy feed return wallet-credit workflow',
+      'FEED_RETURN_DEFERRED_DEBT_UNSUPPORTED',
+      409
+    );
   }
   if (originalLineId != null && String(originalLineId) !== String(originalTransaction._id)) {
     throw makeError('originalLineId must match the immutable original sale line transaction id');
@@ -549,7 +557,14 @@ const listReturnableFeedSales = async (cooperativeId, query = {}) => {
       remainingValue,
       returnCount: agg?.returnCount || 0,
       recoveryAllocations: allocationsByTx.get(String(s._id)) || [],
-      returnable: remainingQuantity > 0.0001 && remainingValue > 0.0001,
+      feedAccountingModel: s.feedAccountingModel || null,
+      returnable:
+        remainingQuantity > 0.0001 &&
+        remainingValue > 0.0001 &&
+        !isDeferredFeedDebt(s),
+      returnUnsupportedReason: isDeferredFeedDebt(s)
+        ? 'FEED_RETURN_DEFERRED_DEBT_UNSUPPORTED'
+        : null,
     };
   });
 };

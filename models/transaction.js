@@ -64,6 +64,16 @@ const transactionSchema = new mongoose.Schema({
     default: 'balance',
     index: true,
   },
+  // Distinguishes the deferred feed-debt model from legacy balance feed sales
+  // that posted an immediate FEED_DEBIT wallet row. Historical rows have no
+  // value and remain readable as legacy wallet-debit sales.
+  feedAccountingModel: {
+    type: String,
+    enum: ['DEFERRED_DEBT'],
+    index: true,
+  },
+  // Whether this transaction immediately changed the wallet balance. Deferred
+  // feed debt and cash sales both leave the wallet unchanged (false).
   balanceAdjusted: { type: Boolean, default: false },
   // Concurrency revision for immutable sale-line return processing. It is
   // touched under a guarded update; original financial values never change.

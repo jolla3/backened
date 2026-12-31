@@ -214,6 +214,10 @@ const createOriginalAllocationForTransaction = async ({
     month: target.month,
     amount,
     delta: amount,
+    feedAccountingModel:
+      transaction.feedAccountingModel === 'DEFERRED_DEBT'
+        ? 'DEFERRED_DEBT'
+        : 'LEGACY_WALLET_DEBIT',
     status: 'PLANNED',
     reason: reason || (kind === 'LATE_RECOVERY'
       ? 'Late feed recovery assigned to earliest open settlement'
@@ -373,7 +377,27 @@ const claimPlannedAllocations = async ({
     .sort({ _id: 1 })
     .session(session);
 
+  // Backfill accounting-model resolution for allocations created before the
+  // marker field existed: inspect their immutable originating Transaction.
+  const missingModelTxIds = [...new Set(
+    planned
+      .filter((a) => !a.feedAccountingModel && a.transactionId && a.kind !== 'REVERSAL_CREDIT')
+      .map((a) => String(a.transactionId))
+  )];
+  let txModelsById = new Map();
+  if (missingModelTxIds.length > 0 && Transaction && typeof Transaction.find === 'function') {
+    const txs = await Transaction.find({
+      _id: { $in: missingModelTxIds },
+      cooperativeId,
+    })
+      .select('_id feedAccountingModel')
+      .session(session)
+      .lean();
+    txModelsById = new Map(txs.map((tx) => [String(tx._id), tx.feedAccountingModel || null]));
+  }
+
   let netRecovery = 0;
+  let deferredFeedRecovery = 0;
   const ids = [];
   for (const allocation of planned) {
     const claimed = await FeedRecoveryAllocation.findOneAndUpdate(
@@ -398,10 +422,27 @@ const claimPlannedAllocations = async ({
     if (!claimed) {
       throw retryableConflict('Feed recovery allocation changed concurrently during settlement lock; retry.');
     }
-    netRecovery = round2(netRecovery + Number(claimed.delta || 0));
+    const delta = Number(claimed.delta || 0);
+    netRecovery = round2(netRecovery + delta);
+    const model =
+      claimed.feedAccountingModel ||
+      txModelsById.get(String(claimed.transactionId)) ||
+      null;
+    if (
+      model === 'DEFERRED_DEBT' &&
+      claimed.kind !== 'REVERSAL_CREDIT' &&
+      delta > 0
+    ) {
+      deferredFeedRecovery = round2(deferredFeedRecovery + delta);
+    }
     ids.push(claimed._id);
   }
-  return { allocations: planned, ids, feedRecovery: netRecovery };
+  return {
+    allocations: planned,
+    ids,
+    feedRecovery: netRecovery,
+    deferredFeedRecovery,
+  };
 };
 
 /** Map farmerId -> net signed delta of PLANNED allocations for generation draft. */
@@ -424,9 +465,19 @@ const loadPlannedAllocationsByFarmer = async ({
   const byFarmer = new Map();
   for (const row of rows) {
     const id = String(row.farmerId);
-    if (!byFarmer.has(id)) byFarmer.set(id, { totalDelta: 0, allocations: [] });
+    if (!byFarmer.has(id)) {
+      byFarmer.set(id, { totalDelta: 0, deferredRecovery: 0, allocations: [] });
+    }
     const entry = byFarmer.get(id);
-    entry.totalDelta = round2(entry.totalDelta + Number(row.delta || 0));
+    const delta = Number(row.delta || 0);
+    entry.totalDelta = round2(entry.totalDelta + delta);
+    if (
+      row.feedAccountingModel === 'DEFERRED_DEBT' &&
+      row.kind !== 'REVERSAL_CREDIT' &&
+      delta > 0
+    ) {
+      entry.deferredRecovery = round2(entry.deferredRecovery + delta);
+    }
     entry.allocations.push(row);
   }
   return byFarmer;

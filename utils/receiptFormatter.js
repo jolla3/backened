@@ -509,6 +509,19 @@ const formatMilkBatchReceipt = ({
 
 // ─── Feed purchase receipt ──────────────────────────────────
 
+const FEED_MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+const formatFeedRecoveryPeriodLabel = (year, month, providedLabel) => {
+  if (providedLabel) return String(providedLabel);
+  const y = Number(year);
+  const m = Number(month);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || m < 1 || m > 12) return '';
+  return `${FEED_MONTH_NAMES[m - 1]} ${y}`;
+};
+
 const formatFeedReceipt = ({
   cooperativeName,
   receiptNumber,
@@ -522,25 +535,50 @@ const formatFeedReceipt = ({
   issuedAt,
   transactionReference,
   isReprint = false,
+  feedAccountingModel = null,
+  recoveryYear = null,
+  recoveryMonth = null,
+  recoveryPeriodLabel = null,
+  outstandingFeedDebt = null,
 }) => {
   const shortName = getCooperativeShortName(cooperativeName);
   const farmerLine = buildFarmerLine(farmerName, farmerCode);
+  const isDeferredDebt = feedAccountingModel === 'DEFERRED_DEBT';
+  const debtAmount = Number(
+    outstandingFeedDebt != null ? outstandingFeedDebt : total
+  ) || 0;
+  const recoveryLabel = isDeferredDebt
+    ? formatFeedRecoveryPeriodLabel(recoveryYear, recoveryMonth, recoveryPeriodLabel)
+    : '';
 
-  // Keep the SMS representation unchanged for existing Celcom notifications.
+  // Keep the SMS representation unchanged for existing Celcom notifications
+  // and historical legacy balance-funded receipts. New deferred-debt sales
+  // explicitly state that the wallet is unchanged and when debt is recovered.
   const itemLines = (items || []).map((item) => {
     const name = compactProductName(item.productName || item.name);
     const qtyLabel = formatQuantity(item.quantity, item.unit);
     return `${name} ${qtyLabel} @ ${formatSmsCurrency(item.unitPrice)}`.trim();
   });
 
-  const sms = [
-    shortName,
-    farmerLine,
-    receiptNumber || '',
-    ...itemLines,
-    `Total ${formatSmsCurrency(total)}`,
-    `Wallet ${formatSmsCurrency(walletBalance)}`,
-  ]
+  const sms = (isDeferredDebt
+    ? [
+        shortName,
+        farmerLine,
+        receiptNumber || '',
+        ...itemLines,
+        `Total ${formatSmsCurrency(total)}`,
+        `Wallet unchanged ${formatSmsCurrency(walletBalance)}`,
+        `Feed debt ${formatSmsCurrency(debtAmount)}`,
+        recoveryLabel ? `Recover in ${recoveryLabel} settlement` : 'Recovery settlement pending',
+      ]
+    : [
+        shortName,
+        farmerLine,
+        receiptNumber || '',
+        ...itemLines,
+        `Total ${formatSmsCurrency(total)}`,
+        `Wallet ${formatSmsCurrency(walletBalance)}`,
+      ])
     .filter(Boolean)
     .join('\n');
 
@@ -562,8 +600,18 @@ const formatFeedReceipt = ({
     ...printableItemLines,
     SEPARATOR,
     'TOTAL KES ' + formatThermalAmount(total),
-    'PAID: ' + (paymentMethod === 'cash' ? 'CASH' : 'BALANCE'),
-    ...(paymentMethod === 'cash' ? [] : ['WALLET KES ' + formatThermalAmount(walletBalance)]),
+    ...(isDeferredDebt
+      ? [
+          'WALLET UNCHANGED KES ' + formatThermalAmount(walletBalance),
+          'FEED DEBT KES ' + formatThermalAmount(debtAmount),
+          ...(recoveryLabel
+            ? wrapThermalText('RECOVERY: ' + recoveryLabel + ' settlement')
+            : wrapThermalText('RECOVERY: settlement pending')),
+        ]
+      : [
+          'PAID: ' + (paymentMethod === 'cash' ? 'CASH' : 'BALANCE'),
+          ...(paymentMethod === 'cash' ? [] : ['WALLET KES ' + formatThermalAmount(walletBalance)]),
+        ]),
     ...wrapThermalText('COLLECTED: ' + (String(collectedBy || '').trim() || 'Not captured')),
     'Thank you.',
   ].join('\n');
@@ -604,6 +652,18 @@ const formatFeedReceipt = ({
     paymentMethod: paymentMethod === 'cash' ? 'cash' : 'balance',
     walletBalance: paymentMethod === 'cash' ? null : Number(walletBalance || 0),
     collectedBy: String(collectedBy || '').trim(),
+    feedAccountingModel: isDeferredDebt
+      ? 'DEFERRED_DEBT'
+      : (paymentMethod === 'cash' ? 'CASH_SALE' : 'LEGACY_WALLET_DEBIT'),
+    walletUnchanged: isDeferredDebt || paymentMethod === 'cash',
+    outstandingFeedDebt: isDeferredDebt ? debtAmount : 0,
+    recoveryPeriod: isDeferredDebt && recoveryLabel
+      ? {
+          year: Number.isInteger(Number(recoveryYear)) ? Number(recoveryYear) : null,
+          month: Number.isInteger(Number(recoveryMonth)) ? Number(recoveryMonth) : null,
+          label: recoveryLabel,
+        }
+      : null,
   };
 
   return {

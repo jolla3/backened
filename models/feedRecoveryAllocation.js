@@ -52,6 +52,14 @@ const feedRecoveryAllocationSchema = new mongoose.Schema(
     idempotencyKey: { type: String, trim: true },
     originalFeedPeriodKey: { type: String, trim: true, index: true },
     originalFeedPeriod: { type: mongoose.Schema.Types.Mixed },
+    // Accounting model of the originating sale. DEFERRED_DEBT charges were
+    // never debited from the wallet at purchase, so settlement lock includes
+    // their applied recovery in the single SETTLEMENT wallet transfer.
+    feedAccountingModel: {
+      type: String,
+      enum: ['DEFERRED_DEBT', 'LEGACY_WALLET_DEBIT', 'CASH_SALE'],
+      index: true,
+    },
     intendedYear: { type: Number },
     intendedMonth: { type: Number, min: 1, max: 12 },
 

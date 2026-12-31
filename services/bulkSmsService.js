@@ -18,6 +18,7 @@ const Farmer = require('../models/farmer');
 const Cooperative = require('../models/cooperative');
 const OutboundSms = require('../models/OutboundSms');
 const Ledger = require('../models/ledger');
+const FeedRecoveryAllocation = require('../models/feedRecoveryAllocation');
 const smsService = require('./smsService');
 const { normalizePhone } = require('../utils/phoneUtils');
 const { formatMilkReceipt } = require('../utils/receiptFormatterExtended');
@@ -337,7 +338,34 @@ const sendMonthlySummaryBatch = async (cooperativeId, year, month, options = {})
           },
         ]);
 
-        const deductionData = deductionStats[0] || { totalDeductions: 0 };
+        // Deferred feed debt recovered in this settlement month is not a
+        // wallet Ledger row; include the allocation subledger delta exactly
+        // once alongside legacy ledger deductions.
+        const feedRecoveryStats = await FeedRecoveryAllocation.aggregate([
+          {
+            $match: {
+              cooperativeId,
+              farmerId: farmer._id,
+              year: Number(year),
+              month: Number(month),
+              status: 'APPLIED',
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              total: { $sum: '$delta' },
+            },
+          },
+        ]);
+        const feedRecoveryTotal = Number(feedRecoveryStats[0]?.total || 0);
+        const ledgerDeductionTotal = Number(deductionStats[0]?.totalDeductions || 0);
+        const totalDeductions = ledgerDeductionTotal + feedRecoveryTotal;
+        const deductionData = {
+          totalDeductions,
+          ledgerDeductions: ledgerDeductionTotal,
+          feedRecovery: feedRecoveryTotal,
+        };
 
         const netPayout = milkData.totalPayout - deductionData.totalDeductions;
 
@@ -379,6 +407,8 @@ const sendMonthlySummaryBatch = async (cooperativeId, year, month, options = {})
             totalLitres: milkData.totalLitres,
             totalPayout: milkData.totalPayout,
             totalDeductions: deductionData.totalDeductions,
+            ledgerDeductions: deductionData.ledgerDeductions,
+            feedRecovery: deductionData.feedRecovery,
           },
         });
 

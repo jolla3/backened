@@ -488,7 +488,10 @@ const syncOfflineTransactions = async (req, res) => {
     });
     const deviceService = require('../services/deviceService');
     await deviceService.markSynced(req.device);
-    res.json({ success: true, synced: result.synced, failed: result.failed });
+    res.json({
+      ...result,
+      success: result.success !== false,
+    });
   } catch (error) {
     logger.error('Sync failed', { error: error.message });
     res.status(500).json({ error: error.message });

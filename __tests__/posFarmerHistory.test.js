@@ -6,6 +6,12 @@ jest.mock('../models/rateVersion', () => ({}));
 jest.mock('../models/counter', () => ({}));
 jest.mock('../models/zone', () => ({}));
 jest.mock('../models/cooperative', () => ({}));
+jest.mock('../models/feedRecoveryAllocation', () => ({
+  find: jest.fn(() => ({
+    sort: jest.fn().mockReturnThis(),
+    lean: jest.fn().mockResolvedValue([]),
+  })),
+}));
 jest.mock('../services/cumulativeMilkService', () => ({
   getCurrentMonthBoundaries: jest.fn(() => ({ startDate: '2026-12-01', endDate: '2026-12-31', year: 2026, month: 12 })),
   getCumulativeMilkForMonth: jest.fn().mockResolvedValue({ litres: 44.5 }),

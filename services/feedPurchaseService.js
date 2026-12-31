@@ -8,31 +8,23 @@ const smsService = require('./smsService');
 const transactionService = require('./transactionService');
 const logger = require('../utils/logger');
 const { WALLET_TYPES } = require('../models/ledgerTypes');
-const { postWalletMovements, getWalletBalance } = require('../utils/walletLedger');
+const { getWalletBalance } = require('../utils/walletLedger');
 const { formatFeedReceipt } = require('../utils/receiptFormatter');
 const { generateReceiptNum } = require('../utils/receiptNumberGenerator');
   const { getKenyaDateString, getKenyaHour } = require('../utils/dateUtils');
 const { getFeedPeriodForDate } = require('../utils/feedPeriodUtils');
 const FeedRecoveryAllocation = require('../models/feedRecoveryAllocation');
 const { createOriginalAllocationForTransaction } = require('./feedAccountingService');
+const {
+  FEED_ACCOUNTING_MODELS,
+  getFeedAccountingModel,
+  isDeferredFeedDebt,
+  serializeFeedAllocation,
+  summarizeFeedAllocations,
+  formatSettlementPeriodLabel,
+} = require('./feedDebtService');
 
-const serializeRecoveryAllocation = (allocation) => {
-  if (!allocation) return null;
-  const a = typeof allocation.toObject === 'function' ? allocation.toObject() : allocation;
-  return {
-    _id: a._id,
-    kind: a.kind,
-    originalFeedPeriodKey: a.originalFeedPeriodKey || null,
-    intendedYear: a.intendedYear ?? null,
-    intendedMonth: a.intendedMonth ?? null,
-    year: a.year,
-    month: a.month,
-    amount: a.amount,
-    delta: a.delta,
-    status: a.status,
-    createsWalletMovement: false,
-  };
-};
+const serializeRecoveryAllocation = serializeFeedAllocation;
 
 // ── Helper ──────────────────────────────────────────────
 const getFeedPurchaseFarmer = async (identifier, cooperativeId) => {
@@ -179,9 +171,36 @@ const purchaseFeed = async (data, session) => {
       ? Number(snapshot.total)
       : totalCost;
     const snapshotPaymentMethod = snapshot?.paymentMethod || existing.paymentMethod || 'balance';
+    const accountingModel = getFeedAccountingModel(existing);
+    const deferredDebt = accountingModel === FEED_ACCOUNTING_MODELS.DEFERRED_DEBT;
+    const legacyBalanceAdjusted =
+      !deferredDebt && existing.paymentMethod === 'balance';
     const transactionReference =
       snapshot?.transactionReference ||
       (existing.purchaseId ? existing.purchaseId.toString() : String(existing._id || existing.receipt_num));
+
+    const existingAllocations =
+      typeof FeedRecoveryAllocation.find === 'function'
+        ? await FeedRecoveryAllocation.find({
+            cooperativeId,
+            transactionId: { $in: related.map((t) => t._id) },
+          })
+            .sort({ createdAt: 1 })
+            .session(session)
+            .lean()
+        : [];
+    const allocationSummary = summarizeFeedAllocations(existingAllocations);
+    const snapshotRecoveryYear =
+      snapshot?.recoveryPeriod?.year ?? allocationSummary.recoveryPeriod?.year ?? null;
+    const snapshotRecoveryMonth =
+      snapshot?.recoveryPeriod?.month ?? allocationSummary.recoveryPeriod?.month ?? null;
+    const snapshotRecoveryLabel =
+      snapshot?.recoveryPeriod?.label ??
+      snapshot?.recoveryPeriodLabel ??
+      formatSettlementPeriodLabel(snapshotRecoveryYear, snapshotRecoveryMonth) ??
+      allocationSummary.recoveryPeriod?.label ??
+      null;
+
     const receipt = formatFeedReceipt({
       cooperativeName: snapshot?.cooperativeName || cooperativeDoc?.name,
       receiptNumber: snapshot?.receiptNumber || existing.receipt_num,
@@ -196,19 +215,13 @@ const purchaseFeed = async (data, session) => {
       issuedAt: snapshot?.issuedAt || existing.timestamp_server || existing.createdAt,
       transactionReference,
       isReprint: true,
+      feedAccountingModel: deferredDebt ? FEED_ACCOUNTING_MODELS.DEFERRED_DEBT : accountingModel,
+      recoveryYear: snapshotRecoveryYear,
+      recoveryMonth: snapshotRecoveryMonth,
+      recoveryPeriodLabel: snapshotRecoveryLabel,
+      outstandingFeedDebt:
+        snapshot?.outstandingFeedDebt != null ? snapshot.outstandingFeedDebt : totalCost,
     });
-
-    const existingAllocations =
-      related.some((t) => t.paymentMethod === 'balance') &&
-      typeof FeedRecoveryAllocation.find === 'function'
-        ? await FeedRecoveryAllocation.find({
-            cooperativeId,
-            transactionId: { $in: related.map((t) => t._id) },
-          })
-            .sort({ createdAt: 1 })
-            .session(session)
-            .lean()
-        : [];
     const feedPeriodSnapshot = existing.feedPeriod || null;
     return {
       success: true,
@@ -223,6 +236,7 @@ const purchaseFeed = async (data, session) => {
       collectedBy: collectedByName,
       totalCost,
       paymentMethod: existing.paymentMethod,
+      feedAccountingModel: accountingModel,
       feedPeriod: feedPeriodSnapshot,
       businessDate:
         feedPeriodSnapshot?.businessDate || existing.collectionDate || null,
@@ -230,14 +244,25 @@ const purchaseFeed = async (data, session) => {
         (existing.createdAt && new Date(existing.createdAt).toISOString()) ||
         (existing.timestamp_server && new Date(existing.timestamp_server).toISOString()) ||
         null,
-      recoveryAllocations: existingAllocations.map(serializeRecoveryAllocation).filter(Boolean),
+      recoveryAllocations: allocationSummary.allocations,
+      feedDebt: {
+        ...allocationSummary,
+        accountingModel,
+        outstandingAmount: deferredDebt ? allocationSummary.deferredOutstandingAmount : 0,
+      },
+      outstandingFeedDebt: deferredDebt
+        ? allocationSummary.deferredOutstandingAmount
+        : 0,
       balanceBefore,
       balanceAfter,
       paymentSummary: {
         method: existing.paymentMethod,
         amount: totalCost,
-        balanceAdjusted: existing.paymentMethod === 'balance',
+        balanceAdjusted: legacyBalanceAdjusted,
+        walletUnchanged: deferredDebt ? true : existing.paymentMethod === 'cash',
         newBalance: balanceAfter,
+        outstandingFeedDebt: deferredDebt ? allocationSummary.deferredOutstandingAmount : 0,
+        recoveryPeriod: allocationSummary.recoveryPeriod,
       },
       receipt,
     };
@@ -264,11 +289,6 @@ const purchaseFeed = async (data, session) => {
   const branchId = cooperative._id.toString();
   const purchaseId = new mongoose.Types.ObjectId();
   const purchaseTimestamp = new Date();
-
-  const ALLOW_NEGATIVE_BALANCE =
-    cooperative.allowNegativeBalances === true ||
-    cooperative.allowFarmerDebt === true ||
-    process.env.ALLOW_FARMER_DEBT === 'true';
 
   const collectionDate = getKenyaDateString(purchaseTimestamp);
   const nairobiHour = getKenyaHour(purchaseTimestamp);
@@ -360,7 +380,11 @@ const purchaseFeed = async (data, session) => {
       timestamp_server: purchaseTimestamp,
       timestamp_local: purchaseTimestamp,
       paymentMethod,
-      balanceAdjusted: paymentMethod === 'balance',
+      // Balance feed purchases now create separate traceable debt recovered
+      // only in settlement; wallet is never debited at purchase time.
+      feedAccountingModel:
+        paymentMethod === 'balance' ? FEED_ACCOUNTING_MODELS.DEFERRED_DEBT : undefined,
+      balanceAdjusted: false,
       createdBy: adminId,
       collectionDate,
       collectionShift,
@@ -397,72 +421,22 @@ const purchaseFeed = async (data, session) => {
   }
 
   // Refresh the wallet projection from the authoritative wallet journal.
-  // Cash sales are not wallet rows and create no Ledger entry.
+  // Neither cash sales nor deferred-debt feed purchases are wallet movements,
+  // so no FEED_DEBIT ledger row is ever created here. The wallet snapshot is
+  // recorded unchanged on the sale line for receipt integrity.
   const walletSnapshot = await getWalletBalance({
     cooperativeId: cooperative._id,
     farmerId: farmer._id,
     session,
   });
   const currentRunningBalance = walletSnapshot.balance;
-
-  let balanceBefore = currentRunningBalance;
-  let balanceAfter = currentRunningBalance;
-
-  if (paymentMethod === 'balance') {
-    // One wallet ledger line per transaction line so product-level financial
-    // reports attribute revenue to the correct product. All rows are appended
-    // in one guarded, ordered wallet posting.
-    const movements = transactions.map((tx) => ({
-      transactionId: tx._id,
-      type: 'FEED_DEBIT',
-      amount: -(tx.cost || 0),
-      description: `Feed purchase - ${purchaseReceiptNum}`,
-      reference: purchaseReceiptNum,
-      createdBy: adminId,
-      metadata: {
-        productId: tx.product_id ? tx.product_id.toString() : null,
-        quantity: tx.quantity,
-        paymentMethod: 'balance',
-        clientIdempotencyKey,
-        purchaseId: purchaseId.toString(),
-      },
-      timestamp: new Date(),
-    }));
-    const posted = await postWalletMovements({
-      cooperativeId: cooperative._id,
-      farmerId: farmer._id,
-      movements,
-      session,
-      allowNegativeBalance: ALLOW_NEGATIVE_BALANCE,
-      insufficientBalanceMessage: `Insufficient balance. Required: KES ${totalCost.toFixed(2)}`,
-    });
-
-    balanceBefore = posted.previousBalance;
-    balanceAfter = posted.newBalance;
-
-    logger.info('Ledger entries created for feed purchase (balance)', {
-      farmerId,
-      amount: -totalCost,
-      runningBalance: balanceAfter,
-      ledgerCount: posted.entries.length,
-    });
-  } else {
-    // Cash-funded feed sales are reported from Transaction facts, not Ledger.
-    balanceBefore = currentRunningBalance;
-    balanceAfter = currentRunningBalance;
-
-    logger.info('Cash feed sale recorded without wallet ledger movement', {
-      farmerId,
-      totalCost,
-      receiptNum: purchaseReceiptNum,
-      ledgerCount: 0,
-    });
-  }
+  const balanceBefore = currentRunningBalance;
+  const balanceAfter = currentRunningBalance;
 
   // Feed recovery allocation subledger (balance-funded lines only). This runs
-  // in the same transaction as the wallet debit and stock decrement; cash
-  // sales create no allocation. Late/offline acceptance is handled by the
-  // sync path using the same frozen feedPeriod snapshot.
+  // in the same transaction as the stock decrement; cash sales create no
+  // allocation. Late/offline acceptance is handled by the sync path using the
+  // same frozen feedPeriod snapshot.
   const recoveryAllocations = [];
   if (paymentMethod === 'balance') {
     for (const tx of transactions) {
@@ -476,6 +450,9 @@ const purchaseFeed = async (data, session) => {
       if (allocation) recoveryAllocations.push(allocation);
     }
   }
+  const allocationSummary = summarizeFeedAllocations(recoveryAllocations);
+  const recoveryPeriod = allocationSummary.recoveryPeriod;
+  const deferredDebt = paymentMethod === 'balance';
 
   // Receipt (compact SMS via formatFeedReceipt). Persist the exact receipt
   // inputs on the transaction lines so reprints/duplicate replays are stable
@@ -493,6 +470,11 @@ const purchaseFeed = async (data, session) => {
     issuedAt: purchaseTimestamp,
     transactionReference: purchaseId.toString(),
     isReprint: false,
+    feedAccountingModel: deferredDebt ? FEED_ACCOUNTING_MODELS.DEFERRED_DEBT : undefined,
+    recoveryYear: recoveryPeriod?.year ?? null,
+    recoveryMonth: recoveryPeriod?.month ?? null,
+    recoveryPeriodLabel: recoveryPeriod?.label ?? null,
+    outstandingFeedDebt: totalCost,
   });
 
   const receiptSnapshot = {
@@ -507,6 +489,18 @@ const purchaseFeed = async (data, session) => {
     collectedBy: collectorName,
     issuedAt: purchaseTimestamp.toISOString(),
     transactionReference: purchaseId.toString(),
+    feedAccountingModel: deferredDebt
+      ? FEED_ACCOUNTING_MODELS.DEFERRED_DEBT
+      : FEED_ACCOUNTING_MODELS.CASH_SALE,
+    walletUnchanged: true,
+    outstandingFeedDebt: deferredDebt ? totalCost : 0,
+    recoveryPeriod: deferredDebt && recoveryPeriod
+      ? {
+          year: recoveryPeriod.year,
+          month: recoveryPeriod.month,
+          label: recoveryPeriod.label,
+        }
+      : null,
   };
 
   // Persist historical balance and receipt snapshots on all line items
@@ -523,6 +517,45 @@ const purchaseFeed = async (data, session) => {
     { session }
   );
 
+  // Durable SMS intent on the first line item, using the same deterministic
+  // OutboundSms idempotency key as queuePurchaseSms(). Retries/replays can
+  // recover a pending intent without queueing a second farmer message.
+  const firstTransaction = transactions[0];
+  const feedSmsIntent = farmer.phone
+    ? {
+        status: 'pending',
+        idempotency_key: `feed_purchase:${firstTransaction._id}`,
+        recipient: farmer.phone,
+        farmer_id: String(farmer._id),
+        farmer_name: farmer.name || '',
+        receipt_number: purchaseReceiptNum,
+        transaction_id: String(firstTransaction._id),
+        message: receipt.sms,
+        metadata: {
+          transactionId: String(firstTransaction._id),
+          transactionIds: transactions.map((t) => String(t._id)),
+          receiptNumber: purchaseReceiptNum,
+          purchaseId: purchaseId.toString(),
+          totalCost,
+          paymentMethod,
+          feedAccountingModel: receiptSnapshot.feedAccountingModel,
+          recoveryPeriod: receiptSnapshot.recoveryPeriod,
+          clientIdempotencyKey,
+        },
+      }
+    : {
+        status: 'not_requested',
+        idempotency_key: null,
+        receipt_number: purchaseReceiptNum,
+        transaction_id: String(firstTransaction._id),
+      };
+  await Transaction.updateMany(
+    { _id: firstTransaction._id },
+    { $set: { sms_receipt_intent: feedSmsIntent } },
+    { session }
+  );
+  firstTransaction.sms_receipt_intent = feedSmsIntent;
+
   // SMS is intentionally NOT sent here: the caller commits the Mongo session
   // afterwards and calls queuePurchaseSms() only once the commit succeeded.
   const smsContext = farmer.phone
@@ -536,6 +569,8 @@ const purchaseFeed = async (data, session) => {
         receiptNumber: purchaseReceiptNum,
         totalCost,
         paymentMethod,
+        feedAccountingModel: receiptSnapshot.feedAccountingModel,
+        recoveryPeriod: receiptSnapshot.recoveryPeriod,
         clientIdempotencyKey,
       }
     : null;
@@ -548,6 +583,7 @@ const purchaseFeed = async (data, session) => {
     paymentMethod,
     balanceBefore,
     balanceAfter,
+    walletUnchanged: true,
     receiptNum: purchaseReceiptNum,
     purchaseId: purchaseId.toString(),
     clientIdempotencyKey,
@@ -559,9 +595,16 @@ const purchaseFeed = async (data, session) => {
     reprint: false,
     transactionReference: purchaseId.toString(),
     feedPeriod,
+    feedAccountingModel: receiptSnapshot.feedAccountingModel,
     businessDate: feedPeriod.businessDate,
     postedAt: purchaseTimestamp.toISOString(),
-    recoveryAllocations: recoveryAllocations.map(serializeRecoveryAllocation).filter(Boolean),
+    recoveryAllocations: allocationSummary.allocations,
+    feedDebt: {
+      ...allocationSummary,
+      accountingModel: receiptSnapshot.feedAccountingModel,
+      outstandingAmount: deferredDebt ? allocationSummary.deferredOutstandingAmount : 0,
+    },
+    outstandingFeedDebt: deferredDebt ? allocationSummary.deferredOutstandingAmount : 0,
     farmerName: farmer.name,
     transactions,
     purchaseId: purchaseId.toString(),
@@ -571,11 +614,15 @@ const purchaseFeed = async (data, session) => {
     paymentMethod,
     balanceBefore,
     balanceAfter,
+    walletUnchanged: true,
     paymentSummary: {
       method: paymentMethod,
       amount: totalCost,
-      balanceAdjusted: paymentMethod === 'balance',
+      balanceAdjusted: false,
+      walletUnchanged: true,
       newBalance: balanceAfter,
+      outstandingFeedDebt: deferredDebt ? allocationSummary.deferredOutstandingAmount : 0,
+      recoveryPeriod,
     },
     receipt,
     smsContext,
@@ -605,11 +652,28 @@ const queuePurchaseSms = async (result) => {
         receiptNumber: context.receiptNumber,
         totalCost: context.totalCost,
         paymentMethod: context.paymentMethod,
+        feedAccountingModel: context.feedAccountingModel,
+        recoveryPeriod: context.recoveryPeriod,
         clientIdempotencyKey: context.clientIdempotencyKey,
       },
     });
 
+    const firstTransactionId = context.transactionIds?.[0];
     if (smsResult.queued) {
+      if (firstTransactionId) {
+        const jobId = smsResult.jobId ? String(smsResult.jobId) : null;
+        await Transaction.updateMany(
+          { _id: firstTransactionId, 'sms_receipt_intent.status': 'pending' },
+          {
+            $set: {
+              'sms_receipt_intent.status': 'queued',
+              'sms_receipt_intent.job_id': jobId,
+              'sms_receipt_intent.queued_at': new Date().toISOString(),
+              'sms_receipt_intent.last_error': null,
+            },
+          }
+        );
+      }
       logger.info('Feed SMS queued', {
         jobId: smsResult.jobId,
         phone: context.to,
@@ -618,6 +682,29 @@ const queuePurchaseSms = async (result) => {
     }
     return smsResult;
   } catch (smsError) {
+    if (context.transactionIds?.[0]) {
+      try {
+        if (smsError.code === 'SMS_DISABLED') {
+          await Transaction.updateMany(
+            { _id: context.transactionIds[0], 'sms_receipt_intent.status': 'pending' },
+            { $set: { 'sms_receipt_intent.status': 'disabled' } }
+          );
+        } else {
+          await Transaction.updateMany(
+            { _id: context.transactionIds[0], 'sms_receipt_intent.status': 'pending' },
+            {
+              $set: {
+                'sms_receipt_intent.last_error': smsError.message || 'SMS queue failed',
+                'sms_receipt_intent.last_attempt_at': new Date().toISOString(),
+              },
+            }
+          );
+        }
+      } catch {
+        // Intent status persistence is best-effort; the deterministic
+        // OutboundSms key still suppresses duplicate sends.
+      }
+    }
     logger.error('Feed SMS failed after commit', {
       phone: context.to,
       error: smsError.message,

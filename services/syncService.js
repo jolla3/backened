@@ -14,8 +14,13 @@ const {
 const logger = require('../utils/logger');
 const { getFeedPeriodForDate } = require('../utils/feedPeriodUtils');
 const { createOriginalAllocationForTransaction } = require('./feedAccountingService');
+const {
+  FEED_ACCOUNTING_MODELS,
+  formatSettlementPeriodLabel,
+} = require('./feedDebtService');
 const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
 const { buildMilkReceiptSnapshot, deriveCanonicalMilkData } = require('./milkReceiptContract');
+const { formatFeedReceipt } = require('../utils/receiptFormatter');
 
 const ALLOWED_TYPES = ['milk', 'feed'];
 
@@ -324,15 +329,9 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
     }
 
     const paymentMethod = delta.paymentMethod === 'cash' ? 'cash' : 'balance';
-    const balanceAdjusted = type === 'feed' && paymentMethod === 'balance' && !!farmerDoc;
-
-    if (type === 'feed' && paymentMethod === 'balance' && farmerDoc && !toBool(cooperative.allowNegativeBalances)) {
-      const currentBalance = Number(farmerDoc.currentBalance || 0);
-      if (parseFloat((currentBalance - amount).toFixed(2)) < 0) {
-        conflicts.push({ idempotency_key: idempotencyKey, reason: 'insufficient_balance' });
-        continue;
-      }
-    }
+    // Feed balance sales create deferred debt recovered in settlement; they
+    // never immediately adjust the wallet and do not require wallet balance.
+    const balanceAdjusted = false;
 
     // ── 8. Create the business record ─────────────────────
     let offlineFeedClosingDay = null;
@@ -429,6 +428,10 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
       product_id: type === 'feed' ? productDoc._id : null,
       category: type === 'feed' ? (delta.category || productDoc.category) : undefined,
       paymentMethod,
+      feedAccountingModel:
+        type === 'feed' && paymentMethod === 'balance'
+          ? FEED_ACCOUNTING_MODELS.DEFERRED_DEBT
+          : undefined,
       balanceAdjusted,
       rate_version_id: rateInfo.rate_version_id,
       cooperativeId: cooperative._id,
@@ -460,9 +463,10 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
     let walletBalanceAfter = farmerDoc ? Number(farmerDoc.currentBalance || 0) : 0;
 
     // ── 9. Farmer ledger movement ─────────────────────────
-    if (type === 'feed' && paymentMethod === 'cash' && farmerDoc) {
-      // Cash feed sale is not a wallet movement and writes no Ledger row.
-      // Keep the Transaction balance snapshot aligned with the wallet journal.
+    // Feed sales (cash or deferred-debt balance) never write a wallet Ledger
+    // row. Keep the transaction balance snapshot aligned with the wallet
+    // journal at the authoritative current position.
+    if (type === 'feed' && farmerDoc) {
       const walletSnapshot = await getWalletBalance({
         cooperativeId: cooperative._id,
         farmerId: farmerDoc._id,
@@ -474,9 +478,11 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
         { $set: { wallet_balance_before: walletBalanceAfter, wallet_balance_after: walletBalanceAfter } },
         { session }
       );
+      tx.wallet_balance_before = walletBalanceAfter;
+      tx.wallet_balance_after = walletBalanceAfter;
     }
 
-    if (farmerDoc && (type === 'milk' || (type === 'feed' && paymentMethod === 'balance'))) {
+    if (farmerDoc && type === 'milk') {
       const signedAmount = type === 'milk' ? amount : -amount;
       const posted = await postWalletMovements({
         cooperativeId: cooperative._id,
@@ -628,8 +634,9 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
     }
 
     if (type === 'feed') {
+      let allocation = null;
       if (paymentMethod === 'balance' && farmerDoc) {
-        await createOriginalAllocationForTransaction({
+        allocation = await createOriginalAllocationForTransaction({
           transaction: {
             ...tx.toObject?.() ?? tx,
             cooperativeId: cooperative._id,
@@ -649,6 +656,17 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
           session,
         });
       }
+      const recoveryPeriod = allocation
+        ? {
+            year: allocation.year,
+            month: allocation.month,
+            label: formatSettlementPeriodLabel(allocation.year, allocation.month),
+          }
+        : null;
+      const accountingModel =
+        paymentMethod === 'balance'
+          ? FEED_ACCOUNTING_MODELS.DEFERRED_DEBT
+          : FEED_ACCOUNTING_MODELS.CASH_SALE;
       const receiptSnapshot = {
         cooperativeName: cooperative.name,
         receiptNumber: tx.receipt_num,
@@ -668,12 +686,72 @@ const reconcileDeltas = async (batch, cooperativeId, session, context = {}) => {
         collectedBy: transactionData.collectedBy || '',
         issuedAt: purchaseTimestamp.toISOString(),
         transactionReference: String(tx._id),
+        feedAccountingModel: accountingModel,
+        walletUnchanged: true,
+        outstandingFeedDebt: paymentMethod === 'balance' ? amount : 0,
+        recoveryPeriod,
       };
+      const feedSmsReceipt = farmerDoc?.phone
+        ? formatFeedReceipt({
+            cooperativeName: receiptSnapshot.cooperativeName,
+            receiptNumber: receiptSnapshot.receiptNumber,
+            farmerName: receiptSnapshot.farmerName,
+            farmerCode: receiptSnapshot.farmerCode,
+            items: receiptSnapshot.items,
+            total: receiptSnapshot.total,
+            walletBalance: receiptSnapshot.walletBalance,
+            paymentMethod: receiptSnapshot.paymentMethod,
+            collectedBy: receiptSnapshot.collectedBy,
+            issuedAt: receiptSnapshot.issuedAt,
+            transactionReference: receiptSnapshot.transactionReference,
+            feedAccountingModel: receiptSnapshot.feedAccountingModel,
+            recoveryYear: recoveryPeriod?.year ?? null,
+            recoveryMonth: recoveryPeriod?.month ?? null,
+            recoveryPeriodLabel: recoveryPeriod?.label ?? null,
+            outstandingFeedDebt: receiptSnapshot.outstandingFeedDebt,
+          })
+        : null;
+      const feedSmsIntent = farmerDoc?.phone
+        ? {
+            status: 'pending',
+            idempotency_key: `feed_purchase:${tx._id}`,
+            recipient: farmerDoc.phone,
+            farmer_id: String(farmerDoc._id),
+            farmer_name: farmerDoc.name || '',
+            receipt_number: tx.receipt_num,
+            transaction_id: String(tx._id),
+            message: feedSmsReceipt.sms,
+            metadata: {
+              transactionId: String(tx._id),
+              receiptNumber: tx.receipt_num,
+              purchaseId: tx.purchaseId ? String(tx.purchaseId) : null,
+              totalCost: amount,
+              feedAccountingModel: accountingModel,
+              recoveryPeriod,
+            },
+          }
+        : {
+            status: 'not_requested',
+            idempotency_key: null,
+            receipt_number: tx.receipt_num,
+            transaction_id: String(tx._id),
+          };
       await Transaction.updateOne(
         { _id: tx._id },
-        { $set: { receiptSnapshot } },
+        { $set: { receiptSnapshot, sms_receipt_intent: feedSmsIntent } },
         { session }
       );
+      tx.receiptSnapshot = receiptSnapshot;
+      tx.sms_receipt_intent = feedSmsIntent;
+      if (allocation) {
+        tx.feedDebt = {
+          allocatedAmount: amount,
+          outstandingAmount: amount,
+          recoveredAmount: 0,
+          reversedAmount: 0,
+          recoveryPeriod,
+        };
+      }
     }
 
     const resultData =

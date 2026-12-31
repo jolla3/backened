@@ -255,7 +255,7 @@ describe('Batch 4 feed, budgets and inventory', () => {
     expect(Inventory.findOneAndUpdate.mock.calls[0][1].$inc.stock).toBe(-2);
   });
 
-  it('creates one balance ledger line per purchased product', async () => {
+  it('creates one deferred-debt allocation per balance-funded product without wallet debit', async () => {
     Inventory.findOne
       .mockReturnValueOnce(chain(product('64b000000000000000000011', 1200, 10)))
       .mockReturnValueOnce(chain(product('64b000000000000000000012', 500, 10)));
@@ -283,27 +283,35 @@ describe('Batch 4 feed, budgets and inventory', () => {
     expect(transactionLines).toHaveLength(2);
     expect(transactionLines.every((line) => line.collectedBy === 'Jane Doe')).toBe(true);
     expect(transactionLines[0]).toMatchObject({ productName: 'Product 64b000000000000000000011', unit: 'bag' });
+    expect(transactionLines.every((line) => line.feedAccountingModel === 'DEFERRED_DEBT')).toBe(true);
+    expect(transactionLines.every((line) => line.balanceAdjusted === false)).toBe(true);
     expect(formatFeedReceipt).toHaveBeenCalledWith(expect.objectContaining({
       collectedBy: 'Jane Doe',
       paymentMethod: 'balance',
       items: expect.arrayContaining([expect.objectContaining({ lineTotal: 2400 })]),
     }));
 
-    const docs = Ledger.create.mock.calls[0][0];
-    expect(Ledger.create.mock.calls[0][1]).toEqual({ session, ordered: true });
-    expect(docs).toHaveLength(2);
-    expect(docs[0]).toMatchObject({ type: 'FEED_DEBIT', amount: -2400, transactionId: 'tx-1', postingSeq: 1 });
-    expect(docs[1]).toMatchObject({ type: 'FEED_DEBIT', amount: -500, transactionId: 'tx-2', postingSeq: 2 });
-    expect(docs[1].runningBalance).toBe(7100);
-    expect(updateFarmerBalance).toHaveBeenCalledWith(
-      farmer._id,
-      7100,
-      'ledger-1',
-      session,
-      { cooperativeId: COOP_ID, currentBalance: 10000, lastLedgerId: null },
-      { lastPostingSeq: 2 },
-    );
-    expect(result.balanceAfter).toBe(7100);
+    expect(Ledger.create).not.toHaveBeenCalled();
+    expect(updateFarmerBalance).not.toHaveBeenCalled();
+    const allocations = FeedRecoveryAllocation.create.mock.calls.map(([docs]) => docs[0]);
+    expect(allocations).toHaveLength(2);
+    expect(allocations[0]).toMatchObject({
+      transactionId: 'tx-1',
+      amount: 2400,
+      delta: 2400,
+      kind: 'ORIGINAL',
+      status: 'PLANNED',
+    });
+    expect(allocations[1]).toMatchObject({
+      transactionId: 'tx-2',
+      amount: 500,
+      delta: 500,
+      kind: 'ORIGINAL',
+      status: 'PLANNED',
+    });
+    expect(result.balanceAfter).toBe(10000);
+    expect(result.outstandingFeedDebt).toBe(2900);
+    expect(result.walletUnchanged).toBe(true);
   });
 
   it('records multi-product cash feed sales as ordered ledger writes without changing the farmer balance', async () => {

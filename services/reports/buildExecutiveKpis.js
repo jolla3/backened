@@ -15,12 +15,25 @@ const buildExecutiveKpis = (operational, financial, settlement) => {
   const grossMilkValue = movementBreakdown?.MILK_CREDIT?.amount || 0;
   const averageRate = totalLitres > 0 ? grossMilkValue / totalLitres : 0;
 
-  // ── Feed Revenue ──
+  // ── Feed Revenue — completed feed Transactions, never legacy ledger rows ──
+  // Deferred-debt balance feed sales create no FEED_DEBIT wallet movement;
+  // legacy FEED_DEBIT rows remain historical wallet movements only.
   const feedDebitAmount = movementBreakdown?.FEED_DEBIT?.amount || 0;
-  const feedCashSaleAmount = movementBreakdown?.FEED_CASH_SALE?.amount || 0;
-  const totalFeedRevenue = feedDebitAmount + feedCashSaleAmount;
-  const balanceFeedSales = feedDebitAmount;
-  const cashFeedSales = feedCashSaleAmount;
+  const productFeedRows = Array.isArray(financial.feedRevenueByProduct)
+    ? financial.feedRevenueByProduct
+    : [];
+  const totalFeedRevenue = productFeedRows.reduce(
+    (sum, p) => sum + (Number(p.totalRevenue) || 0),
+    0
+  );
+  const balanceFeedSales = productFeedRows.reduce(
+    (sum, p) => sum + (Number(p.balanceRevenue) || 0),
+    0
+  );
+  const cashFeedSales = productFeedRows.reduce(
+    (sum, p) => sum + (Number(p.cashRevenue) || 0),
+    0
+  );
 
   // ── Liability (from Farmer.currentBalance) ──
   const currentFarmerLiability = financial.currentLiability || 0;
@@ -88,6 +101,7 @@ const buildExecutiveKpis = (operational, financial, settlement) => {
       feedRevenue: totalFeedRevenue,
       cashFeedSales,
       balanceFeedSales,
+      basis: 'Completed Transaction feed sales; deferred balance feed debt is recovered in settlement and is not a wallet Ledger row',
       productBreakdown: feedRevenueByProduct.map(p => ({
         productName: p.productName,
         cashRevenue: p.cashRevenue,

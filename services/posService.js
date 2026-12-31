@@ -9,6 +9,8 @@ const logger = require('../utils/logger');
 const { getKenyaDateString, isValidDateString } = require('../utils/dateUtils');
 const { resolvePosFarmer } = require('./posFarmerIdentity');
 const { WALLET_TYPES } = require('../models/ledgerTypes');
+const FeedRecoveryAllocation = require('../models/feedRecoveryAllocation');
+const { summarizeFeedAllocations } = require('./feedDebtService');
 
 // ── HMAC helper ──────────────────────────────────────────
 function generateHMAC(data) {
@@ -329,17 +331,38 @@ class POSAnalytics {
             $sum: { $cond: [{ $eq: ['$type', 'MILK_CREDIT'] }, '$amount', 0] },
           },
           feedCost: {
-            $sum: { $cond: [{ $eq: ['$type', 'FEED_DEBIT'] }, '$amount', 0] },
+            $sum: { $cond: [{ $eq: ['$type', 'FEED_DEBIT'] }, { $abs: '$amount' }, 0] },
           },
           settlementDeductions: {
-            $sum: { $cond: [{ $eq: ['$type', 'SETTLEMENT_DEBIT'] }, '$amount', 0] },
+            $sum: { $cond: [{ $eq: ['$type', 'SETTLEMENT_DEBIT'] }, { $abs: '$amount' }, 0] },
           },
         },
       },
     ]);
 
     const summary = ledgerSummary[0] || { milkIncome: 0, feedCost: 0, settlementDeductions: 0 };
-    const netProfit = summary.milkIncome - summary.feedCost - summary.settlementDeductions;
+    let feedAllocations = [];
+    try {
+      const allocationQuery = FeedRecoveryAllocation.find({
+        cooperativeId: farmer.cooperativeId,
+        farmerId: farmer._id,
+      }).sort({ year: 1, month: 1, createdAt: 1 });
+      const resolved = typeof allocationQuery?.lean === 'function'
+        ? await allocationQuery.lean()
+        : await allocationQuery;
+      feedAllocations = Array.isArray(resolved) ? resolved : [];
+    } catch {
+      feedAllocations = [];
+    }
+    const feedDebt = summarizeFeedAllocations(feedAllocations);
+    // Legacy feed debits are already in FEED_DEBIT wallet rows; deferred feed
+    // charges never touched the wallet, so only their applied recovery is
+    // subtracted here to avoid double-counting legacy allocations.
+    const netProfit =
+      summary.milkIncome -
+      Math.abs(summary.feedCost || 0) -
+      Math.abs(summary.settlementDeductions || 0) -
+      feedDebt.deferredRecoveredAmount;
 
     const match = {
       ...this.baseMatch,
@@ -399,8 +422,19 @@ class POSAnalytics {
         lastTransaction: await Transaction.findOne(match).sort({ timestamp_server: -1 }).select('timestamp_server'),
         milkIncome: summary.milkIncome,
         feedCost: summary.feedCost,
+        feedWalletDebits: summary.feedCost,
+        feedDebtAllocated: feedDebt.deferredAllocatedAmount,
+        feedDebtRecovered: feedDebt.deferredRecoveredAmount,
+        feedDebtReversed: feedDebt.deferredReversedAmount,
+        outstandingFeedDebt: feedDebt.deferredOutstandingAmount,
+        feedRecoveryPeriod: feedDebt.recoveryPeriod,
         settlementDeductions: summary.settlementDeductions,
         netProfit,
+      },
+      feedDebt: {
+        ...feedDebt,
+        outstandingAmount: feedDebt.deferredOutstandingAmount,
+        note: 'Deferred feed debt is separate from wallet ledger rows and recovered in settlement',
       },
       transactions,
       pagination: {

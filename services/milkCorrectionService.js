@@ -14,6 +14,7 @@ const Transaction = require('../models/transaction');
 const Farmer = require('../models/farmer');
 const Porter = require('../models/porter');
 const Cooperative = require('../models/cooperative');
+const User = require('../models/user');
 const { postWalletMovements, runWalletTransaction } = require('../utils/walletLedger');
 const { getActiveRateVersion } = require('./transactionService');
 const { isValidDateString, getKenyaDateString } = require('../utils/dateUtils');
@@ -67,9 +68,29 @@ const listFarmerMilkEntries = async ({
     .sort({ collectionDate: -1, timestamp_server: -1 })
     .limit(lim)
     .select(
-      'litres payout collectionDate collectionShift receipt_num status timestamp_server porter_id zone metadata rate_version_id wallet_balance_before wallet_balance_after'
+      'litres payout collectionDate collectionShift receipt_num status timestamp_server timestamp_local createdAt updatedAt porter_id createdBy admin_id device_id device_seq_num entryMethod qr_hash digital_signature idempotency_key clientRateSnapshot clientRateVersionId clientId rate_version_id zone metadata wallet_balance_before wallet_balance_after collectedBy'
     )
     .lean();
+
+  const porterIds = [...new Set(entries.map((t) => t.porter_id && String(t.porter_id)).filter(Boolean))];
+  const userIds = [
+    ...new Set(
+      entries
+        .flatMap((t) => [t.createdBy, t.admin_id])
+        .filter(Boolean)
+        .map((id) => String(id))
+    ),
+  ];
+  const [porters, users] = await Promise.all([
+    porterIds.length
+      ? Porter.find({ _id: { $in: porterIds }, cooperativeId: coopId }).select('name').lean()
+      : [],
+    userIds.length
+      ? User.find({ _id: { $in: userIds } }).select('name email role').lean()
+      : [],
+  ]);
+  const porterMap = new Map(porters.map((p) => [String(p._id), p]));
+  const userMap = new Map(users.map((u) => [String(u._id), u]));
 
   return {
     farmer: {
@@ -79,22 +100,52 @@ const listFarmerMilkEntries = async ({
       phone: farmer.phone,
       currentBalance: farmer.currentBalance,
     },
-    entries: entries.map((t) => ({
-      id: t._id,
-      litres: t.litres,
-      payout: t.payout,
-      collectionDate: t.collectionDate,
-      collectionShift: t.collectionShift,
-      receiptNum: t.receipt_num,
-      status: t.status,
-      recordedAt: t.timestamp_server,
-      porterId: t.porter_id,
-      zone: t.zone,
-      corrected: Boolean(t.metadata?.correctedAt),
-      correctionCount: Array.isArray(t.metadata?.corrections)
-        ? t.metadata.corrections.length
-        : 0,
-    })),
+    entries: entries.map((t) => {
+      const porter = t.porter_id ? porterMap.get(String(t.porter_id)) : null;
+      const recorder = (t.createdBy && userMap.get(String(t.createdBy))) ||
+        (t.admin_id && userMap.get(String(t.admin_id))) || null;
+      return {
+        id: t._id,
+        litres: t.litres,
+        payout: t.payout,
+        collectionDate: t.collectionDate,
+        collectionShift: t.collectionShift,
+        receiptNum: t.receipt_num,
+        status: t.status,
+        recordedAt: t.timestamp_server,
+        timestampLocal: t.timestamp_local || null,
+        timestampServer: t.timestamp_server || null,
+        createdAt: t.createdAt || null,
+        updatedAt: t.updatedAt || null,
+        porterId: t.porter_id || null,
+        porterName: porter?.name || null,
+        // Porter performs milk collection; createdBy/admin_id is the recorder.
+        collectedBy: porter?.name || t.collectedBy || null,
+        collectedByRole: porter?.name ? 'Porter' : (t.collectedBy ? 'Collector' : null),
+        recordedBy: recorder?.name || null,
+        recordedByEmail: recorder?.email || null,
+        recordedByRole: recorder?.role || null,
+        recordedById: t.createdBy || t.admin_id || null,
+        zone: t.zone || '',
+        corrected: Boolean(t.metadata?.correctedAt),
+        correctionCount: Array.isArray(t.metadata?.corrections)
+          ? t.metadata.corrections.length
+          : 0,
+        deviceId: t.device_id || null,
+        deviceSeqNum: t.device_seq_num ?? null,
+        entryMethod: t.entryMethod || null,
+        syncedAt: t.timestamp_server || null,
+        idempotencyKey: t.idempotency_key || null,
+        hasQrHash: Boolean(t.qr_hash),
+        hasDigitalSignature: Boolean(t.digital_signature),
+        clientRateSnapshot: t.clientRateSnapshot ?? null,
+        clientRateVersionId: t.clientRateVersionId || null,
+        clientId: t.clientId || null,
+        rateVersionId: t.rate_version_id || null,
+        walletBalanceBefore: t.wallet_balance_before ?? null,
+        walletBalanceAfter: t.wallet_balance_after ?? null,
+      };
+    }),
   };
 };
 

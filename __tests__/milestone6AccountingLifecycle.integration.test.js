@@ -123,6 +123,91 @@ const syncFeed = async ({
   );
 };
 
+// Historical legacy sale fixture (pre-deferred-debt, immediate wallet debit).
+// Used only to keep legacy feed-return/audit compatibility covered.
+const createLegacyBalanceFeed = async ({
+  coop,
+  farmer,
+  product,
+  userId,
+  date = '2025-12-10',
+  quantity = 10,
+  unitPrice = 200,
+}) => {
+  const cost = quantity * unitPrice;
+  const [line] = await Transaction.create([{
+    cooperativeId: coop._id,
+    farmer_id: farmer._id,
+    product_id: product._id,
+    productName: product.name,
+    type: 'feed',
+    status: 'completed',
+    quantity,
+    unit: product.unit,
+    unitPrice,
+    cost,
+    paymentMethod: 'balance',
+    // Legacy rows have no deferred-debt marker and were debited immediately.
+    receipt_num: `LEGACY-FEED-${Math.random().toString(36).slice(2, 8)}`,
+    purchaseId: new mongoose.Types.ObjectId(),
+    clientIdempotencyKey: `legacy-${Math.random().toString(36).slice(2, 10)}`,
+    createdBy: userId,
+    timestamp_local: new Date(`${date}T09:00:00+03:00`),
+    timestamp_server: new Date(`${date}T09:00:00+03:00`),
+    collectionDate: date,
+    collectionShift: 'AM',
+    feedPeriod: {
+      closingDay: 22,
+      businessDate: date,
+      periodStart: '2025-11-23',
+      periodEnd: '2025-12-22',
+      periodEndExclusive: '2025-12-23',
+      periodKey: '2025-12-22',
+    },
+  }]);
+  await runWalletTransaction(
+    (session) => postWalletMovements({
+      cooperativeId: coop._id,
+      farmerId: farmer._id,
+      session,
+      allowNegativeBalance: true,
+      movements: [{
+        transactionId: line._id,
+        type: 'FEED_DEBIT',
+        amount: -cost,
+        description: `Legacy feed ${line.receipt_num}`,
+        reference: line.receipt_num,
+        createdBy: userId,
+        timestamp: new Date(`${date}T09:00:00+03:00`),
+        businessDate: date,
+        idempotencyKey: `LEGACY_FEED_DEBIT:${line._id}`,
+        metadata: { legacy: true },
+      }],
+    }),
+    { maxAttempts: 5, txOptions: TX_OPTS }
+  );
+  await FeedRecoveryAllocation.create({
+    cooperativeId: coop._id,
+    farmerId: farmer._id,
+    transactionId: line._id,
+    originalLineId: String(line._id),
+    kind: 'ORIGINAL',
+    sourceKey: `FEED_CHARGE:${line._id}`,
+    idempotencyKey: `FEED_ALLOCATION:${coop._id}:${line._id}`,
+    originalFeedPeriodKey: '2025-12-22',
+    originalFeedPeriod: line.feedPeriod,
+    intendedYear: 2025,
+    intendedMonth: 12,
+    year: 2025,
+    month: 12,
+    amount: cost,
+    delta: cost,
+    status: 'PLANNED',
+    reason: 'Legacy fixture original allocation',
+  });
+  return typeof line.toObject === 'function' ? line.toObject() : line;
+};
+
 const onlinePurchase = async ({ coop, farmer, product, userId, quantity = 1, paymentMethod = 'balance', key }) => {
   return runWalletTransaction(
     (session) => feedPurchaseService.purchaseFeed({
@@ -221,7 +306,9 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     const { coop, farmer, product, userId } = await createBase();
     await postMilk({ coop, farmer, userId, date: '2025-12-05', amount: 3000 });
     await syncFeed({ coop, farmer, product, userId, date: '2025-11-25', quantity: 10 });
-    expect(await walletBalance(coop, farmer)).toBe(1000);
+    // Deferred debt: wallet stays at the milk credit; no immediate feed debit.
+    expect(await walletBalance(coop, farmer)).toBe(3000);
+    expect(await Ledger.countDocuments({ cooperativeId: coop._id, type: 'FEED_DEBIT' })).toBe(0);
 
     await generateApproveSettle({ coop, userId, year: 2025, month: 12 });
     const settlement = await settlementFor({ coop, farmer, year: 2025, month: 12 });
@@ -230,6 +317,14 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     expect(settlement.settlementEntitlement).toBe(1000);
     expect(settlement.settlementAmount).toBe(1000);
     expect(settlement.debtCarry).toBe(0);
+    // The single SETTLEMENT transfer moves both the net payout (1000) and the
+    // deferred feed recovery (2000), leaving wallet 0. Feed debt stays in the
+    // allocation subledger; no synthetic FEED_DEBIT wallet row is created.
+    expect(settlement.deferredFeedRecovery).toBe(2000);
+    const decTransfer = await Ledger.findOne({
+      cooperativeId: coop._id, settlementId: settlement._id, type: 'SETTLEMENT',
+    }).lean();
+    expect(decTransfer.amount).toBe(-3000);
     expect(await walletBalance(coop, farmer)).toBe(0);
 
     const confirmed = await payAndConfirm({ settlement, userId, coop, amount: 1000 });
@@ -253,13 +348,16 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     expect(dec.feedRecovery).toBe(2000);
     expect(dec.settlementAmount).toBe(3000);
     expect(dec.debtCarry).toBe(0);
-    expect(await walletBalance(coop, farmer)).toBe(-2000); // both feed debits happened before Dec lock
+    // Milk 5000 credited; settlement transfer clears payout 3000 + deferred feed 2000.
+    expect(dec.deferredFeedRecovery).toBe(2000);
+    expect(await walletBalance(coop, farmer)).toBe(0);
 
     await postMilk({ coop, farmer, userId, date: '2026-01-05', amount: 4000 });
     await generateApproveSettle({ coop, userId, year: 2026, month: 1 });
     const jan = await settlementFor({ coop, farmer, year: 2026, month: 1 });
     expect(jan.feedRecovery).toBe(2000);
     expect(jan.settlementAmount).toBe(2000);
+    expect(jan.deferredFeedRecovery).toBe(2000);
     expect(await walletBalance(coop, farmer)).toBe(0);
 
     const cash = await Transaction.findOne({ cooperativeId: coop._id, paymentMethod: 'cash' }).lean();
@@ -285,6 +383,9 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     expect(f.settlementAmount).toBe(0);
     expect(f.debtCarry).toBe(1000);
     expect(await Payment.countDocuments({ cooperativeId: envF.coop._id })).toBe(0);
+    // Deferred feed did not debit the wallet at purchase; settlement lock
+    // applies the 2000 recovery transfer, leaving the -1000 deficit/debt carry.
+    expect(f.deferredFeedRecovery).toBe(2000);
     expect(await walletBalance(envF.coop, envF.farmer)).toBe(-1000);
 
     // Scenario J: Dec milk 2000, Dec10 feed 1000 (Dec), Dec24 feed 5000 (Jan),
@@ -297,8 +398,10 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     const jDec = await settlementFor({ coop: envJ.coop, farmer: envJ.farmer, year: 2025, month: 12 });
     expect(jDec.feedRecovery).toBe(1000);
     expect(jDec.settlementAmount).toBe(1000);
+    expect(jDec.deferredFeedRecovery).toBe(1000);
     await payAndConfirm({ settlement: jDec, userId: envJ.userId, coop: envJ.coop, amount: 1000 });
-    expect(await walletBalance(envJ.coop, envJ.farmer)).toBe(-5000);
+    // Dec milk 2000 is fully cleared by payout 1000 + deferred feed recovery 1000.
+    expect(await walletBalance(envJ.coop, envJ.farmer)).toBe(0);
 
     await postMilk({ coop: envJ.coop, farmer: envJ.farmer, userId: envJ.userId, date: '2026-01-05', amount: 1000 });
     await generateApproveSettle({ coop: envJ.coop, userId: envJ.userId, year: 2026, month: 1 });
@@ -308,6 +411,8 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     expect(jJan.settlementEntitlement).toBe(-4000);
     expect(jJan.settlementAmount).toBe(0);
     expect(jJan.debtCarry).toBe(4000);
+    expect(jJan.deferredFeedRecovery).toBe(5000);
+    // Jan milk 1000 - 5000 deferred feed recovery = -4000 wallet/debt carry.
     expect(await walletBalance(envJ.coop, envJ.farmer)).toBe(-4000);
 
     await postMilk({ coop: envJ.coop, farmer: envJ.farmer, userId: envJ.userId, date: '2026-02-05', amount: 5000 });
@@ -317,6 +422,7 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     expect(jFeb.settlementEntitlement).toBe(1000);
     expect(jFeb.settlementAmount).toBe(1000);
     expect(jFeb.debtCarry).toBe(0);
+    expect(jFeb.deferredFeedRecovery).toBe(0);
     expect(await walletBalance(envJ.coop, envJ.farmer)).toBe(0);
   });
 
@@ -328,7 +434,7 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     expect(tx.feedPeriod.periodKey).toBe('2025-12-22');
     expect(tx.feedPeriod.businessDate).toBe('2025-12-21');
     expect(tx.collectionDate).toBe('2025-12-21');
-    expect(await walletBalance(coop, farmer)).toBe(-2000);
+    expect(await walletBalance(coop, farmer)).toBe(0);
     const alloc = await FeedRecoveryAllocation.findOne({ transactionId: tx._id }).lean();
     expect(alloc.kind).toBe('ORIGINAL');
     expect(alloc.year).toBe(2025);
@@ -389,7 +495,7 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     expect(late.conflicts).toHaveLength(0);
     const lateTx = await Transaction.findById(late.results[0].data._id).lean();
     expect(lateTx.feedPeriod.periodKey).toBe('2025-12-22'); // frozen original period
-    expect(await walletBalance(envH.coop, envH.farmer)).toBe(-5000); // milk 3000 - transfer 3000 =0; -5000 late feed
+    expect(await walletBalance(envH.coop, envH.farmer)).toBe(0); // deferred feed does not debit wallet
     const lateAlloc = await FeedRecoveryAllocation.findOne({ transactionId: lateTx._id }).lean();
     expect(lateAlloc.kind).toBe('LATE_RECOVERY');
     expect(lateAlloc.originalFeedPeriodKey).toBe('2025-12-22');
@@ -405,6 +511,7 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     expect(hJan.settlementEntitlement).toBe(-2000);
     expect(hJan.settlementAmount).toBe(0);
     expect(hJan.debtCarry).toBe(2000);
+    expect(hJan.deferredFeedRecovery).toBe(5000);
     expect(await walletBalance(envH.coop, envH.farmer)).toBe(-2000);
 
     await postMilk({ coop: envH.coop, farmer: envH.farmer, userId: envH.userId, date: '2026-02-05', amount: 2500 });
@@ -427,11 +534,31 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     const online = await onlinePurchase({ coop, farmer, product, userId, quantity: 10 });
     const line = await Transaction.findById(online.transactions[0]._id).lean();
     expect(line.cost).toBe(2000);
-    expect(await walletBalance(coop, farmer)).toBe(-2000);
+    expect(line.feedAccountingModel).toBe('DEFERRED_DEBT');
+    expect(await walletBalance(coop, farmer)).toBe(0);
     expect(await FeedRecoveryAllocation.countDocuments({ transactionId: line._id })).toBe(1);
+    expect(await Ledger.countDocuments({ cooperativeId: coop._id, type: 'FEED_DEBIT' })).toBe(0);
+
+    // Deferred-debt originals never used the legacy wallet-credit return flow.
+    await expect(feedReturnService.createFeedReturn({
+      originalTransactionId: line._id,
+      quantity: 4,
+      restockQuantity: 2,
+      writeOffQuantity: 2,
+      amount: 800,
+      reason: 'Deferred return should be rejected',
+      createdBy: userId,
+      cooperativeId: coop._id,
+    })).rejects.toMatchObject({ code: 'FEED_RETURN_DEFERRED_DEBT_UNSUPPORTED' });
+    expect(await FeedReturn.countDocuments({ originalTransactionId: line._id })).toBe(0);
+
+    // Legacy historical balance sale retains the audit-compatible partial
+    // return workflow (wallet debit existed at original posting).
+    const legacyLine = await createLegacyBalanceFeed({ coop, farmer, product, userId, quantity: 10 });
+    expect(await walletBalance(coop, farmer)).toBe(-2000);
 
     const ret = await feedReturnService.createFeedReturn({
-      originalTransactionId: line._id,
+      originalTransactionId: legacyLine._id,
       quantity: 4,
       restockQuantity: 2,
       writeOffQuantity: 2,
@@ -449,7 +576,7 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     expect((await Inventory.findById(product._id).lean()).stock).toBe(992); // 1000-10+2
 
     const replay = await feedReturnService.createFeedReturn({
-      originalTransactionId: line._id,
+      originalTransactionId: legacyLine._id,
       quantity: 4,
       restockQuantity: 2,
       writeOffQuantity: 2,
@@ -460,11 +587,11 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
       idempotencyKey: 'return-1',
     });
     expect(replay.idempotentReplay).toBe(true);
-    expect(await FeedReturn.countDocuments({ originalTransactionId: line._id })).toBe(1);
+    expect(await FeedReturn.countDocuments({ originalTransactionId: legacyLine._id })).toBe(1);
     expect(await Ledger.countDocuments({ type: 'FEED_REVERSAL_CREDIT', cooperativeId: coop._id })).toBe(1);
 
     await expect(feedReturnService.createFeedReturn({
-      originalTransactionId: line._id,
+      originalTransactionId: legacyLine._id,
       quantity: 7,
       restockQuantity: 7,
       amount: 100,
@@ -474,7 +601,7 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     })).rejects.toMatchObject({ code: 'FEED_RETURN_CAP_EXCEEDED' });
 
     await expect(feedReturnService.createFeedReturn({
-      originalTransactionId: line._id,
+      originalTransactionId: legacyLine._id,
       quantity: 2,
       restockQuantity: 2,
       amount: 1300, // remaining value 1200
@@ -520,8 +647,10 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     // Closed-period return: credit wallet once, reversal credit in next open
     // settlement, closed settlement unchanged.
     const env = await createBase();
-    const sale = await syncFeed({ coop: env.coop, farmer: env.farmer, product: env.product, userId: env.userId, date: '2025-12-10', quantity: 10 }); // 2000
-    const saleLine = await Transaction.findById(sale.results[0].data._id).lean();
+    const saleLine = await createLegacyBalanceFeed({
+      coop: env.coop, farmer: env.farmer, product: env.product, userId: env.userId,
+      date: '2025-12-10', quantity: 10,
+    }); // legacy wallet debit 2000
     await postMilk({ coop: env.coop, farmer: env.farmer, userId: env.userId, date: '2025-12-05', amount: 3000 });
     await generateApproveSettle({ coop: env.coop, userId: env.userId, year: 2025, month: 12 });
     const dec = await settlementFor({ coop: env.coop, farmer: env.farmer, year: 2025, month: 12 });
@@ -561,8 +690,10 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
 
     // Concurrent returns on the same line must respect cumulative quantity cap.
     const envC = await createBase();
-    const saleC = await syncFeed({ coop: envC.coop, farmer: envC.farmer, product: envC.product, userId: envC.userId, date: '2025-12-10', quantity: 10 });
-    const lineC = await Transaction.findById(saleC.results[0].data._id).lean();
+    const lineC = await createLegacyBalanceFeed({
+      coop: envC.coop, farmer: envC.farmer, product: envC.product, userId: envC.userId,
+      date: '2025-12-10', quantity: 10,
+    });
     const attempts = await Promise.allSettled([
       feedReturnService.createFeedReturn({
         originalTransactionId: lineC._id, quantity: 6, restockQuantity: 0, writeOffQuantity: 6,
@@ -897,9 +1028,144 @@ describe('Milestone 6 feed accounting lifecycle integration', () => {
     const second = await onlinePurchase({ coop: env.coop, farmer: env.farmer, product: env.product, userId: env.userId, quantity: 2, key: 'online-idem-1' });
     expect(first.duplicate).toBe(false);
     expect(second.duplicate).toBe(true);
-    expect(await walletBalance(env.coop, env.farmer)).toBe(-400);
+    expect(first.feedAccountingModel).toBe('DEFERRED_DEBT');
+    expect(first.walletUnchanged).toBe(true);
+    expect(first.outstandingFeedDebt).toBe(400);
+    expect(await walletBalance(env.coop, env.farmer)).toBe(0);
+    expect(await Ledger.countDocuments({ cooperativeId: env.coop._id, type: 'FEED_DEBIT' })).toBe(0);
     expect((await Inventory.findById(env.product._id).lean()).stock).toBe(998);
     expect(await FeedRecoveryAllocation.countDocuments({ cooperativeId: env.coop._id })).toBe(1);
     expect(await Transaction.countDocuments({ cooperativeId: env.coop._id, type: 'feed' })).toBe(1);
+  });
+
+  it('closed Dec period stays immutable; Dec 30 deferred feed debt in Dec23-Jan22 recovers once in January across duplicate sync retries', async () => {
+    const { coop, farmer, product, userId } = await createBase();
+    // Closed historical period (Dec 2025) mirrors the immutable Dec 22 period
+    // rule; build the exact pre-purchase wallet of 11,749.
+    await postMilk({ coop, farmer, userId, date: '2025-11-05', amount: 11749 });
+    await postMilk({ coop, farmer, userId, date: '2025-12-05', amount: 100 });
+    await generateApproveSettle({ coop, userId, year: 2025, month: 12 });
+    const dec = await settlementFor({ coop, farmer, year: 2025, month: 12 });
+    expect(dec.settlementAmount).toBe(100);
+    expect(dec.feedRecovery).toBe(0);
+    await payAndConfirm({ settlement: dec, userId: userId, coop, amount: 100 });
+    await settlementService.closeBatch(
+      (await SettlementBatch.findOne({ cooperativeId: coop._id, year: 2025, month: 12 }))._id,
+      userId, coop._id
+    );
+    expect(await walletBalance(coop, farmer)).toBe(11749);
+    const decSnapshot = await Settlement.findById(dec._id).lean();
+
+    // Dec 30 offline feed purchase belongs to feed period Dec 23 - Jan 22.
+    const syncKey = 'dec30-feed-350';
+    const firstSync = await syncFeed({
+      coop, farmer, product, userId, date: '2025-12-30', quantity: 1.75, key: syncKey,
+    });
+    expect(firstSync.conflicts).toHaveLength(0);
+    const feedTx = await Transaction.findById(firstSync.results[0].data._id).lean();
+    expect(feedTx.feedAccountingModel).toBe('DEFERRED_DEBT');
+    expect(feedTx.cost).toBe(350);
+    expect(feedTx.collectionDate).toBe('2025-12-30');
+    expect(feedTx.feedPeriod.periodKey).toBe('2026-01-22');
+    const alloc = await FeedRecoveryAllocation.findOne({ transactionId: feedTx._id }).lean();
+    expect(alloc).toMatchObject({
+      kind: 'ORIGINAL',
+      intendedYear: 2026,
+      intendedMonth: 1,
+      year: 2026,
+      month: 1,
+      amount: 350,
+      delta: 350,
+      status: 'PLANNED',
+    });
+    expect(await walletBalance(coop, farmer)).toBe(11749);
+    expect(await Ledger.countDocuments({ cooperativeId: coop._id, type: 'FEED_DEBIT' })).toBe(0);
+    expect(await Transaction.countDocuments({ cooperativeId: coop._id, type: 'feed' })).toBe(1);
+
+    // Repeated offline sync retry creates no second sale line or debt record.
+    const retrySync = await syncFeed({
+      coop, farmer, product, userId, date: '2025-12-30', quantity: 1.75, key: syncKey,
+    });
+    expect(retrySync.results[0].status).toBe('duplicate');
+    expect(await Transaction.countDocuments({ cooperativeId: coop._id, type: 'feed' })).toBe(1);
+    expect(await FeedRecoveryAllocation.countDocuments({ cooperativeId: coop._id })).toBe(1);
+    expect(await walletBalance(coop, farmer)).toBe(11749);
+
+    const decAfterPurchase = await Settlement.findById(dec._id).lean();
+    expect(decAfterPurchase.settlementAmount).toBe(decSnapshot.settlementAmount);
+    expect(decAfterPurchase.feedRecovery).toBe(0);
+    expect(decAfterPurchase.amountPaid).toBe(decSnapshot.amountPaid);
+    expect(String(decAfterPurchase.updatedAt)).toBe(String(decSnapshot.updatedAt));
+
+    // January milk settlement recovers the 350 deferred feed debt exactly once.
+    await postMilk({ coop, farmer, userId, date: '2026-01-05', amount: 1000 });
+    await generateApproveSettle({ coop, userId, year: 2026, month: 1 });
+    const jan = await settlementFor({ coop, farmer, year: 2026, month: 1 });
+    expect(jan.feedRecovery).toBe(350);
+    expect(jan.milkEarnings).toBe(1000);
+    expect(jan.settlementEntitlement).toBe(650);
+    expect(jan.settlementAmount).toBe(650);
+    expect(jan.deferredFeedRecovery).toBe(350);
+    // Wallet clearly shows the 350 recovery only at January settlement lock:
+    // 11749 + Jan milk 1000 - settlement transfer (650 + 350) = 11749.
+    expect(await walletBalance(coop, farmer)).toBe(11749);
+    const janSettlementTransfers = await Ledger.find({
+      cooperativeId: coop._id, settlementId: jan._id, type: 'SETTLEMENT',
+    }).lean();
+    expect(janSettlementTransfers).toHaveLength(1);
+    expect(janSettlementTransfers[0].amount).toBe(-1000);
+    expect(await Ledger.countDocuments({ cooperativeId: coop._id, type: 'FEED_DEBIT' })).toBe(0);
+    const appliedAlloc = await FeedRecoveryAllocation.findOne({ transactionId: feedTx._id }).lean();
+    expect(appliedAlloc.status).toBe('APPLIED');
+    const decFinal = await Settlement.findById(dec._id).lean();
+    expect(decFinal.feedRecovery).toBe(0);
+    expect(decFinal.settlementAmount).toBe(decSnapshot.settlementAmount);
+    expect(String(decFinal.updatedAt)).toBe(String(decSnapshot.updatedAt));
+
+    // A later February settlement never recovers the same debt again.
+    await postMilk({ coop, farmer, userId, date: '2026-02-05', amount: 500 });
+    await generateApproveSettle({ coop, userId, year: 2026, month: 2 });
+    const feb = await settlementFor({ coop, farmer, year: 2026, month: 2 });
+    expect(feb.feedRecovery).toBe(0);
+    expect(feb.settlementAmount).toBe(500);
+    expect(feb.deferredFeedRecovery).toBe(0);
+    // Feb milk 500 is paid out and the prior 11749 wallet is preserved.
+    expect(await walletBalance(coop, farmer)).toBe(11749);
+    expect(await FeedRecoveryAllocation.countDocuments({ cooperativeId: coop._id })).toBe(1);
+    expect(await Ledger.countDocuments({ cooperativeId: coop._id, type: 'FEED_DEBIT' })).toBe(0);
+
+    // Exact requested calendar boundary: Dec 30 2026 purchase belongs to the
+    // Dec 23 2026 - Jan 22 2027 feed period and January 2027 settlement.
+    const env2026 = await createBase();
+    const sync2026 = await syncFeed({
+      coop: env2026.coop,
+      farmer: env2026.farmer,
+      product: env2026.product,
+      userId: env2026.userId,
+      date: '2026-12-30',
+      quantity: 1.75,
+      key: 'dec30-2026-feed-350',
+    });
+    expect(sync2026.conflicts).toHaveLength(0);
+    const tx2026 = await Transaction.findById(sync2026.results[0].data._id).lean();
+    expect(tx2026.feedPeriod.periodKey).toBe('2027-01-22');
+    expect(tx2026.feedPeriod.periodStart).toBe('2026-12-23');
+    const alloc2026 = await FeedRecoveryAllocation.findOne({ transactionId: tx2026._id }).lean();
+    expect(alloc2026).toMatchObject({
+      kind: 'ORIGINAL',
+      intendedYear: 2027,
+      intendedMonth: 1,
+      year: 2027,
+      month: 1,
+    });
+    await postMilk({ coop: env2026.coop, farmer: env2026.farmer, userId: env2026.userId, date: '2026-12-05', amount: 100 });
+    await settlementService.generateSettlements(env2026.coop._id, 2026, 12, env2026.userId);
+    const dec2026 = await settlementFor({ coop: env2026.coop, farmer: env2026.farmer, year: 2026, month: 12 });
+    expect(dec2026.feedRecovery).toBe(0);
+    expect(dec2026.settlementAmount).toBe(100);
+    expect(await walletBalance(env2026.coop, env2026.farmer)).toBe(100);
+    const allocAfterDecGenerate = await FeedRecoveryAllocation.findById(alloc2026._id).lean();
+    expect(allocAfterDecGenerate.status).toBe('PLANNED');
+    expect(allocAfterDecGenerate.year).toBe(2027);
   });
 });

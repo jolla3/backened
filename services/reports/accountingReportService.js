@@ -48,6 +48,7 @@ const emptyTotals = () => ({
   totalOpeningDebtCarry: 0,
   totalMilkEarnings: 0,
   totalFeedRecovery: 0,
+  totalDeferredFeedRecovery: 0,
   totalOtherDeductions: 0,
 });
 
@@ -102,6 +103,7 @@ const shapeSettlement = (s, {
             otherDeductions: round2(s.otherDeductions || 0),
             settlementEntitlement: round2(s.settlementEntitlement || 0),
             settlementAmount: round2(s.settlementAmount || 0),
+            deferredFeedRecovery: round2(s.deferredFeedRecovery || 0),
             debtCarry: round2(s.debtCarry || 0),
             amountPaid: null,
             pendingReserved: 0,
@@ -142,6 +144,7 @@ const shapeSettlement = (s, {
     otherDeductions: round2(s.otherDeductions || 0),
     settlementEntitlement: round2(s.settlementEntitlement || 0),
     settlementAmount,
+    deferredFeedRecovery: round2(s.deferredFeedRecovery || 0),
     walletTransferPosted: round2(transfer.amount),
     walletTransferAmount: round2(-transfer.amount),
     walletTransferRowCount: transfer.count,
@@ -263,6 +266,9 @@ const fetchSettlementReport = async ({ cooperativeId, year, month }) => {
       totals.totalOpeningDebtCarry = round2(totals.totalOpeningDebtCarry + (d.priorDebtCarry || 0));
       totals.totalMilkEarnings = round2(totals.totalMilkEarnings + (d.milkEarnings || 0));
       totals.totalFeedRecovery = round2(totals.totalFeedRecovery + (d.feedRecovery || 0));
+      totals.totalDeferredFeedRecovery = round2(
+        totals.totalDeferredFeedRecovery + (d.deferredFeedRecovery || 0)
+      );
       totals.totalOtherDeductions = round2(totals.totalOtherDeductions + (d.otherDeductions || 0));
     }
     totals.totalWalletTransfer = round2(totals.totalWalletTransfer + (d.walletTransferPosted || 0));
@@ -281,14 +287,16 @@ const fetchSettlementReport = async ({ cooperativeId, year, month }) => {
           message: 'amountPaid + pendingReserved + writtenOffNet exceeds settlementAmount',
         });
       }
-      if (Math.abs(d.walletTransferPosted + d.settlementAmount) > 0.01 && d.settlementAmount > 0) {
+      const expectedTransfer = round2(-(d.settlementAmount + (d.deferredFeedRecovery || 0)));
+      if (Math.abs(d.walletTransferPosted - expectedTransfer) > 0.01 && Math.abs(expectedTransfer) > 0.01) {
         exceptions.push({
           code: 'SETTLEMENT_TRANSFER_MISMATCH',
           settlementId: d._id,
           settlementNumber: d.settlementNumber,
-          expectedTransfer: -d.settlementAmount,
+          expectedTransfer,
+          walletRecoveryIncluded: d.deferredFeedRecovery || 0,
           actualTransfer: d.walletTransferPosted,
-          message: 'Recorded SETTLEMENT wallet transfer does not equal -settlementAmount',
+          message: 'Recorded SETTLEMENT wallet transfer does not equal -(settlementAmount + deferredFeedRecovery)',
         });
       }
       if (d.reconciliationMismatch) {
@@ -308,7 +316,7 @@ const fetchSettlementReport = async ({ cooperativeId, year, month }) => {
     labels: {
       calendarMilkMonth: ym ? `${ym.year}-${String(ym.month).padStart(2, '0')}` : 'all',
       settlementAmount: 'Locked settlement entitlement amount S',
-      walletTransfer: 'Wallet-to-liability SETTLEMENT transfer; not cash payment',
+      walletTransfer: 'Wallet-to-liability SETTLEMENT transfer plus deferred feed debt recovery; not cash payment',
       confirmedCashPaid: 'Confirmed cash/bank payments net of full reversals',
       pendingInstruction: 'Pending payment reservation inside unpaid liability',
       outstandingLiability: 'Cooperative payable liability L = S - confirmedPaid - writtenOffNet',

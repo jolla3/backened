@@ -3,9 +3,15 @@ const mongoose = require('mongoose');
 const Farmer = require('../models/farmer');
 const Ledger = require('../models/ledger');
 const Transaction = require('../models/transaction');
+const FeedRecoveryAllocation = require('../models/feedRecoveryAllocation');
 const logger = require('../utils/logger');
 const transactionService = require('./transactionService');
 const { WALLET_TYPES } = require('../models/ledgerTypes');
+const { round2 } = require('./settlementMath');
+const {
+  summarizeFeedAllocations,
+  formatSettlementPeriodLabel,
+} = require('./feedDebtService');
 
 // ─── Helpers ──────────────────────────────────────────────────────
 
@@ -181,17 +187,57 @@ const deleteFarmer = async (farmerId, cooperativeId) => {
 // ─── List farmers with balances (ONE aggregation) ──────────────
 
 const getAllFarmers = async (cooperativeId) => {
-  const farmers = await Farmer.find({ cooperativeId })
-    .sort({ createdAt: -1 })
-    .lean();
+  const coopOid = new mongoose.Types.ObjectId(cooperativeId);
+  const [farmers, balanceMap, allocations, milkActivity] = await Promise.all([
+    Farmer.find({ cooperativeId })
+      .sort({ createdAt: -1 })
+      .lean(),
+    getAllBalances(cooperativeId),
+    typeof FeedRecoveryAllocation.find === 'function'
+      ? FeedRecoveryAllocation.find({ cooperativeId: coopOid })
+          .sort({ year: 1, month: 1, createdAt: 1 })
+          .lean()
+          .catch(() => [])
+      : Promise.resolve([]),
+    Transaction.aggregate([
+      {
+        $match: {
+          cooperativeId: coopOid,
+          type: 'milk',
+          status: 'completed',
+        },
+      },
+      {
+        $group: {
+          _id: '$farmer_id',
+          lastCollectionDate: { $max: '$collectionDate' },
+          lastCollectionAt: { $max: '$timestamp_server' },
+        },
+      },
+    ]).catch(() => []),
+  ]);
 
-  const balanceMap = await getAllBalances(cooperativeId);
+  const allocationsByFarmer = new Map();
+  for (const allocation of allocations || []) {
+    const key = String(allocation.farmerId);
+    if (!allocationsByFarmer.has(key)) allocationsByFarmer.set(key, []);
+    allocationsByFarmer.get(key).push(allocation);
+  }
+  const activityByFarmer = new Map();
+  for (const row of milkActivity || []) {
+    if (row?._id) activityByFarmer.set(String(row._id), row);
+  }
 
   return farmers.map(f => {
     const balance = balanceMap.get(f._id.toString()) || 0;
     let status = 'SETTLED';
     if (balance > 0) status = 'PAYABLE';
     else if (balance < 0) status = 'OWES_COOPERATIVE';
+
+    const allocationSummary = summarizeFeedAllocations(
+      allocationsByFarmer.get(String(f._id)) || []
+    );
+    const activity = activityByFarmer.get(String(f._id)) || null;
 
     return {
       id: f._id, // ✅ Include ID for frontend
@@ -206,6 +252,13 @@ const getAllFarmers = async (cooperativeId) => {
       status,
       bankName: f.bankName || '',
       accountNumber: f.accountNumber || '',
+      // Operational/account indicators kept compact; detail view has the
+      // full audit, collection and feed-debt breakdown.
+      outstandingFeedDebt: allocationSummary.deferredOutstandingAmount,
+      feedDebtRecoveryPeriod: allocationSummary.nextRecoveryPeriod,
+      feedDebtRecovered: allocationSummary.deferredRecoveredAmount,
+      lastCollectionDate: activity?.lastCollectionDate || null,
+      lastCollectionAt: activity?.lastCollectionAt || null,
     };
   });
 };
@@ -241,6 +294,8 @@ const getBalance = async (farmerId, cooperativeId) => {
     feedCost: summary.feedCost || 0,
     lifetimeLitres: summary.lifetimeLitres || 0,
     netEarnings: summary.netEarnings || 0,
+    outstandingFeedDebt: summary.deferredFeedDebtOutstanding || 0,
+    feedDebtRecoveryPeriod: summary.feedRecoveryPeriod || null,
   };
 };
 
@@ -282,14 +337,50 @@ const getFarmerHistory = async (farmerId, cooperativeId, options = {}) => {
     isCredit: entry.amount > 0,
   }));
 
-  return {
-    profile: {
+  const rawFeedDebt = raw.feedDebt || {
+    allocatedAmount: 0,
+    recoveredAmount: 0,
+    reversedAmount: 0,
+    outstandingAmount: 0,
+    recoveryPeriod: null,
+    allocations: [],
+  };
+  // Outstanding feed debt shown to operators is deferred-debt only. Legacy
+  // wallet-debit feed purchases already reduced the wallet; their allocation
+  // and recovery counts remain available as legacy* fields for audit.
+  const feedDebt = {
+    ...rawFeedDebt,
+    allocatedAmount: rawFeedDebt.deferredAllocatedAmount ?? 0,
+    recoveredAmount: rawFeedDebt.deferredRecoveredAmount ?? 0,
+    reversedAmount: rawFeedDebt.deferredReversedAmount ?? 0,
+    outstandingAmount: rawFeedDebt.deferredOutstandingAmount ?? 0,
+    legacyAllocatedAmount: rawFeedDebt.legacyAllocatedAmount ?? 0,
+    legacyRecoveredAmount: rawFeedDebt.legacyRecoveredAmount ?? 0,
+  };
+  const profile = {
+    id: farmer._id,
+    farmerCode: farmer.farmer_code,
+    name: farmer.name,
+    phone: farmer.phone,
+    location: farmer.location || '',
+    zoneName: farmer.zoneName || '',
+    branchId: farmer.branch_id || '',
+    active: farmer.isActive !== false,
+    createdAt: farmer.createdAt || null,
+    bankName: farmer.bankName || '',
+    accountNumber: farmer.accountNumber || '',
+    registration: {
       farmerCode: farmer.farmer_code,
-      name: farmer.name,
-      phone: farmer.phone,
+      branchId: farmer.branch_id || '',
+      zoneName: farmer.zoneName || '',
       location: farmer.location || '',
-      active: farmer.isActive !== false,
+      createdAt: farmer.createdAt || null,
     },
+  };
+
+  return {
+    profile,
+    identity: profile,
     financial: {
       currentBalance: summary.currentBalance || 0,
       status: summary.status || 'SETTLED',
@@ -306,9 +397,23 @@ const getFarmerHistory = async (farmerId, cooperativeId, options = {}) => {
       periodMilkIncome: summary.periodMilkIncome || 0,
       periodCredits: summary.periodCredits || 0,
       periodDebits: summary.periodDebits || 0,
-      totalFeedPurchases: summary.feedCost || 0,
+      totalFeedPurchases: summary.feedPurchaseTotal || 0,
+      totalFeedWalletDebits: summary.feedWalletDebits || 0,
       totalSettlements: summary.settlementDeductions || 0,
       netEarnings: summary.netEarnings || 0,
+      feedDebtAllocated: feedDebt.allocatedAmount || 0,
+      feedDebtRecovered: feedDebt.recoveredAmount || 0,
+      feedDebtReversed: feedDebt.reversedAmount || 0,
+      outstandingFeedDebt: feedDebt.outstandingAmount || 0,
+      feedRecoveryPeriod: feedDebt.recoveryPeriod || null,
+      milkIncome: summary.milkIncome || 0,
+      deductions: summary.lifetimeDeductions || 0,
+      adjustments: raw.summary?.adjustments || {},
+      payouts: raw.summary?.payouts || {},
+      wallet: {
+        balance: summary.currentBalance || 0,
+        status: summary.status || 'SETTLED',
+      },
     },
     production: {
       lifetimeLitres: summary.lifetimeLitres || 0,
@@ -326,9 +431,32 @@ const getFarmerHistory = async (farmerId, cooperativeId, options = {}) => {
       startDate: startDate || null,
       endDate: endDate || null,
     },
+    wallet: raw.wallet || {
+      balance: summary.currentBalance || 0,
+      status: summary.status || 'SETTLED',
+      statement: raw.statement || {},
+      ledgerHistory,
+    },
+    statement: raw.statement || { credits: 0, debits: 0, closingBalance: summary.currentBalance || 0 },
     ledgerHistory,
-    statement: ledgerHistory,
+    feedDebt: {
+      ...feedDebt,
+      allocations: Array.isArray(feedDebt.allocations) ? feedDebt.allocations : [],
+    },
+    feedPurchases: raw.feedPurchases || [],
+    milkCollections: raw.milkCollections || [],
+    audit: raw.audit || {
+      generatedAt: new Date().toISOString(),
+      transactionCount: 0,
+      feedPurchaseCount: 0,
+      milkCollectionCount: 0,
+      recorders: [],
+      devices: [],
+      entries: [],
+    },
+    summary: raw.summary || {},
     transactions: raw.transactions || [],
+    feedAccountingModelNote: raw.feedAccountingModelNote,
   };
 };
 

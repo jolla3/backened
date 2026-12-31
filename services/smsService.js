@@ -671,14 +671,42 @@ const sendFeedTransactionNotification = async ({
   cooperativeName,
   newBalance,
   cooperativeId,
+  farmerId = null,
+  idempotencyKey = null,
+  feedAccountingModel = null,
+  walletUnchanged = null,
+  outstandingFeedDebt = null,
+  recoveryPeriodLabel = null,
+  metadata = {},
 }) => {
   if (!cooperativeId) throw new Error('cooperativeId required');
-  const message = `Dear ${farmerName}, You bought ${quantity} units of ${productName} @ ${pricePerUnit}/unit. Total: ${totalCost}. Balance: ${newBalance}. ${cooperativeName || 'Cooperative'}`;
+
+  const isLegacyWalletDebit = feedAccountingModel === 'LEGACY_WALLET_DEBIT';
+  const deferredDebt =
+    !isLegacyWalletDebit &&
+    (feedAccountingModel === 'DEFERRED_DEBT' || walletUnchanged === true || outstandingFeedDebt != null);
+  const debtAmount = Number(outstandingFeedDebt != null ? outstandingFeedDebt : totalCost) || 0;
+  const recoveryLabel = recoveryPeriodLabel || 'next milk settlement';
+  const total = Number(totalCost || 0).toLocaleString('en-KE');
+  const price = Number(pricePerUnit || 0).toLocaleString('en-KE');
+  const wallet = Number(newBalance || 0).toLocaleString('en-KE');
+
+  const message = deferredDebt
+    ? `Dear ${farmerName}, You bought ${quantity} units of ${productName} @ KES ${price}/unit. Total: KES ${total}. Wallet unchanged: KES ${wallet}. Outstanding feed debt: KES ${debtAmount.toLocaleString('en-KE')}; recover in ${recoveryLabel} milk settlement. ${cooperativeName || 'Cooperative'}`
+    : `Dear ${farmerName}, You bought ${quantity} units of ${productName} @ ${pricePerUnit}/unit. Total: ${totalCost}. Balance: ${newBalance}. ${cooperativeName || 'Cooperative'}`;
+
   return queueSMS({
     to: farmerPhone,
     message,
     type: 'feed_purchase',
     cooperativeId,
+    farmerId,
+    idempotencyKey,
+    metadata: {
+      ...metadata,
+      feedAccountingModel: deferredDebt ? 'DEFERRED_DEBT' : (feedAccountingModel || 'LEGACY_WALLET_DEBIT'),
+      ...(deferredDebt ? { outstandingFeedDebt: debtAmount, recoveryPeriodLabel: recoveryLabel } : {}),
+    },
     priority: SMS_PRIORITY.FEED_PURCHASE,
   });
 };

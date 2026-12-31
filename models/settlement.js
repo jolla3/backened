@@ -93,6 +93,12 @@ const settlementSchema = new mongoose.Schema(
     otherDeductions: { type: Number, default: 0 },
     settlementEntitlement: { type: Number, default: 0 },
     settlementAmount: { type: Number, default: 0 },
+    // Portion of applied deferred feed debt recovered through the settlement
+    // wallet transfer in addition to settlementAmount. Deferred charges were
+    // never debited from the wallet at purchase, so the single SETTLEMENT
+    // transfer moves settlementAmount + deferredFeedRecovery out of the wallet
+    // (deferredFeedRecovery pays the feed allocation, not the farmer payout).
+    deferredFeedRecovery: { type: Number, default: 0 },
     // Positive debt carried to the next settlement.
     debtCarry: { type: Number, default: 0 },
     appliedAllocationIds: [

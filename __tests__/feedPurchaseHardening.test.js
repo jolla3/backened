@@ -188,10 +188,13 @@ describe('Feed purchase idempotency and receipt snapshots', () => {
       farmerName: 'Jane Farmer',
       farmerCode: 'F-100',
       total: 2900,
-      walletBalance: 7100,
+      walletBalance: 10000,
       paymentMethod: 'balance',
       collectedBy: 'Receiver One',
       transactionReference: result.purchaseId,
+      feedAccountingModel: 'DEFERRED_DEBT',
+      walletUnchanged: true,
+      outstandingFeedDebt: 2900,
     });
     expect(snapshotSet.receiptSnapshot.items).toEqual([
       {
@@ -212,29 +215,25 @@ describe('Feed purchase idempotency and receipt snapshots', () => {
       },
     ]);
 
-    expect(Ledger.create).toHaveBeenCalledTimes(1);
-    const ledgerDocs = Ledger.create.mock.calls[0][0];
-    expect(ledgerDocs).toHaveLength(2);
-    expect(ledgerDocs[0]).toMatchObject({
-      type: 'FEED_DEBIT',
-      amount: -2400,
-      runningBalance: 7600,
-      postingSeq: 1,
+    expect(Ledger.create).not.toHaveBeenCalled();
+    expect(updateFarmerBalance).not.toHaveBeenCalled();
+    expect(FeedRecoveryAllocation.create).toHaveBeenCalledTimes(2);
+    expect(result.feedAccountingModel).toBe('DEFERRED_DEBT');
+    expect(result.balanceBefore).toBe(10000);
+    expect(result.balanceAfter).toBe(10000);
+    expect(result.walletUnchanged).toBe(true);
+    expect(result.outstandingFeedDebt).toBe(2900);
+    expect(result.paymentSummary).toMatchObject({
+      balanceAdjusted: false,
+      walletUnchanged: true,
+      outstandingFeedDebt: 2900,
     });
-    expect(ledgerDocs[1]).toMatchObject({
-      type: 'FEED_DEBIT',
-      amount: -500,
-      runningBalance: 7100,
-      postingSeq: 2,
+    expect(result.feedDebt).toMatchObject({
+      accountingModel: 'DEFERRED_DEBT',
+      allocatedAmount: 2900,
+      outstandingAmount: 2900,
+      recoveredAmount: 0,
     });
-    expect(updateFarmerBalance).toHaveBeenCalledWith(
-      FARMER_ID,
-      7100,
-      'ledger-1',
-      {},
-      { cooperativeId: COOP_ID, currentBalance: 10000, lastLedgerId: null },
-      { lastPostingSeq: 2 },
-    );
 
     expect(result.reprint).toBe(false);
     expect(result.transactionReference).toBe(result.purchaseId);
@@ -243,7 +242,14 @@ describe('Feed purchase idempotency and receipt snapshots', () => {
     expect(result.receipt.printable).toContain('RECEIPT: FEED-RCPT-1');
     expect(result.receipt.printable).toContain(`TXN: ${result.purchaseId}`);
     expect(result.receipt.printable).toContain('Dairy Meal 2 bag @1,200=2,400');
-    expect(result.receipt.printable).toContain('PAID: BALANCE');
+    expect(result.receipt.printable).toContain('WALLET UNCHANGED KES 10,000');
+    expect(result.receipt.printable).toContain('FEED DEBT KES 2,900');
+    expect(result.receipt.printable).toBeDefined();
+    expect(result.receipt.printable).toContain('RECOVERY: December 2026');
+    expect(result.receipt.sms).toContain('Wallet unchanged KES 10,000');
+    expect(result.receipt.sms).toContain('Feed debt KES 2,900');
+    expect(result.receipt.sms).toContain('Recover in December 2026 settlement');
+    expect(result.receipt.printable).not.toContain('PAID: BALANCE');
 
     expect(smsService.sendSMS).not.toHaveBeenCalled();
     await feedPurchaseService.queuePurchaseSms(result);

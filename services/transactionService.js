@@ -13,7 +13,7 @@ const logger = require('../utils/logger');
 const FRAUD_CONFIG = require('../config/fraudConfig');
 const { postWalletMovements, runWalletTransaction } = require('../utils/walletLedger');
 const { WALLET_TYPES } = require('../models/ledgerTypes');
-const { formatMilkReceipt } = require('../utils/receiptFormatter');
+const { formatMilkReceipt, formatFeedReceipt } = require('../utils/receiptFormatter');
 const {
   buildMilkReceiptSnapshot,
   buildSmsReceiptIdempotencyKey,
@@ -22,6 +22,16 @@ const { generateReceiptNum } = require('../utils/receiptNumberGenerator'); // â†
 const Cooperative = require('../models/cooperative');
 const smsService = require('./smsService');
 const { assertNotPurgedIdempotencyKey } = require('../utils/purgedTransactionGuard');
+const FeedRecoveryAllocation = require('../models/feedRecoveryAllocation');
+const { round2 } = require('./settlementMath');
+const {
+  FEED_ACCOUNTING_MODELS,
+  getFeedAccountingModel,
+  isDeferredFeedDebt,
+  serializeFeedAllocation,
+  summarizeFeedAllocations,
+  formatSettlementPeriodLabel,
+} = require('./feedDebtService');
 
 const {
   parseKenyaDate,
@@ -858,6 +868,181 @@ const queueMilkReceiptSmsForTransaction = async (transaction, options = {}) => {
   }
 };
 
+/**
+ * Queue the feed purchase/receipt SMS after a sync commit. Uses the same
+ * deterministic OutboundSms key as the live feed purchase path
+ * (`feed_purchase:<first transaction id>`), so retries and duplicate syncs can
+ * never queue a second farmer message. The returned status reports queueing,
+ * never delivery.
+ */
+const queueFeedReceiptSmsForTransaction = async (transaction, options = {}) => {
+  if (!transaction || transaction.type !== 'feed') {
+    return { status: 'not_requested' };
+  }
+  const txObj =
+    typeof transaction.toObject === 'function' ? transaction.toObject() : transaction;
+  const txId = txObj._id || txObj.id;
+  if (!txId) return { status: 'not_requested' };
+  const intent = txObj.sms_receipt_intent;
+
+  if (intent && intent.status && intent.status !== 'pending') {
+    return {
+      status: intent.status === 'queued'
+        ? 'queued'
+        : intent.status === 'disabled'
+          ? 'disabled'
+          : 'not_requested',
+      jobId: intent.job_id ? String(intent.job_id) : null,
+      duplicate: true,
+      alreadyProcessed: true,
+    };
+  }
+  if (!intent && options.allowLegacySend === false) {
+    return { status: 'not_requested' };
+  }
+
+  try {
+    let recipient = intent?.recipient || null;
+    let message = intent?.message || null;
+    let idempotencyKey = intent?.idempotency_key || null;
+    let metadata = intent?.metadata || null;
+    let farmerId = intent?.farmer_id || txObj.farmer_id;
+
+    if (!recipient || !message) {
+      const farmerDoc =
+        options.farmerDoc ||
+        (await Farmer.findById(txObj.farmer_id).lean());
+      if (!farmerDoc?.phone) {
+        if (intent) await updateMilkSmsIntent(txId, { status: 'not_requested' });
+        return { status: 'not_requested' };
+      }
+      const cooperativeDoc =
+        options.cooperativeDoc ||
+        (await Cooperative.findById(txObj.cooperativeId).lean());
+      const snapshot = txObj.receiptSnapshot || {};
+      const accountingModel =
+        snapshot.feedAccountingModel || getFeedAccountingModel(txObj);
+      const isDeferred = accountingModel === FEED_ACCOUNTING_MODELS.DEFERRED_DEBT;
+      const recoveryPeriod =
+        snapshot.recoveryPeriod ||
+        txObj.feedDebt?.recoveryPeriod ||
+        null;
+      const recoveryYear =
+        recoveryPeriod?.year ??
+        txObj.feedPeriod?.recoveryYear ??
+        null;
+      const recoveryMonth =
+        recoveryPeriod?.month ??
+        txObj.feedPeriod?.recoveryMonth ??
+        null;
+      const recoveryLabel =
+        recoveryPeriod?.label ||
+        formatSettlementPeriodLabel(recoveryYear, recoveryMonth);
+      const items = Array.isArray(snapshot.items) && snapshot.items.length
+        ? snapshot.items
+        : [{
+            productName: txObj.productName || 'Feed',
+            quantity: txObj.quantity || 0,
+            unit: txObj.unit || '',
+            unitPrice:
+              Number(txObj.quantity || 0) > 0
+                ? Number(txObj.cost || 0) / Number(txObj.quantity || 0)
+                : 0,
+            lineTotal: Number(txObj.cost || 0),
+          }];
+      const receipt = formatFeedReceipt({
+        cooperativeName: snapshot.cooperativeName || cooperativeDoc?.name || 'COOPERATIVE',
+        receiptNumber: snapshot.receiptNumber || txObj.receipt_num,
+        farmerName: snapshot.farmerName || farmerDoc.name || '',
+        farmerCode:
+          snapshot.farmerCode || farmerDoc.farmer_code || farmerDoc.code || '',
+        items,
+        total: snapshot.total != null ? snapshot.total : txObj.cost,
+        walletBalance:
+          snapshot.walletBalance != null
+            ? snapshot.walletBalance
+            : (txObj.wallet_balance_after != null ? txObj.wallet_balance_after : 0),
+        paymentMethod: txObj.paymentMethod || snapshot.paymentMethod || 'balance',
+        collectedBy: snapshot.collectedBy || txObj.collectedBy,
+        issuedAt:
+          snapshot.issuedAt ||
+          txObj.timestamp_server ||
+          txObj.timestamp_local ||
+          txObj.createdAt,
+        transactionReference:
+          snapshot.transactionReference || txObj.purchaseId || txObj._id,
+        feedAccountingModel: accountingModel,
+        recoveryYear,
+        recoveryMonth,
+        recoveryPeriodLabel: recoveryLabel,
+        outstandingFeedDebt:
+          snapshot.outstandingFeedDebt != null
+            ? snapshot.outstandingFeedDebt
+            : (isDeferred ? txObj.cost : 0),
+      });
+      recipient = farmerDoc.phone;
+      message = receipt.sms;
+      idempotencyKey = idempotencyKey || `feed_purchase:${txId}`;
+      metadata = metadata || {
+        transactionId: String(txId),
+        receiptNumber: txObj.receipt_num,
+        purchaseId: txObj.purchaseId ? String(txObj.purchaseId) : null,
+        totalCost: Number(txObj.cost || 0),
+        feedAccountingModel: accountingModel,
+        recoveryPeriod,
+      };
+      farmerId = txObj.farmer_id;
+    }
+
+    const smsResult = await smsService.sendSMS({
+      to: recipient,
+      message,
+      from: process.env.CELCOM_SENDER_ID || 'JOMUGITAGRI',
+      type: 'feed_purchase',
+      cooperativeId: txObj.cooperativeId,
+      farmerId,
+      priority: 70,
+      idempotencyKey,
+      metadata,
+    });
+
+    if (smsResult?.queued) {
+      const jobId = smsResult.jobId ? String(smsResult.jobId) : null;
+      if (intent) {
+        await updateMilkSmsIntent(txId, {
+          status: 'queued',
+          job_id: jobId,
+          queued_at: new Date().toISOString(),
+          last_error: null,
+        });
+      }
+      return {
+        status: 'queued',
+        jobId,
+        duplicate: !!smsResult.duplicate,
+      };
+    }
+    if (intent) await updateMilkSmsIntent(txId, { status: 'not_requested' });
+    return { status: 'not_requested' };
+  } catch (smsError) {
+    if (smsError.code === 'SMS_DISABLED') {
+      if (intent) await updateMilkSmsIntent(txId, { status: 'disabled' });
+      return { status: 'disabled' };
+    }
+    if (intent) {
+      await updateMilkSmsIntent(txId, {
+        last_error: smsError.message || 'SMS queue failed',
+        last_attempt_at: new Date().toISOString(),
+      });
+    }
+    logger.error('Feed SMS failed after committed sync transaction', {
+      transactionId: txId,
+      error: smsError.message,
+    });
+    return { status: 'unknown' };
+  }
+};
+
 const attachSmsStatusToSyncResults = async (results = []) => {
   for (const result of results) {
     if (result?.status === 'success' && result.data?.type === 'milk') {
@@ -866,10 +1051,24 @@ const attachSmsStatusToSyncResults = async (results = []) => {
       });
       result.smsQueueStatus = sms.status;
       if (sms.jobId) result.smsJobId = sms.jobId;
+    } else if (result?.status === 'success' && result.data?.type === 'feed') {
+      // Only queue from a persisted pending intent. Legacy feed rows without
+      // intent metadata must not fabricate a deferred-debt receipt SMS.
+      const sms = await queueFeedReceiptSmsForTransaction(result.data, {
+        allowLegacySend: false,
+      });
+      result.smsQueueStatus = sms.status;
+      if (sms.jobId) result.smsJobId = sms.jobId;
     } else if (result?.status === 'duplicate') {
       const intent = result.data?.sms_receipt_intent;
       if (result.data?.type === 'milk' && intent?.status === 'pending') {
         const sms = await queueMilkReceiptSmsForTransaction(result.data, {
+          allowLegacySend: false,
+        });
+        result.smsQueueStatus = sms.status;
+        if (sms.jobId) result.smsJobId = sms.jobId;
+      } else if (result.data?.type === 'feed' && intent?.status === 'pending') {
+        const sms = await queueFeedReceiptSmsForTransaction(result.data, {
           allowLegacySend: false,
         });
         result.smsQueueStatus = sms.status;
@@ -976,6 +1175,32 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
     const farmerId = farmer._id;
     const coopId = farmerCoop;
     const coopOid = new mongoose.Types.ObjectId(coopId);
+
+    // Feed recovery subledger rows are the sole source of deferred feed debt.
+    let feedAllocations = [];
+    try {
+      const allocationQuery = FeedRecoveryAllocation.find({
+        cooperativeId: coopOid,
+        farmerId,
+      }).sort({ year: 1, month: 1, createdAt: 1 });
+      const resolved = typeof allocationQuery?.lean === 'function'
+        ? await allocationQuery.lean()
+        : await allocationQuery;
+      feedAllocations = Array.isArray(resolved) ? resolved : [];
+    } catch (allocationError) {
+      logger.warn('Feed recovery allocations unavailable for farmer history', {
+        error: allocationError.message,
+      });
+      feedAllocations = [];
+    }
+    const feedDebtSummary = summarizeFeedAllocations(feedAllocations);
+    const allocationsByTransaction = new Map();
+    for (const allocation of feedAllocations) {
+      if (!allocation?.transactionId) continue;
+      const key = String(allocation.transactionId);
+      if (!allocationsByTransaction.has(key)) allocationsByTransaction.set(key, []);
+      allocationsByTransaction.get(key).push(allocation);
+    }
 
     // Month boundaries (Africa/Nairobi)
     const { getCurrentMonthBoundaries, getCumulativeMilkForMonth } = require('./cumulativeMilkService');
@@ -1169,6 +1394,39 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
               },
             },
           ],
+          monthFeed: [
+            {
+              $match: {
+                type: 'feed',
+                collectionDate: {
+                  $gte: monthBounds.startDate,
+                  $lte: monthBounds.endDate,
+                },
+              },
+            },
+            {
+              $group: {
+                _id: null,
+                totalQuantity: { $sum: '$quantity' },
+                count: { $sum: 1 },
+                totalCost: { $sum: '$cost' },
+                deferredCost: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$paymentMethod', 'balance'] },
+                          { $eq: ['$feedAccountingModel', FEED_ACCOUNTING_MODELS.DEFERRED_DEBT] },
+                        ],
+                      },
+                      { $ifNull: ['$cost', 0] },
+                      0,
+                    ],
+                  },
+                },
+              },
+            },
+          ],
           all: [{ $count: 'total' }],
         },
       },
@@ -1186,6 +1444,12 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
       totalQuantity: 0,
       count: 0,
       totalCost: 0,
+    };
+    const monthFeedStats = stats.monthFeed?.[0] || {
+      totalQuantity: 0,
+      count: 0,
+      totalCost: 0,
+      deferredCost: 0,
     };
     const totalTransactions = stats.all?.[0]?.total || 0;
 
@@ -1314,10 +1578,30 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
       },
       { $unwind: { path: '$porterInfo', preserveNullAndEmptyArrays: true } },
       {
+        $lookup: {
+          from: 'users',
+          localField: 'createdBy',
+          foreignField: '_id',
+          as: 'recordedByInfo',
+        },
+      },
+      { $unwind: { path: '$recordedByInfo', preserveNullAndEmptyArrays: true } },
+      {
+        $lookup: {
+          from: 'inventories',
+          localField: 'product_id',
+          foreignField: '_id',
+          as: 'productInfo',
+        },
+      },
+      { $unwind: { path: '$productInfo', preserveNullAndEmptyArrays: true } },
+      {
         $project: {
           _id: 1,
           receipt: '$receipt_num',
           date: '$timestamp_server',
+          timestampLocal: '$timestamp_local',
+          timestampServer: '$timestamp_server',
           collectionDate: 1,
           collectionShift: 1,
           status: 1,
@@ -1326,35 +1610,310 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
           quantity: 1,
           payout: 1,
           cost: 1,
+          rate: 1,
           paymentMethod: 1,
+          balanceAdjusted: 1,
+          feedAccountingModel: 1,
+          feedPeriod: 1,
+          product_id: 1,
+          productName: 1,
+          productSnapshot: 1,
+          unit: 1,
+          category: 1,
+          collectedBy: 1,
+          purchaseId: 1,
+          receiptSnapshot: 1,
           zone: 1,
           porterName: { $ifNull: ['$porterInfo.name', null] },
           porterId: '$porter_id',
+          recordedByName: { $ifNull: ['$recordedByInfo.name', null] },
+          recordedByEmail: { $ifNull: ['$recordedByInfo.email', null] },
+          recordedByRole: { $ifNull: ['$recordedByInfo.role', null] },
+          recordedById: '$createdBy',
+          adminId: '$admin_id',
           device_id: 1,
+          device_seq_num: 1,
+          entryMethod: 1,
+          idempotency_key: 1,
+          qr_hash: 1,
+          digital_signature: 1,
+          clientRateSnapshot: 1,
+          clientRateVersionId: 1,
+          clientId: 1,
+          rate_version_id: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          metadata: 1,
+          returnRevision: 1,
+          walletBalanceBefore: '$wallet_balance_before',
+          walletBalanceAfter: '$wallet_balance_after',
+          productInfoName: { $ifNull: ['$productInfo.name', null] },
+          productInfoUnit: { $ifNull: ['$productInfo.unit', null] },
+          productInfoCategory: { $ifNull: ['$productInfo.category', null] },
         },
       },
     ]);
 
-    const cleanTransactions = transactions.map((tx) => ({
-      id: tx._id?.toString(),
-      receipt: tx.receipt || '',
-      receiptNum: tx.receipt || '',
-      date: tx.date,
-      timestamp: tx.date,
-      recordedAt: tx.date,
-      collectionDate: tx.collectionDate || null,
-      collectionShift: tx.collectionShift || null,
-      status: tx.status || 'completed',
-      event: tx.type === 'milk' ? 'Milk Delivery' : 'Feed Purchase',
-      litres: tx.litres || 0,
-      quantity: tx.quantity || 0,
-      amount: tx.type === 'milk' ? tx.payout || 0 : tx.cost || 0,
-      payout: tx.payout || 0,
-      paymentMethod: tx.paymentMethod || 'balance',
-      zone: tx.zone || '',
-      porter: tx.porterName || 'Unknown',
-      device_id: tx.device_id,
+    const cleanTransactions = transactions.map((tx) => {
+      const id = tx._id?.toString();
+      const isMilk = tx.type === 'milk';
+      const isFeed = tx.type === 'feed';
+      const txAllocations = allocationsByTransaction.get(id) || [];
+      const txDebtSummary = summarizeFeedAllocations(txAllocations);
+      const accountingModel = isFeed
+        ? (tx.feedAccountingModel === FEED_ACCOUNTING_MODELS.DEFERRED_DEBT
+            ? FEED_ACCOUNTING_MODELS.DEFERRED_DEBT
+            : (tx.paymentMethod === 'cash'
+                ? FEED_ACCOUNTING_MODELS.CASH_SALE
+                : FEED_ACCOUNTING_MODELS.LEGACY_WALLET_DEBIT))
+        : null;
+      const deferredDebt = accountingModel === FEED_ACCOUNTING_MODELS.DEFERRED_DEBT;
+      const quantity = Number(tx.quantity) || 0;
+      const cost = Number(tx.cost) || 0;
+      const productName = tx.productName || tx.productSnapshot?.productName || tx.productInfoName || null;
+      const unit = tx.unit || tx.productSnapshot?.unit || tx.productInfoUnit || null;
+      const category = tx.category || tx.productSnapshot?.category || tx.productInfoCategory || null;
+      const unitPrice = isFeed
+        ? (tx.receiptSnapshot?.items?.length === 1 && tx.receiptSnapshot.items[0]?.unitPrice != null
+            ? Number(tx.receiptSnapshot.items[0].unitPrice)
+            : (quantity > 0 ? round2(cost / quantity) : null))
+        : null;
+      const cleaner = {
+        id,
+        transactionId: id,
+        receipt: tx.receipt || '',
+        receiptNum: tx.receipt || '',
+        date: tx.date,
+        timestamp: tx.date,
+        recordedAt: tx.date,
+        timestampLocal: tx.timestampLocal || null,
+        timestampServer: tx.timestampServer || null,
+        collectionDate: tx.collectionDate || null,
+        collectionShift: tx.collectionShift || null,
+        status: tx.status || 'completed',
+        type: tx.type,
+        event: isMilk ? 'Milk Delivery' : 'Feed Purchase',
+        litres: tx.litres || 0,
+        quantity,
+        amount: isMilk ? tx.payout || 0 : cost,
+        payout: tx.payout || 0,
+        cost,
+        rate: tx.rate ?? tx.receiptSnapshot?.rate ?? null,
+        paymentMethod: tx.paymentMethod || 'balance',
+        balanceAdjusted: tx.balanceAdjusted === true,
+        walletBalanceBefore: tx.walletBalanceBefore ?? null,
+        walletBalanceAfter: tx.walletBalanceAfter ?? null,
+        zone: tx.zone || '',
+        porterId: tx.porterId || null,
+        porterName: tx.porterName || null,
+        porter: tx.porterName || null,
+        collectedBy: isMilk
+          ? (tx.porterName || tx.collectedBy || null)
+          : (tx.collectedBy || null),
+        collectedByRole: isMilk
+          ? (tx.porterName ? 'Porter' : (tx.collectedBy ? 'Collector' : null))
+          : (tx.collectedBy ? 'Feed recipient' : null),
+        recordedBy: tx.recordedByName || null,
+        recordedByEmail: tx.recordedByEmail || null,
+        recordedByRole: tx.recordedByRole || null,
+        recordedById: tx.recordedById ? String(tx.recordedById) : null,
+        adminId: tx.adminId ? String(tx.adminId) : null,
+        deviceId: tx.device_id || null,
+        device_id: tx.device_id || null,
+        deviceSeqNum: tx.device_seq_num ?? null,
+        entryMethod: tx.entryMethod || null,
+        idempotencyKey: tx.idempotency_key || null,
+        qrHash: tx.qr_hash || null,
+        hasDigitalSignature: Boolean(tx.digital_signature),
+        clientRateSnapshot: tx.clientRateSnapshot ?? null,
+        clientRateVersionId: tx.clientRateVersionId || null,
+        clientId: tx.clientId || null,
+        rateVersionId: tx.rate_version_id ? String(tx.rate_version_id) : null,
+        createdAt: tx.createdAt || null,
+        updatedAt: tx.updatedAt || null,
+        corrected: Boolean(tx.metadata?.correctedAt),
+        correctionCount: Array.isArray(tx.metadata?.corrections)
+          ? tx.metadata.corrections.length
+          : 0,
+      };
+      if (isMilk) {
+        return cleaner;
+      }
+      if (isFeed) {
+        const item = {
+          transactionId: id,
+          productId: tx.product_id ? String(tx.product_id) : null,
+          productName,
+          category,
+          quantity,
+          unit,
+          unitPrice,
+          lineTotal: cost,
+        };
+        const debt = {
+          accountingModel,
+          walletDebited: accountingModel === FEED_ACCOUNTING_MODELS.LEGACY_WALLET_DEBIT,
+          walletUnchanged: accountingModel !== FEED_ACCOUNTING_MODELS.LEGACY_WALLET_DEBIT,
+          outstandingAmount: deferredDebt ? txDebtSummary.deferredOutstandingAmount : 0,
+          allocatedAmount: deferredDebt ? txDebtSummary.deferredAllocatedAmount : txDebtSummary.legacyAllocatedAmount,
+          recoveredAmount: deferredDebt ? txDebtSummary.deferredRecoveredAmount : txDebtSummary.legacyRecoveredAmount,
+          reversedAmount: deferredDebt ? txDebtSummary.deferredReversedAmount : txDebtSummary.reversedAmount,
+          outstandingFeedDebt: deferredDebt ? txDebtSummary.outstandingAmount : 0,
+          recoveryPeriod: txDebtSummary.recoveryPeriod,
+          nextRecoveryPeriod: txDebtSummary.nextRecoveryPeriod,
+          recoveryPeriods: txDebtSummary.recoveryPeriods,
+          allocations: txDebtSummary.allocations,
+        };
+        return {
+          ...cleaner,
+          purchaseId: tx.purchaseId ? String(tx.purchaseId) : null,
+          feedAccountingModel: accountingModel,
+          deferredDebt,
+          feedPeriod: tx.feedPeriod || null,
+          businessDate: tx.feedPeriod?.businessDate || tx.collectionDate || null,
+          productId: item.productId,
+          productName,
+          unit,
+          category,
+          unitPrice,
+          lineTotal: cost,
+          item,
+          feedItem: item,
+          outstandingFeedDebt: deferredDebt ? txDebtSummary.outstandingAmount : 0,
+          debt,
+          recoveryPeriod: txDebtSummary.recoveryPeriod,
+          allocations: txDebtSummary.allocations,
+        };
+      }
+      return cleaner;
+    });
+
+    // Group feed sale lines into purchases so items, quantities, prices,
+    // totals, issuer/recorder and debt/recovery are readable as one event.
+    const feedPurchaseMap = new Map();
+    for (const tx of cleanTransactions) {
+      if (tx.type !== 'feed') continue;
+      const key = tx.purchaseId || tx.receiptNum || tx.id;
+      if (!feedPurchaseMap.has(key)) {
+        feedPurchaseMap.set(key, {
+          id: key,
+          purchaseId: tx.purchaseId || null,
+          receiptNumber: tx.receiptNum || null,
+          transactionIds: [],
+          businessDate: tx.businessDate || tx.collectionDate || null,
+          collectionDate: tx.collectionDate || null,
+          collectionShift: tx.collectionShift || null,
+          postedAt: tx.timestampServer || tx.createdAt || tx.date || null,
+          feedPeriod: tx.feedPeriod || null,
+          paymentMethod: tx.paymentMethod,
+          feedAccountingModel: tx.feedAccountingModel,
+          walletUnchanged: tx.debt?.walletUnchanged !== false,
+          status: tx.status,
+          items: [],
+          totalAmount: 0,
+          totalQuantity: 0,
+          collectedBy: tx.collectedBy || null,
+          collectedByRole: tx.collectedByRole || null,
+          recordedBy: tx.recordedBy || null,
+          recordedByRole: tx.recordedByRole || null,
+          recordedById: tx.recordedById || null,
+          deviceId: tx.deviceId || null,
+          deviceSeqNum: tx.deviceSeqNum ?? null,
+          entryMethod: tx.entryMethod || null,
+          idempotencyKey: tx.idempotencyKey || null,
+          timestampLocal: tx.timestampLocal || null,
+          timestampServer: tx.timestampServer || null,
+          createdAt: tx.createdAt || null,
+          rawAllocations: [],
+        });
+      }
+      const group = feedPurchaseMap.get(key);
+      group.transactionIds.push(tx.id);
+      group.items.push(tx.item);
+      group.totalAmount = round2(group.totalAmount + (Number(tx.cost) || 0));
+      group.totalQuantity = round2(group.totalQuantity + (Number(tx.quantity) || 0));
+      if (!group.collectedBy && tx.collectedBy) group.collectedBy = tx.collectedBy;
+      if (!group.collectedByRole && tx.collectedByRole) group.collectedByRole = tx.collectedByRole;
+      if (!group.recordedBy && tx.recordedBy) {
+        group.recordedBy = tx.recordedBy;
+        group.recordedByRole = tx.recordedByRole;
+        group.recordedById = tx.recordedById;
+      }
+      if (!group.deviceId && tx.deviceId) group.deviceId = tx.deviceId;
+      if (group.deviceSeqNum == null && tx.deviceSeqNum != null) group.deviceSeqNum = tx.deviceSeqNum;
+      if (!group.entryMethod && tx.entryMethod) group.entryMethod = tx.entryMethod;
+      if (!group.idempotencyKey && tx.idempotencyKey) group.idempotencyKey = tx.idempotencyKey;
+      if (!group.timestampLocal && tx.timestampLocal) group.timestampLocal = tx.timestampLocal;
+      if (!group.timestampServer && tx.timestampServer) group.timestampServer = tx.timestampServer;
+      if (!group.createdAt && tx.createdAt) group.createdAt = tx.createdAt;
+      group.rawAllocations.push(...(allocationsByTransaction.get(tx.id) || []));
+    }
+    const feedPurchases = [...feedPurchaseMap.values()].map((group) => {
+      const summaryForPurchase = summarizeFeedAllocations(group.rawAllocations);
+      const deferred = group.feedAccountingModel === FEED_ACCOUNTING_MODELS.DEFERRED_DEBT;
+      const { rawAllocations, ...rest } = group;
+      return {
+        ...rest,
+        debt: {
+          accountingModel: group.feedAccountingModel,
+          walletDebited: group.feedAccountingModel === FEED_ACCOUNTING_MODELS.LEGACY_WALLET_DEBIT,
+          walletUnchanged: group.feedAccountingModel !== FEED_ACCOUNTING_MODELS.LEGACY_WALLET_DEBIT,
+          outstandingAmount: deferred ? summaryForPurchase.deferredOutstandingAmount : 0,
+          allocatedAmount: deferred
+            ? summaryForPurchase.deferredAllocatedAmount
+            : summaryForPurchase.legacyAllocatedAmount,
+          recoveredAmount: deferred
+            ? summaryForPurchase.deferredRecoveredAmount
+            : summaryForPurchase.legacyRecoveredAmount,
+          reversedAmount: deferred
+            ? summaryForPurchase.deferredReversedAmount
+            : summaryForPurchase.reversedAmount,
+          outstandingFeedDebt: deferred ? summaryForPurchase.outstandingAmount : 0,
+          recoveryPeriod: summaryForPurchase.recoveryPeriod,
+          nextRecoveryPeriod: summaryForPurchase.nextRecoveryPeriod,
+          recoveryPeriods: summaryForPurchase.recoveryPeriods,
+          allocations: summaryForPurchase.allocations,
+        },
+        outstandingFeedDebt: deferred ? summaryForPurchase.outstandingAmount : 0,
+        recoveryPeriod: summaryForPurchase.recoveryPeriod,
+      };
+    });
+
+    const milkCollections = cleanTransactions.filter((tx) => tx.type === 'milk');
+    const auditEntries = cleanTransactions.map((tx) => ({
+      transactionId: tx.id,
+      receiptNumber: tx.receiptNum,
+      type: tx.type,
+      status: tx.status,
+      collectionDate: tx.collectionDate,
+      collectionShift: tx.collectionShift,
+      recordedBy: tx.recordedBy,
+      recordedById: tx.recordedById,
+      recordedByRole: tx.recordedByRole,
+      collectedBy: tx.collectedBy,
+      deviceId: tx.deviceId,
+      deviceSeqNum: tx.deviceSeqNum,
+      entryMethod: tx.entryMethod,
+      idempotencyKey: tx.idempotencyKey,
+      hasQrHash: Boolean(tx.qrHash),
+      hasDigitalSignature: tx.hasDigitalSignature,
+      timestampLocal: tx.timestampLocal,
+      timestampServer: tx.timestampServer,
+      createdAt: tx.createdAt,
+      updatedAt: tx.updatedAt,
+      corrected: tx.corrected,
+      correctionCount: tx.correctionCount,
     }));
+    const auditRecorders = [...new Set(
+      auditEntries
+        .filter((entry) => entry.recordedBy)
+        .map((entry) => `${entry.recordedBy}${entry.recordedByRole ? ` (${entry.recordedByRole})` : ''}`)
+    )];
+    const auditDevices = [...new Set(
+      auditEntries
+        .filter((entry) => entry.deviceId)
+        .map((entry) => entry.deviceId)
+    )];
 
     // Lifetime net position style: credits - feed - real deductions - settlements paid
     const netEarnings =
@@ -1402,6 +1961,31 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
         lastDelivery: milkStats.lastDelivery,
         feedPurchases: feedStats.count,
         totalFeedQuantity: feedStats.totalQuantity,
+        feedPurchaseTotal: round2(feedStats.totalCost || 0),
+        feedWalletDebits: round2(summary.feedCost || 0),
+        deferredFeedDebtOutstanding: feedDebtSummary.deferredOutstandingAmount,
+        feedDebtAllocated: feedDebtSummary.deferredAllocatedAmount,
+        feedDebtRecovered: feedDebtSummary.deferredRecoveredAmount,
+        feedDebtReversed: feedDebtSummary.deferredReversedAmount,
+        legacyFeedDebtAllocated: feedDebtSummary.legacyAllocatedAmount,
+        legacyFeedDebtRecovered: feedDebtSummary.legacyRecoveredAmount,
+        feedRecoveryPeriod: feedDebtSummary.recoveryPeriod,
+        monthFeedPurchases: monthFeedStats.count || 0,
+        monthFeedPurchaseTotal: round2(monthFeedStats.totalCost || 0),
+        monthDeferredFeedDebt: round2(monthFeedStats.deferredCost || 0),
+        monthFeedWalletDebits: round2(monthMoney.feedCost || 0),
+        adjustments: {
+          bonuses: summary.bonuses || 0,
+          penalties: summary.penalties || 0,
+          loans: summary.loans || 0,
+          interest: summary.interest || 0,
+          manualAdjustments: summary.manualAdjustments || 0,
+        },
+        payouts: {
+          settlementDeductions: summary.settlementDeductions || 0,
+          monthSettlements: monthMoney.settlements || 0,
+          lifetimeSettlements,
+        },
         totalTransactions,
         // this month
         monthMilkIncome: monthMoney.milkIncome || 0,
@@ -1441,8 +2025,51 @@ const getFarmerHistory = async (farmerIdentifier, limitOrOptions = 50, cooperati
           (summary.manualAdjustments < 0 ? Math.abs(summary.manualAdjustments) : 0),
         closingBalance: currentBalance,
       },
-      // Primary money history
+      // Primary money history (wallet-only; feed debt is never a ledger row).
       ledgerHistory: formattedLedgerHistory,
+      wallet: {
+        balance: currentBalance,
+        status,
+        openingBalance,
+        statement: {
+          openingBalance,
+          credits:
+            summary.milkIncome +
+            summary.bonuses +
+            (summary.manualAdjustments > 0 ? summary.manualAdjustments : 0),
+          debits:
+            summary.feedCost +
+            summary.settlementDeductions +
+            summary.penalties +
+            summary.loans +
+            summary.interest +
+            (summary.manualAdjustments < 0 ? Math.abs(summary.manualAdjustments) : 0),
+          closingBalance: currentBalance,
+        },
+        ledgerHistory: formattedLedgerHistory,
+      },
+      feedAccountingModelNote: 'Deferred feed debt is tracked in the feed allocation subledger and is separate from wallet ledger rows',
+      feedDebt: {
+        ...feedDebtSummary,
+        outstandingAmount: feedDebtSummary.deferredOutstandingAmount,
+        allocationCount: feedAllocations.length,
+        note: 'Deferred feed debt is recovered in settlement and never added as an artificial wallet ledger row',
+      },
+      feedPurchases,
+      milkCollections,
+      audit: {
+        generatedAt: new Date().toISOString(),
+        period: {
+          startDate: startDate || null,
+          endDate: endDate || null,
+        },
+        transactionCount: cleanTransactions.length,
+        feedPurchaseCount: feedPurchases.length,
+        milkCollectionCount: milkCollections.length,
+        recorders: auditRecorders,
+        devices: auditDevices,
+        entries: auditEntries,
+      },
       // Secondary operational list used by the Android farmer history screen.
       transactions: cleanTransactions,
       pagination: {
@@ -1467,5 +2094,6 @@ module.exports = {
   generateServerSeqNum,
   checkDailyFraudLimit,
   queueMilkReceiptSmsForTransaction,
+  queueFeedReceiptSmsForTransaction,
   attachSmsStatusToSyncResults,
 };

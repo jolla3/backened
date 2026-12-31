@@ -319,6 +319,7 @@ const buildEntitlementDraft = ({
   period,
   priorDebtCarry = 0,
   feedRecovery = 0,
+  deferredFeedRecovery = 0,
   appliedAllocationIds = [],
 }) => {
   const openingDebtCarryRaw = priorDebtCarry > 0 ? -priorDebtCarry : 0;
@@ -336,6 +337,7 @@ const buildEntitlementDraft = ({
     entitlement,
     openingDebtCarry: entitlement.openingDebtCarry,
     feedRecovery: entitlement.feedRecovery,
+    deferredFeedRecovery: round2(Math.max(0, Number(deferredFeedRecovery) || 0)),
     appliedAllocationIds,
     hadActivity,
   };
@@ -348,6 +350,7 @@ const computeFarmerV2Draft = async ({
   month,
   session,
   feedRecoveryOverride = null,
+  deferredFeedRecoveryOverride = null,
   allocationIdsOverride = null,
 }) => {
   const coopId = requireCooperativeId(cooperativeId);
@@ -363,9 +366,11 @@ const computeFarmerV2Draft = async ({
   const period = buildV2PeriodFromTypes(types);
 
   let feedRecovery = 0;
+  let deferredFeedRecovery = 0;
   let appliedAllocationIds = [];
   if (feedRecoveryOverride != null) {
     feedRecovery = round2(feedRecoveryOverride);
+    deferredFeedRecovery = round2(Math.max(0, Number(deferredFeedRecoveryOverride) || 0));
     appliedAllocationIds = allocationIdsOverride || [];
   } else {
     const planned = await loadPlannedAllocationsByFarmer({
@@ -377,6 +382,7 @@ const computeFarmerV2Draft = async ({
     });
     const entry = planned.get(farmerId.toString());
     feedRecovery = round2(entry?.totalDelta || 0);
+    deferredFeedRecovery = round2(Math.max(0, Number(entry?.deferredRecovery) || 0));
     appliedAllocationIds = (entry?.allocations || []).map((a) => a._id);
   }
 
@@ -390,6 +396,7 @@ const computeFarmerV2Draft = async ({
     period,
     priorDebtCarry: prior.debtCarry,
     feedRecovery,
+    deferredFeedRecovery,
     appliedAllocationIds,
   });
   return {
@@ -437,6 +444,7 @@ const buildV2LegacyFields = (draft) => {
     otherDeductions: entitlement.otherDeductions,
     settlementEntitlement: entitlement.settlementEntitlement,
     settlementAmount: entitlement.settlementAmount,
+    deferredFeedRecovery: round2(Math.max(0, Number(draft.deferredFeedRecovery) || 0)),
     debtCarry: entitlement.debtCarry,
     appliedAllocationIds: draft.appliedAllocationIds || [],
     lockedAt: null,
@@ -696,12 +704,14 @@ const generateSettlements = async (cooperativeId, year, month, userId, ip = null
         const period = buildV2PeriodFromTypes(types);
         const planned = plannedByFarmer.get(idStr);
         const feedRecovery = round2(planned?.totalDelta || 0);
+        const deferredFeedRecovery = round2(Math.max(0, Number(planned?.deferredRecovery) || 0));
         const appliedAllocationIds = (planned?.allocations || []).map((a) => a._id);
         const priorDebtCarry = round2(priorByFarmer.get(idStr)?.debtCarry || 0);
         const built = buildEntitlementDraft({
           period,
           priorDebtCarry,
           feedRecovery,
+          deferredFeedRecovery,
           appliedAllocationIds,
         });
         if (!built.hadActivity) {
@@ -1109,15 +1119,22 @@ const settleBatch = async (batchId, userId, cooperativeId, ip = null) => {
         month: lockedBatch.month,
         session,
         feedRecoveryOverride: claim.feedRecovery,
+        deferredFeedRecoveryOverride: claim.deferredFeedRecovery,
         allocationIdsOverride: claim.ids,
       });
       const legacy = buildV2LegacyFields(draft);
       const settlementAmount = draft.entitlement.settlementAmount;
+      const deferredFeedRecovery = round2(
+        Math.max(0, Number(draft.deferredFeedRecovery) || 0)
+      );
+      // The single SETTLEMENT transfer moves the liability amount S plus any
+      // applied deferred feed recovery that was never debited at purchase.
+      // Feed debt stays in the allocation subledger; no artificial feed wallet
+      // row is created and the transfer remains uncapped by the live wallet.
+      const walletTransferAmount = round2(settlementAmount + deferredFeedRecovery);
 
       let ledgerEntryId = null;
-      if (settlementAmount > 0) {
-        // Full S transfer, never capped by live wallet. Later-period feed has
-        // already reduced W; the transfer may therefore leave W negative.
+      if (walletTransferAmount > 0) {
         const posted = await postWalletMovements({
           cooperativeId: coopId,
           farmerId: settlement.farmerId,
@@ -1129,7 +1146,7 @@ const settleBatch = async (batchId, userId, cooperativeId, ip = null) => {
             settlementId: settlement._id,
             batchId: lockedBatch._id,
             type: 'SETTLEMENT',
-            amount: -settlementAmount,
+            amount: -walletTransferAmount,
             description: `Settlement transfer ${settlement.settlementNumber}`,
             reference: settlement.settlementNumber,
             createdBy: userId,
@@ -1141,11 +1158,13 @@ const settleBatch = async (batchId, userId, cooperativeId, ip = null) => {
               openingDebtCarry: draft.openingDebtCarry,
               milkEarnings: draft.entitlement.milkEarnings,
               feedRecovery: draft.entitlement.feedRecovery,
+              deferredFeedRecovery,
               otherDeductions: draft.entitlement.otherDeductions,
               settlementEntitlement: draft.entitlement.settlementEntitlement,
               settlementAmount,
+              walletTransferAmount,
               debtCarry: draft.entitlement.debtCarry,
-              note: 'Wallet-to-settlement-liability transfer; not a cash payment',
+              note: 'Wallet-to-settlement-liability transfer plus deferred feed debt recovery; not a cash payment',
             },
             timestamp: new Date(),
           }],

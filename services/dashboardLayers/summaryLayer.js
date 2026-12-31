@@ -215,7 +215,10 @@ const getSummary = async (cooperativeId) => {
     // Note: Ledger.amount is negative for debits, positive for credits,
     // so summing is mathematically correct for net movement.
     const milkCreditsToday = todayLedger.find(l => l._id === 'MILK_CREDIT')?.total || 0;
-    const feedDebitsToday = todayLedger.find(l => l._id === 'FEED_DEBIT')?.total || 0;
+    // Legacy FEED_DEBIT rows only: deferred feed debt never posts a wallet
+    // movement, so it is intentionally excluded from today's net wallet change.
+    const legacyFeedWalletDebitsToday = todayLedger.find(l => l._id === 'FEED_DEBIT')?.total || 0;
+    const feedDebitsToday = legacyFeedWalletDebitsToday;
     const settlementDebitsToday = (todayLedger.find(l => l._id === 'SETTLEMENT')?.total || 0)
       + (todayLedger.find(l => l._id === 'SETTLEMENT_DEBIT')?.total || 0);
     const netWalletMovementToday = milkCreditsToday + feedDebitsToday + settlementDebitsToday;
@@ -336,6 +339,7 @@ const getSummary = async (cooperativeId) => {
         farmersToPay,
         farmersInDebt,
         netWalletMovementToday: Math.round(netWalletMovementToday),
+        legacyFeedWalletDebitsToday: Math.round(legacyFeedWalletDebitsToday),
         settlementStatus,
       },
       operations: {
@@ -403,6 +407,7 @@ const getDefaultSummary = () => ({
     netPayable: 0,
     farmersToPay: 0,
     farmersInDebt: 0,
+    legacyFeedWalletDebitsToday: 0,
     netWalletMovementToday: 0,
     settlementStatus: 'unknown',
   },

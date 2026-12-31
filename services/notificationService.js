@@ -287,6 +287,11 @@ const sendFeedTransactionNotification = async ({
   cooperativeName,
   newBalance,
   adminId = null,
+  feedAccountingModel = null,
+  walletUnchanged = null,
+  outstandingFeedDebt = null,
+  recoveryPeriodLabel = null,
+  recoveryPeriod = null,
 }) => {
   if (!farmerId) throw new Error('Farmer ID is required');
   if (!cooperativeId) throw new Error('Cooperative ID is required');
@@ -325,8 +330,14 @@ const sendFeedTransactionNotification = async ({
   }
 
   const idempotencyKey = `feed_purchase:${cooperativeId}:${transactionId}`;
+  const resolvedRecoveryLabel =
+    recoveryPeriodLabel ||
+    (typeof recoveryPeriod === 'string' ? recoveryPeriod : recoveryPeriod?.label) ||
+    null;
 
-  // Call smsService with the resolved phone and name
+  // Call smsService with the resolved phone and name. New balance feed sales
+  // are deferred debt by default; callers may explicitly pass
+  // feedAccountingModel='LEGACY_WALLET_DEBIT' only for historical wording.
   const result = await smsService.sendFeedTransactionNotification({
     farmerPhone: normalizedPhone,
     farmerName: farmer.name || 'Farmer',
@@ -339,6 +350,10 @@ const sendFeedTransactionNotification = async ({
     newBalance: Number(newBalance),
     cooperativeId,
     idempotencyKey,
+    feedAccountingModel: feedAccountingModel || 'DEFERRED_DEBT',
+    walletUnchanged: walletUnchanged == null ? true : walletUnchanged,
+    outstandingFeedDebt: outstandingFeedDebt == null ? Number(totalCost) : Number(outstandingFeedDebt),
+    recoveryPeriodLabel: resolvedRecoveryLabel || 'next milk settlement',
     metadata: {
       notificationType: 'feed_purchase',
       transactionId,
