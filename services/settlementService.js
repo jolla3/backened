@@ -22,6 +22,7 @@ const Cooperative = require('../models/cooperative');
 const AuditLog = require('../models/auditLog');
 const FeedRecoveryAllocation = require('../models/feedRecoveryAllocation');
 const logger = require('../utils/logger');
+const { serializeErrorForLog } = require('../utils/logRedaction');
 const {
   WALLET_TYPES,
   MILK_EARNING_TYPES,
@@ -31,7 +32,6 @@ const { postWalletMovements, runWalletTransaction } = require('../utils/walletLe
 const {
   assertPeriodNotLocked,
   ensurePeriodGuard,
-  lockSettlementBatch,
   PeriodLockedError,
 } = require('../utils/settlementPeriodGuard');
 const {
@@ -58,6 +58,43 @@ const SETTLEMENT_NUMBER_MAX_ATTEMPTS = 8;
 const TX_OPTS = {
   readConcern: { level: 'snapshot' },
   writeConcern: { w: 'majority' },
+};
+
+const SETTLEMENT_PENDING_STATUSES = ['GENERATED', 'MISMATCH', 'OVERRIDE_REQUESTED'];
+const SETTLEMENT_LOCKABLE_BATCH_STATUSES = ['GENERATED', 'APPROVED', 'PARTIALLY_SETTLED'];
+const SETTLEMENT_RESUMABLE_BATCH_STATUSES = ['SETTLING', 'PARTIALLY_SETTLED'];
+
+const settlementTxContext = ({
+  operation,
+  phase,
+  batchId = null,
+  cooperativeId = null,
+  userId = null,
+  correlationId = null,
+  settlementId = null,
+  farmerId = null,
+}) => ({
+  operation,
+  phase,
+  correlationId: correlationId || null,
+  ...(batchId != null ? { batchId: String(batchId) } : {}),
+  ...(cooperativeId != null ? { cooperativeId: String(cooperativeId) } : {}),
+  ...(userId != null ? { userId: String(userId) } : {}),
+  ...(settlementId != null ? { settlementId: String(settlementId) } : {}),
+  ...(farmerId != null ? { farmerId: String(farmerId) } : {}),
+});
+
+const annotateSettlementError = (error, context) => {
+  if (!error || typeof error !== 'object') return error;
+  try {
+    error.settlementContext = {
+      ...(error.settlementContext || {}),
+      ...context,
+    };
+  } catch {
+    // best-effort diagnostics; never replace the original error
+  }
+  return error;
 };
 
 const makeServiceError = (message, code, statusCode = 409, extra = {}) => {
@@ -522,21 +559,33 @@ const getOrCreateBatch = async (cooperativeId, year, month, bounds, userId, sess
 
 const createAuditLog = async (userId, action, metadata, ip, session = null) => {
   if (!AuditLog) return;
+  const doc = {
+    userId,
+    action,
+    metadata,
+    ipAddress: ip,
+    timestamp: new Date(),
+  };
   try {
-    const doc = new AuditLog({
-      userId,
-      action,
-      metadata,
-      ipAddress: ip,
-      timestamp: new Date(),
-    });
-    if (session) {
-      await doc.save({ session });
+    if (typeof AuditLog.create === 'function') {
+      await AuditLog.create([doc], session ? { session } : {});
     } else {
-      await doc.save();
+      const auditDoc = new AuditLog(doc);
+      if (session) await auditDoc.save({ session });
+      else await auditDoc.save();
     }
-  } catch (e) {
-    logger.warn('Audit log failed', { action, error: e.message });
+  } catch (error) {
+    // A transactional audit row is part of the accounting write. Never swallow
+    // its failure or the business mutation could commit without a trail.
+    logger.error('Audit log write failed', {
+      action,
+      correlationId: metadata?.correlationId || null,
+      batchId: metadata?.batchId != null ? String(metadata.batchId) : null,
+      settlementId: metadata?.settlementId != null ? String(metadata.settlementId) : null,
+      cooperativeId: metadata?.cooperativeId != null ? String(metadata.cooperativeId) : null,
+      error: serializeErrorForLog(error),
+    });
+    throw error;
   }
 };
 
@@ -579,10 +628,11 @@ const buildSettlementDoc = ({
 };
 
 // ─── Generate ────────────────────────────────────────────────
-const generateSettlements = async (cooperativeId, year, month, userId, ip = null) => {
+const generateSettlements = async (cooperativeId, year, month, userId, ip = null, options = {}) => {
   const coopId = requireCooperativeId(cooperativeId);
   const y = Number(year);
   const m = Number(month);
+  const correlationId = options?.correlationId || null;
   if (!Number.isInteger(y) || !Number.isInteger(m) || m < 1 || m > 12) {
     throw makeServiceError('A valid year and month are required', 'INVALID_PERIOD', 400);
   }
@@ -827,26 +877,45 @@ const generateSettlements = async (cooperativeId, year, month, userId, ip = null
           totalPayableToFarmers: summary.totalPayableToFarmers,
           totalOwedByFarmers: summary.totalOwedByFarmers,
           accountingVersion: 2,
+          correlationId: correlationId || null,
         },
         ip,
         session
       );
 
       return { success: true, batch, settlements, count: settlements.length, summary };
-    }, { maxAttempts: 3, txOptions: TX_OPTS });
+    }, {
+      maxAttempts: 3,
+      txOptions: TX_OPTS,
+      context: settlementTxContext({
+        operation: 'generateSettlements',
+        phase: 'generate',
+        cooperativeId: coopId,
+        userId,
+        correlationId,
+      }),
+    });
   } catch (error) {
+    annotateSettlementError(error, {
+      operation: 'generateSettlements',
+      phase: 'generate',
+      cooperativeId: String(coopId),
+      userId: userId != null ? String(userId) : null,
+      correlationId,
+    });
     logger.error('Generate settlements error', {
-      error: error.message,
-      stack: error.stack,
-      cooperativeId: String(cooperativeId),
+      cooperativeId: String(coopId),
+      correlationId,
+      error: serializeErrorForLog(error),
     });
     throw error;
   }
 };
 
 // ─── Approve ─────────────────────────────────────────────────
-const approveBatch = async (batchId, userId, cooperativeId, ip = null) => {
+const approveBatch = async (batchId, userId, cooperativeId, ip = null, options = {}) => {
   const coopId = requireCooperativeId(cooperativeId);
+  const correlationId = options?.correlationId || null;
   return runWalletTransaction(async (session) => {
     const batch = await SettlementBatch.findOne({
       _id: batchId,
@@ -885,389 +954,671 @@ const approveBatch = async (batchId, userId, cooperativeId, ip = null) => {
         year: batch.year,
         month: batch.month,
         totalPayableToFarmers: batch.totalPayableToFarmers ?? batch.totalPayable,
+        correlationId: correlationId || null,
       },
       ip,
       session
     );
 
     return { success: true, batch: approved };
-  }, { maxAttempts: 3, txOptions: TX_OPTS });
+  }, {
+    maxAttempts: 3,
+    txOptions: TX_OPTS,
+    context: settlementTxContext({
+      operation: 'approveBatch',
+      phase: 'approve',
+      batchId,
+      cooperativeId: coopId,
+      userId,
+      correlationId,
+    }),
+  });
 };
 
 // ─── Settle / lock ───────────────────────────────────────────
-const settleBatch = async (batchId, userId, cooperativeId, ip = null) => {
-  const coopId = requireCooperativeId(cooperativeId);
-  return runWalletTransaction(async (session) => {
-    let batch = await SettlementBatch.findOne({
-      _id: batchId,
+const buildSettlementReplayResult = (batch, settlements) => ({
+  success: true,
+  batch,
+  settlements,
+  settledCount: settlements.filter((s) => s.status === 'SETTLED').length,
+  mismatchCount: settlements.filter((s) => s.status === 'MISMATCH').length,
+  totalPayableToFarmers: round2(
+    settlements
+      .filter((s) => s.status === 'SETTLED')
+      .reduce((sum, s) => sum + Number(s.settlementAmount || 0), 0)
+  ),
+  totalOwedByFarmers: round2(
+    settlements
+      .filter((s) => s.status === 'SETTLED')
+      .reduce((sum, s) => sum + Number(s.debtCarry || 0), 0)
+  ),
+  idempotentReplay: true,
+});
+
+// Ensure a settlement exists for any farmer with a planned allocation added
+// after generation but before the batch lock. Runs in the same short lock
+// transaction that writes SETTLING, so allocations and the lock serialize on
+// the shared SettlementBatch guard row.
+const ensureSettlementsForPlannedAllocations = async ({
+  batch,
+  cooperativeId,
+  userId,
+  session,
+}) => {
+  const coopId = cooperativeId;
+  const existingForBatch = await Settlement.find({
+    batchId: batch._id,
+    cooperativeId: coopId,
+  }).session(session).lean();
+  const existingFarmerIds = new Set(existingForBatch.map((s) => String(s.farmerId)));
+  const plannedAllocations = await FeedRecoveryAllocation.find({
+    cooperativeId: coopId,
+    year: batch.year,
+    month: batch.month,
+    status: 'PLANNED',
+  })
+    .select('farmerId')
+    .session(session)
+    .lean();
+  const missingFarmerIds = [
+    ...new Set(
+      plannedAllocations
+        .map((a) => String(a.farmerId))
+        .filter((id) => !existingFarmerIds.has(id))
+    ),
+  ];
+  if (missingFarmerIds.length === 0) return 0;
+
+  const bounds = getPeriodBounds(batch.year, batch.month);
+  const farmers = await Farmer.find({
+    _id: { $in: missingFarmerIds },
+    cooperativeId: coopId,
+  }).session(session);
+  if (farmers.length === 0) return 0;
+  const numbers = await allocateSettlementNumbers(coopId, farmers.length, session);
+  const docs = [];
+  for (let i = 0; i < farmers.length; i += 1) {
+    const farmer = farmers[i];
+    const draft = await computeFarmerV2Draft({
+      cooperativeId: coopId,
+      farmerId: farmer._id,
+      year: batch.year,
+      month: batch.month,
+      session,
+    });
+    docs.push(
+      buildSettlementDoc({
+        cooperativeId: coopId,
+        batchId: batch._id,
+        farmer,
+        bounds,
+        year: batch.year,
+        month: batch.month,
+        draft,
+        settlementNumber: numbers[i],
+        userId,
+        generationAt: new Date(),
+      })
+    );
+  }
+  if (docs.length > 0) {
+    try {
+      await Settlement.insertMany(docs, { session, ordered: true });
+    } catch (error) {
+      if (error && error.code === 11000) {
+        throw retryableConflict('Settlement row inserted concurrently during lock; retry.');
+      }
+      throw error;
+    }
+  }
+  return docs.length;
+};
+
+// One farmer's settlement lock is atomic in its own short transaction:
+// allocation claims, SETTLEMENT journal row, Farmer projection and Settlement
+// transition commit or roll back together. Concurrent duplicate workers or
+// wallet writers only contend on this farmer and retry with fresh state.
+const settleSingleSettlement = async ({
+  settlementId,
+  batchId,
+  cooperativeId,
+  userId,
+  session,
+}) => {
+  const coopId = cooperativeId;
+  const settlement = await Settlement.findOne({
+    _id: settlementId,
+    cooperativeId: coopId,
+  }).session(session);
+  assertSettlementBelongsToCoop(settlement, coopId);
+  if (!SETTLEMENT_PENDING_STATUSES.includes(settlement.status)) {
+    return {
+      outcome: 'already_resolved',
+      status: settlement.status,
+      settlementId: settlement._id,
+    };
+  }
+  if (String(settlement.batchId) !== String(batchId)) {
+    throw retryableConflict('Settlement batch changed concurrently; retry.');
+  }
+
+  const farmer = await Farmer.findOne({
+    _id: settlement.farmerId,
+    cooperativeId: coopId,
+  })
+    .select('_id currentBalance lastLedgerId lastPostingSeq')
+    .session(session);
+  if (!farmer) throw makeServiceError(`Farmer ${settlement.farmerId} not found`, 'NOT_FOUND', 404);
+
+  const balanceSnapshot = createFarmerBalanceSnapshot(farmer.currentBalance);
+  const farmerCurrentBalance = balanceSnapshot.roundedBalance;
+  const lastLedger = await Ledger.findOne({
+    cooperativeId: coopId,
+    farmerId: settlement.farmerId,
+    type: { $in: WALLET_TYPES },
+  })
+    .sort({ postingSeq: -1, timestamp: -1, _id: -1 })
+    .select('runningBalance')
+    .session(session)
+    .lean();
+  const liveLedgerBalance = lastLedger ? round2(lastLedger.runningBalance) : 0;
+
+  if (!amountsMatch(farmerCurrentBalance, liveLedgerBalance)) {
+    // Wallet projection mismatch is an explicit reconciliation hold: do
+    // not claim recovery allocations or create liability for this row.
+    const diff = round2(liveLedgerBalance - farmerCurrentBalance);
+    const safeDraft = await computeFarmerV2Draft({
+      cooperativeId: coopId,
+      farmerId: settlement.farmerId,
+      year: settlement.year,
+      month: settlement.month,
+      session,
+    });
+    const mismatchLegacy = buildV2LegacyFields(safeDraft);
+    const updated = await Settlement.findOneAndUpdate(
+      { _id: settlement._id, cooperativeId: coopId, status: settlement.status },
+      {
+        $set: {
+          status: 'MISMATCH',
+          ...mismatchLegacy,
+          generationMismatch: true,
+          generationDifference: diff,
+          notes:
+            `Wallet mismatch: Farmer.currentBalance=${farmerCurrentBalance}, ` +
+            `liveLedgerBalance=${liveLedgerBalance}, diff=${diff}. ` +
+            'Reconcile projection before settlement lock.',
+        },
+      },
+      { returnDocument: 'after', session }
+    );
+    if (!updated) {
+      throw retryableConflict('Settlement row changed concurrently during mismatch check; retry.');
+    }
+    return { outcome: 'mismatch', settlementId: settlement._id };
+  }
+
+  // Claim every planned recovery allocation once. The conditional
+  // PLANNED -> APPLIED transition happens in the same transaction as the
+  // wallet transfer and settlement row lock.
+  const claim = await claimPlannedAllocations({
+    cooperativeId: coopId,
+    farmerId: settlement.farmerId,
+    year: settlement.year,
+    month: settlement.month,
+    settlementId: settlement._id,
+    batchId,
+    session,
+  });
+
+  const draft = await computeFarmerV2Draft({
+    cooperativeId: coopId,
+    farmerId: settlement.farmerId,
+    year: settlement.year,
+    month: settlement.month,
+    session,
+    feedRecoveryOverride: claim.feedRecovery,
+    deferredFeedRecoveryOverride: claim.deferredFeedRecovery,
+    allocationIdsOverride: claim.ids,
+  });
+  const legacy = buildV2LegacyFields(draft);
+  const settlementAmount = draft.entitlement.settlementAmount;
+  const deferredFeedRecovery = round2(
+    Math.max(0, Number(draft.deferredFeedRecovery) || 0)
+  );
+  // The single SETTLEMENT transfer moves the liability amount S plus any
+  // applied deferred feed recovery that was never debited at purchase.
+  // Feed debt stays in the allocation subledger; no artificial feed wallet
+  // row is created and the transfer remains uncapped by the live wallet.
+  const walletTransferAmount = round2(settlementAmount + deferredFeedRecovery);
+
+  let ledgerEntryId = null;
+  if (walletTransferAmount > 0) {
+    const posted = await postWalletMovements({
+      cooperativeId: coopId,
+      farmerId: settlement.farmerId,
+      session,
+      allowNegativeBalance: true,
+      conflictCode: 'FARMER_BALANCE_CONFLICT',
+      conflictMessage: `Farmer balance changed concurrently during settlement: ${settlement.farmerId}`,
+      movements: [{
+        settlementId: settlement._id,
+        batchId,
+        type: 'SETTLEMENT',
+        amount: -walletTransferAmount,
+        description: `Settlement transfer ${settlement.settlementNumber}`,
+        reference: settlement.settlementNumber,
+        createdBy: userId,
+        businessDate: getKenyaDateString(new Date()),
+        idempotencyKey: `SETTLEMENT:${coopId}:${settlement._id}`,
+        metadata: {
+          year: settlement.year,
+          month: settlement.month,
+          openingDebtCarry: draft.openingDebtCarry,
+          milkEarnings: draft.entitlement.milkEarnings,
+          feedRecovery: draft.entitlement.feedRecovery,
+          deferredFeedRecovery,
+          otherDeductions: draft.entitlement.otherDeductions,
+          settlementEntitlement: draft.entitlement.settlementEntitlement,
+          settlementAmount,
+          walletTransferAmount,
+          debtCarry: draft.entitlement.debtCarry,
+          note: 'Wallet-to-settlement-liability transfer plus deferred feed debt recovery; not a cash payment',
+        },
+        timestamp: new Date(),
+      }],
+    });
+    ledgerEntryId = posted.entry._id;
+  }
+
+  const lockedAt = new Date();
+  const updated = await Settlement.findOneAndUpdate(
+    {
+      _id: settlement._id,
+      cooperativeId: coopId,
+      status: settlement.status,
+    },
+    {
+      $set: {
+        status: 'SETTLED',
+        settledBy: userId,
+        settledAt: lockedAt,
+        lockedAt,
+        ledgerEntryId,
+        ...legacy,
+        generationMismatch: false,
+        generationDifference: 0,
+        amountPaid: 0,
+        pendingReserved: 0,
+        writtenOffNet: 0,
+        paymentStatus: 'UNPAID',
+      },
+    },
+    { returnDocument: 'after', session }
+  );
+  if (!updated) {
+    throw retryableConflict('Settlement row changed concurrently during lock; retry.');
+  }
+  return {
+    outcome: 'settled',
+    settlementId: settlement._id,
+    settlementAmount,
+    ledgerEntryId,
+  };
+};
+
+const finalizeSettlementBatch = async ({
+  batchId,
+  cooperativeId,
+  userId,
+  ip,
+  correlationId,
+  session,
+}) => {
+  const coopId = cooperativeId;
+  const batch = await SettlementBatch.findOne({
+    _id: batchId,
+    cooperativeId: coopId,
+  }).session(session);
+  assertBatchBelongsToCoop(batch, coopId);
+
+  if (['SETTLED', 'CLOSED'].includes(batch.status)) {
+    const settlements = await Settlement.find({
+      batchId: batch._id,
       cooperativeId: coopId,
     }).session(session);
-    assertBatchBelongsToCoop(batch, coopId);
-
-    // Retrying an already locked/closed batch returns the stored snapshot and
-    // never re-claims allocations, reposts wallet transfers or reopens liability.
-    if (['SETTLED', 'CLOSED'].includes(batch.status)) {
-      const settlements = await Settlement.find({
-        batchId: batch._id,
-        cooperativeId: coopId,
-      }).session(session);
-      return {
-        success: true,
-        batch,
-        settlements,
-        settledCount: settlements.filter((s) => s.status === 'SETTLED').length,
-        mismatchCount: settlements.filter((s) => s.status === 'MISMATCH').length,
-        totalPayableToFarmers: round2(
-          settlements
-            .filter((s) => s.status === 'SETTLED')
-            .reduce((sum, s) => sum + Number(s.settlementAmount || 0), 0)
-        ),
-        totalOwedByFarmers: round2(
-          settlements
-            .filter((s) => s.status === 'SETTLED')
-            .reduce((sum, s) => sum + Number(s.debtCarry || 0), 0)
-        ),
-        idempotentReplay: true,
-      };
-    }
-
-    if (!batch.nextPeriodStart || !batch.periodStart) {
-      const b = getPeriodBounds(batch.year, batch.month);
-      batch.periodStart = batch.periodStart || b.periodStart;
-      batch.periodEnd = batch.periodEnd || b.periodEnd;
-      batch.nextPeriodStart = batch.nextPeriodStart || b.nextPeriodStart;
-      await batch.save({ session });
-    }
-
-    const settleableFrom = ['GENERATED', 'APPROVED', 'PARTIALLY_SETTLED'];
-    if (!settleableFrom.includes(batch.status)) {
-      throw makeServiceError(`Batch is ${batch.status}, cannot settle`, 'BATCH_STATE_CONFLICT', 409);
-    }
-
-    const periodClosed = isPeriodClosed(batch.nextPeriodStart);
-    if (!periodClosed) {
-      throw makeServiceError(
-        `Cannot settle ${batch.year}-${String(batch.month).padStart(2, '0')}: ` +
-          `period closes at ${new Date(batch.nextPeriodStart).toISOString()}.`,
-        'PERIOD_NOT_CLOSED',
-        409
-      );
-    }
-
-    const lockedBatch = await lockSettlementBatch({
-      batchId,
-      cooperativeId: coopId,
-      fromStatuses: settleableFrom,
-      toStatus: 'SETTLING',
-      session,
-      userId,
-      conflictMessage: 'Another process is already settling this batch',
-    });
-
-    await createAuditLog(
-      userId,
-      'SETTLEMENT_BATCH_SETTLING_STARTED',
-      { batchId: lockedBatch._id, cooperativeId: coopId },
-      ip,
-      session
+    return buildSettlementReplayResult(batch, settlements);
+  }
+  if (!SETTLEMENT_RESUMABLE_BATCH_STATUSES.includes(batch.status)) {
+    throw makeServiceError(
+      `Batch is ${batch.status}, cannot finalize settlement`,
+      'BATCH_STATE_CONFLICT',
+      409
     );
+  }
 
-    // Ensure a settlement exists for any farmer with a planned allocation
-    // added after generation but before this lock.
-    const existingForBatch = await Settlement.find({
-      batchId: lockedBatch._id,
+  const settlements = await Settlement.find({
+    batchId: batch._id,
+    cooperativeId: coopId,
+  }).session(session);
+  const settledRows = settlements.filter((s) => s.status === 'SETTLED');
+  const mismatched = settlements.filter((s) => s.status === 'MISMATCH');
+  const pendingRows = settlements.filter((s) => SETTLEMENT_PENDING_STATUSES.includes(s.status));
+  const totalSettlementAmount = round2(
+    settledRows.reduce((sum, s) => sum + Number(s.settlementAmount || 0), 0)
+  );
+  const totalDebtCarry = round2(
+    settledRows.reduce((sum, s) => sum + Number(s.debtCarry || 0), 0)
+  );
+
+  const now = new Date();
+  const set = {
+    totalSettledFarmers: settledRows.length,
+    totalMismatchedFarmers: mismatched.length,
+    totalPayableToFarmers: totalSettlementAmount,
+    totalOwedByFarmers: totalDebtCarry,
+    totalPayable: totalSettlementAmount,
+    totalFarmers: settlements.length,
+    totalNetPayable: round2(
+      settledRows.reduce((sum, s) => sum + Number(s.settlementEntitlement || 0), 0)
+    ),
+  };
+  if (pendingRows.length > 0 || mismatched.length > 0) {
+    set.status = 'PARTIALLY_SETTLED';
+  } else if (settledRows.length === settlements.length) {
+    set.status = 'SETTLED';
+    set.settledBy = userId;
+    set.settledAt = now;
+  } else {
+    set.status = 'PARTIALLY_SETTLED';
+  }
+
+  const updated = await SettlementBatch.findOneAndUpdate(
+    {
+      _id: batch._id,
       cooperativeId: coopId,
-    }).session(session).lean();
-    const existingFarmerIds = new Set(existingForBatch.map((s) => String(s.farmerId)));
-    const plannedAllocations = await FeedRecoveryAllocation.find({
+      status: { $in: SETTLEMENT_RESUMABLE_BATCH_STATUSES },
+    },
+    { $set: set },
+    { returnDocument: 'after', session }
+  );
+  if (!updated) {
+    throw retryableConflict('Batch changed concurrently during settlement finalize; retry.');
+  }
+
+  await createAuditLog(
+    userId,
+    'SETTLEMENT_BATCH_SETTLED',
+    {
+      batchId: updated._id,
       cooperativeId: coopId,
-      year: lockedBatch.year,
-      month: lockedBatch.month,
-      status: 'PLANNED',
-    })
-      .select('farmerId')
-      .session(session)
-      .lean();
-    const missingFarmerIds = [
-      ...new Set(
-        plannedAllocations
-          .map((a) => String(a.farmerId))
-          .filter((id) => !existingFarmerIds.has(id))
-      ),
-    ];
-    if (missingFarmerIds.length > 0) {
-      const bounds = getPeriodBounds(lockedBatch.year, lockedBatch.month);
-      const farmers = await Farmer.find({
-        _id: { $in: missingFarmerIds },
+      status: updated.status,
+      settledCount: settledRows.length,
+      mismatchCount: mismatched.length,
+      pendingCount: pendingRows.length,
+      totalPayableToFarmers: updated.totalPayableToFarmers,
+      totalOwedByFarmers: updated.totalOwedByFarmers,
+      accountingVersion: 2,
+      correlationId: correlationId || null,
+    },
+    ip,
+    session
+  );
+
+  return {
+    success: true,
+    batch: updated,
+    settledCount: settledRows.length,
+    mismatchCount: mismatched.length,
+    pendingCount: pendingRows.length,
+    totalPayableToFarmers: updated.totalPayableToFarmers,
+    totalOwedByFarmers: updated.totalOwedByFarmers,
+  };
+};
+
+const settleBatch = async (batchId, userId, cooperativeId, ip = null, options = {}) => {
+  const coopId = requireCooperativeId(cooperativeId);
+  const correlationId = options?.correlationId || null;
+  const baseContext = settlementTxContext({
+    operation: 'settleBatch',
+    phase: 'settle_batch',
+    batchId,
+    cooperativeId: coopId,
+    userId,
+    correlationId,
+  });
+
+  try {
+    // Phase 1: short transaction that locks SETTLING (or resumes an existing
+    // SETTLING batch) and records the start audit atomically. It never loops
+    // over farmers, so it does not hold locks during wallet posting.
+    const lockPhase = await runWalletTransaction(async (session) => {
+      const batch = await SettlementBatch.findOne({
+        _id: batchId,
         cooperativeId: coopId,
       }).session(session);
-      const numbers = await allocateSettlementNumbers(coopId, farmers.length, session);
-      const docs = [];
-      for (let i = 0; i < farmers.length; i += 1) {
-        const farmer = farmers[i];
-        const draft = await computeFarmerV2Draft({
+      assertBatchBelongsToCoop(batch, coopId);
+
+      // Retrying an already locked/closed batch returns the stored snapshot and
+      // never re-claims allocations, reposts wallet transfers or reopens liability.
+      if (['SETTLED', 'CLOSED'].includes(batch.status)) {
+        const settlements = await Settlement.find({
+          batchId: batch._id,
           cooperativeId: coopId,
-          farmerId: farmer._id,
-          year: lockedBatch.year,
-          month: lockedBatch.month,
-          session,
-        });
-        docs.push(
-          buildSettlementDoc({
-            cooperativeId: coopId,
-            batchId: lockedBatch._id,
-            farmer,
-            bounds,
-            year: lockedBatch.year,
-            month: lockedBatch.month,
-            draft,
-            settlementNumber: numbers[i],
-            userId,
-            generationAt: new Date(),
-          })
+        }).session(session);
+        return { alreadyFinal: true, batch, settlements };
+      }
+
+      if (!batch.nextPeriodStart || !batch.periodStart || !batch.periodEnd) {
+        const b = getPeriodBounds(batch.year, batch.month);
+        batch.periodStart = batch.periodStart || b.periodStart;
+        batch.periodEnd = batch.periodEnd || b.periodEnd;
+        batch.nextPeriodStart = batch.nextPeriodStart || b.nextPeriodStart;
+        await batch.save({ session });
+      }
+
+      const wasSettling = batch.status === 'SETTLING';
+      if (!wasSettling && !SETTLEMENT_LOCKABLE_BATCH_STATUSES.includes(batch.status)) {
+        throw makeServiceError(`Batch is ${batch.status}, cannot settle`, 'BATCH_STATE_CONFLICT', 409);
+      }
+
+      const periodClosed = isPeriodClosed(batch.nextPeriodStart);
+      if (!periodClosed) {
+        throw makeServiceError(
+          `Cannot settle ${batch.year}-${String(batch.month).padStart(2, '0')}: ` +
+            `period closes at ${new Date(batch.nextPeriodStart).toISOString()}.`,
+          'PERIOD_NOT_CLOSED',
+          409
         );
       }
-      if (docs.length) {
-        await Settlement.insertMany(docs, { session, ordered: true });
+
+      let lockedBatch = batch;
+      if (!wasSettling) {
+        lockedBatch = await SettlementBatch.findOneAndUpdate(
+          {
+            _id: batch._id,
+            cooperativeId: coopId,
+            status: { $in: SETTLEMENT_LOCKABLE_BATCH_STATUSES },
+          },
+          {
+            $set: {
+              status: 'SETTLING',
+              settlingStartedBy: userId,
+              settlingStartedAt: new Date(),
+            },
+          },
+          { returnDocument: 'after', session }
+        );
+        if (!lockedBatch) {
+          throw retryableConflict('Batch changed concurrently during settlement lock; retry.');
+        }
+
+        await ensureSettlementsForPlannedAllocations({
+          batch: lockedBatch,
+          cooperativeId: coopId,
+          userId,
+          session,
+        });
+
+        await createAuditLog(
+          userId,
+          'SETTLEMENT_BATCH_SETTLING_STARTED',
+          {
+            batchId: lockedBatch._id,
+            cooperativeId: coopId,
+            resumedFrom: batch.status,
+            correlationId: correlationId || null,
+          },
+          ip,
+          session
+        );
       }
+      return { alreadyFinal: false, batch: lockedBatch };
+    }, {
+      maxAttempts: 6,
+      txOptions: TX_OPTS,
+      context: { ...baseContext, phase: 'lock_or_resume' },
+    });
+
+    if (lockPhase.alreadyFinal) {
+      return buildSettlementReplayResult(lockPhase.batch, lockPhase.settlements);
     }
 
-    const pending = await Settlement.find({
+    const lockedBatch = lockPhase.batch;
+
+    // Phase 2: one short transaction per pending farmer. Failures are isolated
+    // so committed farmers stay committed and a later call resumes the rest.
+    const pendingRows = await Settlement.find({
       batchId: lockedBatch._id,
       cooperativeId: coopId,
-      status: { $in: ['GENERATED', 'MISMATCH', 'OVERRIDE_REQUESTED'] },
+      status: { $in: SETTLEMENT_PENDING_STATUSES },
     })
       .sort({ _id: 1 })
-      .session(session);
+      .select('_id farmerId')
+      .lean();
 
     let settledCount = 0;
     let mismatchCount = 0;
+    const failures = [];
 
-    for (const settlement of pending) {
-      assertSettlementBelongsToCoop(settlement, coopId);
-
-      const farmer = await Farmer.findOne({
-        _id: settlement.farmerId,
-        cooperativeId: coopId,
-      })
-        .select('_id currentBalance lastLedgerId lastPostingSeq')
-        .session(session);
-      if (!farmer) throw makeServiceError(`Farmer ${settlement.farmerId} not found`, 'NOT_FOUND', 404);
-
-      const balanceSnapshot = createFarmerBalanceSnapshot(farmer.currentBalance);
-      const farmerCurrentBalance = balanceSnapshot.roundedBalance;
-      const lastLedger = await Ledger.findOne({
-        cooperativeId: coopId,
-        farmerId: settlement.farmerId,
-        type: { $in: WALLET_TYPES },
-      })
-        .sort({ postingSeq: -1, timestamp: -1, _id: -1 })
-        .select('runningBalance')
-        .session(session)
-        .lean();
-      const liveLedgerBalance = lastLedger ? round2(lastLedger.runningBalance) : 0;
-
-      if (!amountsMatch(farmerCurrentBalance, liveLedgerBalance)) {
-        // Wallet projection mismatch is an explicit reconciliation hold: do
-        // not claim recovery allocations or create liability for this row.
-        const diff = round2(liveLedgerBalance - farmerCurrentBalance);
-        const safeDraft = await computeFarmerV2Draft({
-          cooperativeId: coopId,
-          farmerId: settlement.farmerId,
-          year: lockedBatch.year,
-          month: lockedBatch.month,
-          session,
-        });
-        const mismatchLegacy = buildV2LegacyFields(safeDraft);
-        await Settlement.findOneAndUpdate(
-          { _id: settlement._id, cooperativeId: coopId },
-          {
-            $set: {
-              status: 'MISMATCH',
-              ...mismatchLegacy,
-              generationMismatch: true,
-              generationDifference: diff,
-              notes:
-                `Wallet mismatch: Farmer.currentBalance=${farmerCurrentBalance}, ` +
-                `liveLedgerBalance=${liveLedgerBalance}, diff=${diff}. ` +
-                'Reconcile projection before settlement lock.',
-            },
-          },
-          { session }
-        );
-        mismatchCount += 1;
-        continue;
-      }
-
-      // Claim every planned recovery allocation once. The conditional
-      // PLANNED -> APPLIED transition writes the same period guard row locked
-      // above, so concurrent allocation/lock transactions serialize.
-      const claim = await claimPlannedAllocations({
-        cooperativeId: coopId,
-        farmerId: settlement.farmerId,
-        year: lockedBatch.year,
-        month: lockedBatch.month,
-        settlementId: settlement._id,
-        batchId: lockedBatch._id,
-        session,
-      });
-
-      const draft = await computeFarmerV2Draft({
-        cooperativeId: coopId,
-        farmerId: settlement.farmerId,
-        year: lockedBatch.year,
-        month: lockedBatch.month,
-        session,
-        feedRecoveryOverride: claim.feedRecovery,
-        deferredFeedRecoveryOverride: claim.deferredFeedRecovery,
-        allocationIdsOverride: claim.ids,
-      });
-      const legacy = buildV2LegacyFields(draft);
-      const settlementAmount = draft.entitlement.settlementAmount;
-      const deferredFeedRecovery = round2(
-        Math.max(0, Number(draft.deferredFeedRecovery) || 0)
-      );
-      // The single SETTLEMENT transfer moves the liability amount S plus any
-      // applied deferred feed recovery that was never debited at purchase.
-      // Feed debt stays in the allocation subledger; no artificial feed wallet
-      // row is created and the transfer remains uncapped by the live wallet.
-      const walletTransferAmount = round2(settlementAmount + deferredFeedRecovery);
-
-      let ledgerEntryId = null;
-      if (walletTransferAmount > 0) {
-        const posted = await postWalletMovements({
-          cooperativeId: coopId,
-          farmerId: settlement.farmerId,
-          session,
-          allowNegativeBalance: true,
-          conflictCode: 'FARMER_BALANCE_CONFLICT',
-          conflictMessage: `Farmer balance changed concurrently during settlement: ${settlement.farmerId}`,
-          movements: [{
-            settlementId: settlement._id,
-            batchId: lockedBatch._id,
-            type: 'SETTLEMENT',
-            amount: -walletTransferAmount,
-            description: `Settlement transfer ${settlement.settlementNumber}`,
-            reference: settlement.settlementNumber,
-            createdBy: userId,
-            businessDate: getKenyaDateString(new Date()),
-            idempotencyKey: `SETTLEMENT:${coopId}:${settlement._id}`,
-            metadata: {
-              year: settlement.year,
-              month: settlement.month,
-              openingDebtCarry: draft.openingDebtCarry,
-              milkEarnings: draft.entitlement.milkEarnings,
-              feedRecovery: draft.entitlement.feedRecovery,
-              deferredFeedRecovery,
-              otherDeductions: draft.entitlement.otherDeductions,
-              settlementEntitlement: draft.entitlement.settlementEntitlement,
-              settlementAmount,
-              walletTransferAmount,
-              debtCarry: draft.entitlement.debtCarry,
-              note: 'Wallet-to-settlement-liability transfer plus deferred feed debt recovery; not a cash payment',
-            },
-            timestamp: new Date(),
-          }],
-        });
-        ledgerEntryId = posted.entry._id;
-      }
-
-      const lockedAt = new Date();
-      const updated = await Settlement.findOneAndUpdate(
-        {
-          _id: settlement._id,
-          cooperativeId: coopId,
-          status: { $in: ['GENERATED', 'MISMATCH', 'OVERRIDE_REQUESTED'] },
-        },
-        {
-          $set: {
-            status: 'SETTLED',
-            settledBy: userId,
-            settledAt: lockedAt,
-            lockedAt,
-            ledgerEntryId,
-            ...legacy,
-            generationMismatch: false,
-            generationDifference: 0,
-            amountPaid: 0,
-            pendingReserved: 0,
-            writtenOffNet: 0,
-            paymentStatus: 'UNPAID',
-          },
-        },
-        { returnDocument: 'after', session }
-      );
-      if (!updated) {
-        throw retryableConflict('Settlement row changed concurrently during lock; retry.');
-      }
-      settledCount += 1;
-    }
-
-    const settlements = await Settlement.find({
-      batchId: lockedBatch._id,
-      cooperativeId: coopId,
-    }).lean().session(session);
-
-    const settledRows = settlements.filter((s) => s.status === 'SETTLED');
-    const mismatched = settlements.filter((s) => s.status === 'MISMATCH');
-    const totalSettlementAmount = round2(
-      settledRows.reduce((sum, s) => sum + Number(s.settlementAmount || 0), 0)
-    );
-    const totalDebtCarry = round2(
-      settledRows.reduce((sum, s) => sum + Number(s.debtCarry || 0), 0)
-    );
-
-    lockedBatch.totalSettledFarmers = settledRows.length;
-    lockedBatch.totalMismatchedFarmers = mismatched.length;
-    lockedBatch.totalPayableToFarmers = totalSettlementAmount;
-    lockedBatch.totalOwedByFarmers = totalDebtCarry;
-    lockedBatch.totalPayable = totalSettlementAmount;
-    lockedBatch.totalFarmers = settlements.length;
-    lockedBatch.totalNetPayable = round2(
-      settledRows.reduce((sum, s) => sum + Number(s.settlementEntitlement || 0), 0)
-    );
-
-    if (mismatched.length > 0) {
-      lockedBatch.status = 'PARTIALLY_SETTLED';
-    } else if (settledRows.length === settlements.length) {
-      lockedBatch.status = 'SETTLED';
-      lockedBatch.settledBy = userId;
-      lockedBatch.settledAt = new Date();
-    } else {
-      lockedBatch.status = 'PARTIALLY_SETTLED';
-    }
-    await lockedBatch.save({ session });
-
-    await createAuditLog(
-      userId,
-      'SETTLEMENT_BATCH_SETTLED',
-      {
+    for (const pendingRow of pendingRows) {
+      const settlementId = pendingRow._id;
+      const farmerContext = settlementTxContext({
+        operation: 'settleBatch',
+        phase: 'settle_farmer',
         batchId: lockedBatch._id,
         cooperativeId: coopId,
-        settledCount,
-        mismatchCount,
-        totalPayableToFarmers: lockedBatch.totalPayableToFarmers,
-        totalOwedByFarmers: lockedBatch.totalOwedByFarmers,
-        accountingVersion: 2,
-      },
-      ip,
-      session
-    );
+        userId,
+        correlationId,
+        settlementId,
+        farmerId: pendingRow.farmerId,
+      });
+      try {
+        const outcome = await runWalletTransaction(async (session) => settleSingleSettlement({
+          settlementId,
+          batchId: lockedBatch._id,
+          cooperativeId: coopId,
+          userId,
+          session,
+        }), {
+          maxAttempts: 6,
+          txOptions: TX_OPTS,
+          context: farmerContext,
+        });
+        if (outcome.outcome === 'settled') settledCount += 1;
+        else if (outcome.outcome === 'mismatch') mismatchCount += 1;
+      } catch (error) {
+        annotateSettlementError(error, farmerContext);
+        failures.push({ settlementId: String(settlementId), error });
+        logger.error('Settlement farmer transaction failed', {
+          ...farmerContext,
+          error: serializeErrorForLog(error),
+        });
+      }
+    }
+
+    // Phase 3: short finalize transaction recomputes aggregates from committed
+    // settlement rows. Audit failure aborts only this phase, leaving the batch
+    // resumable in SETTLING with per-farmer progress intact.
+    let finalResult;
+    try {
+      finalResult = await runWalletTransaction(async (session) => finalizeSettlementBatch({
+        batchId: lockedBatch._id,
+        cooperativeId: coopId,
+        userId,
+        ip,
+        correlationId,
+        session,
+      }), {
+        maxAttempts: 6,
+        txOptions: TX_OPTS,
+        context: { ...baseContext, phase: 'finalize' },
+      });
+    } catch (error) {
+      annotateSettlementError(error, {
+        operation: 'settleBatch',
+        phase: 'finalize',
+        batchId: String(lockedBatch._id),
+        cooperativeId: String(coopId),
+        userId: String(userId),
+        correlationId,
+      });
+      throw error;
+    }
+
+    if (failures.length > 0 && !finalResult.idempotentReplay) {
+      const [firstFailure] = failures;
+      const error = firstFailure.error;
+      annotateSettlementError(error, {
+        phase: 'settle_farmer',
+        settlementId: firstFailure.settlementId,
+      });
+      try {
+        error.failedSettlements = failures.map((failure) => ({
+          settlementId: failure.settlementId,
+          error: serializeErrorForLog(failure.error, { includeStack: false }),
+        }));
+        error.partialSettlement = {
+          batchId: String(lockedBatch._id),
+          status: finalResult.batch?.status || null,
+          settledCount,
+          mismatchCount,
+          failedCount: failures.length,
+        };
+      } catch {
+        // diagnostics are best effort; preserve the first failure
+      }
+      throw error;
+    }
+
+    if (finalResult.idempotentReplay) return finalResult;
 
     return {
       success: true,
-      batch: lockedBatch,
+      batch: finalResult.batch,
       settledCount,
       mismatchCount,
-      totalPayableToFarmers: lockedBatch.totalPayableToFarmers,
-      totalOwedByFarmers: lockedBatch.totalOwedByFarmers,
+      totalPayableToFarmers: finalResult.batch.totalPayableToFarmers,
+      totalOwedByFarmers: finalResult.batch.totalOwedByFarmers,
+      pendingCount: finalResult.pendingCount,
     };
-  }, { maxAttempts: 5, txOptions: TX_OPTS });
+  } catch (error) {
+    const previousContext = error && typeof error === 'object' ? error.settlementContext : null;
+    annotateSettlementError(error, {
+      ...baseContext,
+      ...(previousContext?.phase ? {} : { phase: 'settle_batch' }),
+    });
+    logger.error('Settle batch error', {
+      ...baseContext,
+      error: serializeErrorForLog(error),
+    });
+    throw error;
+  }
 };
 
 // ─── Close ───────────────────────────────────────────────────
-const closeBatch = async (batchId, userId, cooperativeId, ip = null) => {
+const closeBatch = async (batchId, userId, cooperativeId, ip = null, options = {}) => {
   const coopId = requireCooperativeId(cooperativeId);
+  const correlationId = options?.correlationId || null;
   return runWalletTransaction(async (session) => {
     const batch = await SettlementBatch.findOne({
       _id: batchId,
@@ -1311,13 +1662,25 @@ const closeBatch = async (batchId, userId, cooperativeId, ip = null) => {
         year: batch.year,
         month: batch.month,
         note: 'Frozen allocations/calculation; unpaid liabilities remain payable',
+        correlationId: correlationId || null,
       },
       ip,
       session
     );
 
     return { success: true, batch: closed };
-  }, { maxAttempts: 3, txOptions: TX_OPTS });
+  }, {
+    maxAttempts: 3,
+    txOptions: TX_OPTS,
+    context: settlementTxContext({
+      operation: 'closeBatch',
+      phase: 'close',
+      batchId,
+      cooperativeId: coopId,
+      userId,
+      correlationId,
+    }),
+  });
 };
 
 // ─── Payment lifecycle ───────────────────────────────────────
@@ -2088,8 +2451,8 @@ const approveSettlementOverride = async (
       cooperativeId: coopId,
     }).session(session);
     if (!batch) throw makeServiceError('Batch not found', 'NOT_FOUND', 404);
-    if (['SETTLED', 'CLOSED'].includes(batch.status)) {
-      throw makeServiceError('Batch is already locked; override cannot alter closed periods', 'PERIOD_LOCKED', 409);
+    if (['SETTLING', 'SETTLED', 'CLOSED'].includes(batch.status)) {
+      throw makeServiceError('Batch is already locked; override cannot alter settling or closed periods', 'PERIOD_LOCKED', 409);
     }
     const current = await computeFarmerV2Draft({
       cooperativeId: coopId,

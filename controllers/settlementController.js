@@ -1,6 +1,27 @@
 const settlementService = require('../services/settlementService');
 const liabilityAdjustmentService = require('../services/liabilityAdjustmentService');
 const logger = require('../utils/logger');
+const { serializeErrorForLog } = require('../utils/logRedaction');
+
+const settlementCorrelationOptions = (req) => ({
+  correlationId: req.correlationId || req.get?.('x-correlation-id') || null,
+});
+
+const logSettlementFailure = (message, req, error, extra = {}) => {
+  logger.error(message, {
+    correlationId: req.correlationId || null,
+    method: req.method,
+    path: req.originalUrl || req.url,
+    cooperativeId: req.user?.cooperativeId ? String(req.user.cooperativeId) : null,
+    userId: req.user?.id ? String(req.user.id) : null,
+    batchId: req.params?.batchId != null ? String(req.params.batchId) : null,
+    settlementId: req.params?.settlementId != null ? String(req.params.settlementId) : null,
+    paymentId: req.params?.paymentId != null ? String(req.params.paymentId) : null,
+    adjustmentId: req.params?.adjustmentId != null ? String(req.params.adjustmentId) : null,
+    ...extra,
+    error: serializeErrorForLog(error),
+  });
+};
 
 const generateMonthlySettlements = async (req, res) => {
   try {
@@ -14,10 +35,10 @@ const generateMonthlySettlements = async (req, res) => {
     const y = parseInt(year, 10) || now.getUTCFullYear();
     const m = parseInt(month, 10) || (now.getUTCMonth() + 1);
 
-    const result = await settlementService.generateSettlements(cooperativeId, y, m, userId, req.ip);
+    const result = await settlementService.generateSettlements(cooperativeId, y, m, userId, req.ip, settlementCorrelationOptions(req));
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Generate settlements failed', { error: error.message, stack: error.stack });
+    logSettlementFailure('Generate settlements failed', req, error);
     const status = statusFor(error, 400);
     return res.status(status).json({ error: error.message || 'Generation failed' });
   }
@@ -28,11 +49,11 @@ const approveBatch = async (req, res) => {
     const { batchId } = req.params;
     const cooperativeId = req.user.cooperativeId;
     const userId = req.user.id;
-    const result = await settlementService.approveBatch(batchId, userId, cooperativeId, req.ip);
+    const result = await settlementService.approveBatch(batchId, userId, cooperativeId, req.ip, settlementCorrelationOptions(req));
     if (!result) throw new Error('No result returned from service');
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Approve batch failed', { error: error.message });
+    logSettlementFailure('Approve batch failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -42,11 +63,11 @@ const settleBatch = async (req, res) => {
     const { batchId } = req.params;
     const cooperativeId = req.user.cooperativeId;
     const userId = req.user.id;
-    const result = await settlementService.settleBatch(batchId, userId, cooperativeId, req.ip);
+    const result = await settlementService.settleBatch(batchId, userId, cooperativeId, req.ip, settlementCorrelationOptions(req));
     if (!result) throw new Error('No result returned from service');
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Settle batch failed', { error: error.message });
+    logSettlementFailure('Settle batch failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -63,7 +84,7 @@ const requestSettlementOverride = async (req, res) => {
     );
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Request settlement override failed', { error: error.message });
+    logSettlementFailure('Request settlement override failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -82,7 +103,7 @@ const approveSettlementOverride = async (req, res) => {
     );
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Approve settlement override failed', { error: error.message });
+    logSettlementFailure('Approve settlement override failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -98,7 +119,7 @@ const rejectSettlementOverride = async (req, res) => {
     );
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Reject settlement override failed', { error: error.message });
+    logSettlementFailure('Reject settlement override failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -109,10 +130,10 @@ const closeBatch = async (req, res) => {
     const { batchId } = req.params;
     const cooperativeId = req.user.cooperativeId;
     const userId = req.user.id;
-    const result = await settlementService.closeBatch(batchId, userId, cooperativeId, req.ip);
+    const result = await settlementService.closeBatch(batchId, userId, cooperativeId, req.ip, settlementCorrelationOptions(req));
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Close batch failed', { error: error.message });
+    logSettlementFailure('Close batch failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -125,7 +146,7 @@ const getBatch = async (req, res) => {
     if (!batch) throw new Error('Batch not found');
     return res.status(200).json({ success: true, batch });
   } catch (error) {
-    logger.error('Get batch failed', { error: error.message });
+    logSettlementFailure('Get batch failed', req, error);
     return res.status(statusFor(error, 404)).json({ error: error.message });
   }
 };
@@ -139,7 +160,7 @@ const getBatchSettlements = async (req, res) => {
     if (!result) throw new Error('No result returned from service');
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Get batch settlements failed', { error: error.message });
+    logSettlementFailure('Get batch settlements failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -152,7 +173,7 @@ const getPendingOverrides = async (req, res) => {
     const result = await settlementService.getPendingOverrides(cooperativeId, { page, limit });
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Get pending overrides failed', { error: error.message });
+    logSettlementFailure('Get pending overrides failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -179,7 +200,7 @@ const recordPayment = async (req, res) => {
     );
     return res.status(201).json(result);
   } catch (error) {
-    logger.error('Record payment failed', { error: error.message });
+    logSettlementFailure('Record payment failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -200,7 +221,7 @@ const confirmPayment = async (req, res) => {
     );
     return res.status(200).json(result);
   } catch (error) {
-    logger.error('Confirm payment failed', { error: error.message });
+    logSettlementFailure('Confirm payment failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -215,7 +236,7 @@ const getFarmerSettlements = async (req, res) => {
     );
     return res.status(200).json({ success: true, settlements });
   } catch (error) {
-    logger.error('Get farmer settlements failed', { error: error.message });
+    logSettlementFailure('Get farmer settlements failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -228,7 +249,7 @@ const getBatches = async (req, res) => {
     if (!result) throw new Error('No result returned from service');
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('Get batches failed', { error: error.message });
+    logSettlementFailure('Get batches failed', req, error);
     return res.status(statusFor(error, 500)).json({ error: error.message });
   }
 };
@@ -247,7 +268,7 @@ const cancelPayment = async (req, res) => {
     );
     return res.status(200).json(result);
   } catch (error) {
-    logger.error('Cancel payment failed', { error: error.message });
+    logSettlementFailure('Cancel payment failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -263,7 +284,7 @@ const failPayment = async (req, res) => {
     );
     return res.status(200).json(result);
   } catch (error) {
-    logger.error('Fail payment failed', { error: error.message });
+    logSettlementFailure('Fail payment failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -280,7 +301,7 @@ const reversePayment = async (req, res) => {
     );
     return res.status(200).json(result);
   } catch (error) {
-    logger.error('Reverse payment failed', { error: error.message });
+    logSettlementFailure('Reverse payment failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -290,7 +311,7 @@ const getPayment = async (req, res) => {
     const payment = await settlementService.getPayment(req.params.paymentId, req.user.cooperativeId);
     return res.status(200).json({ success: true, payment });
   } catch (error) {
-    logger.error('Get payment failed', { error: error.message });
+    logSettlementFailure('Get payment failed', req, error);
     return res.status(statusFor(error, 404)).json({ error: error.message });
   }
 };
@@ -300,7 +321,7 @@ const listPayments = async (req, res) => {
     const result = await settlementService.listPayments(req.user.cooperativeId, req.query);
     return res.status(200).json({ success: true, ...result });
   } catch (error) {
-    logger.error('List payments failed', { error: error.message });
+    logSettlementFailure('List payments failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -321,7 +342,7 @@ const requestLiabilityAdjustment = async (req, res) => {
     });
     return res.status(result.idempotentReplay ? 200 : 201).json(result);
   } catch (error) {
-    logger.error('Request liability adjustment failed', { error: error.message });
+    logSettlementFailure('Request liability adjustment failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };
@@ -337,7 +358,7 @@ const approveLiabilityAdjustment = async (req, res) => {
     });
     return res.status(200).json(result);
   } catch (error) {
-    logger.error('Approve liability adjustment failed', { error: error.message });
+    logSettlementFailure('Approve liability adjustment failed', req, error);
     return res.status(statusFor(error, 409)).json({ error: error.message });
   }
 };
@@ -353,7 +374,7 @@ const rejectLiabilityAdjustment = async (req, res) => {
     });
     return res.status(200).json(result);
   } catch (error) {
-    logger.error('Reject liability adjustment failed', { error: error.message });
+    logSettlementFailure('Reject liability adjustment failed', req, error);
     return res.status(statusFor(error, 409)).json({ error: error.message });
   }
 };
@@ -366,7 +387,7 @@ const listLiabilityAdjustments = async (req, res) => {
     );
     return res.status(200).json({ success: true, adjustments });
   } catch (error) {
-    logger.error('List liability adjustments failed', { error: error.message });
+    logSettlementFailure('List liability adjustments failed', req, error);
     return res.status(statusFor(error)).json({ error: error.message });
   }
 };

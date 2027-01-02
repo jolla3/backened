@@ -10,6 +10,8 @@ const Ledger = require('../models/ledger');
 const { WALLET_TYPES, isWalletLedgerType } = require('../models/ledgerTypes');
 const { updateFarmerBalance } = require('./ledgerUtils');
 const { getKenyaDateString } = require('./dateUtils');
+const logger = require('./logger');
+const { serializeErrorForLog } = require('./logRedaction');
 
 const round2 = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
 
@@ -24,6 +26,26 @@ const makeWalletError = (message, code, statusCode = 409, extra = {}) => {
 const createWalletConflictError = (message = 'Farmer wallet changed concurrently; retry with a fresh read.', code = 'WALLET_CONCURRENCY_CONFLICT') =>
   makeWalletError(message, code, 409);
 
+const hasWalletErrorLabel = (error, label) => {
+  if (!error || typeof error !== 'object') return false;
+  if (Array.isArray(error.errorLabels) && error.errorLabels.includes(label)) return true;
+  if (error.errorLabelSet && typeof error.errorLabelSet.has === 'function') {
+    try {
+      if (error.errorLabelSet.has(label)) return true;
+    } catch {
+      // malformed label set; fall through to predicate check
+    }
+  }
+  if (typeof error.hasErrorLabel === 'function') {
+    try {
+      if (error.hasErrorLabel(label)) return true;
+    } catch {
+      // malformed predicate; treat as absent
+    }
+  }
+  return false;
+};
+
 const isRetryableWalletConflict = (error) => {
   if (!error) return false;
   if ([
@@ -34,11 +56,31 @@ const isRetryableWalletConflict = (error) => {
     'FEED_RETURN_CONCURRENCY_CONFLICT',
   ].includes(error.code)) return true;
   if ([112, 251, 24, 11600, 11602, 13435, 13436].includes(Number(error.code))) return true;
-  if (typeof error.hasErrorLabel === 'function' && (
-    error.hasErrorLabel('TransientTransactionError') ||
-    error.hasErrorLabel('UnknownTransactionCommitResult')
-  )) return true;
+  if (error.codeName === 'WriteConflict' || error.codeName === 'TransientTransactionError') return true;
+  if (
+    hasWalletErrorLabel(error, 'TransientTransactionError') ||
+    hasWalletErrorLabel(error, 'UnknownTransactionCommitResult')
+  ) return true;
   return /write conflict|please retry your operation|transaction.*aborted/i.test(String(error.message || ''));
+};
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Bounded exponential backoff with equal jitter. `random` and `sleep` are
+// injectable so retry timing can be verified deterministically in tests.
+const computeRetryDelay = (attempt, {
+  baseDelayMs = 25,
+  maxDelayMs = 500,
+  random = Math.random,
+} = {}) => {
+  const safeBase = Math.max(0, Number(baseDelayMs) || 0);
+  const safeMax = Math.max(safeBase, Number(maxDelayMs) || safeBase);
+  const exponent = Math.max(0, Number(attempt) - 1);
+  const ceiling = Math.min(safeMax, safeBase * (2 ** exponent));
+  if (ceiling <= 0) return 0;
+  const jitterValue = Math.min(1, Math.max(0, Number(random()) || 0));
+  const half = ceiling / 2;
+  return Math.max(0, Math.min(safeMax, Math.round(half + jitterValue * (ceiling - half))));
 };
 
 const runQuery = async (query, { session = null, sort = null, select = null, lean = true } = {}) => {
@@ -363,10 +405,13 @@ const postWalletMovements = async ({
       }
       // Duplicate postingSeq or a concurrent uncommitted idempotency winner:
       // surface a retryable concurrency conflict so callers re-read fresh state.
-      throw createWalletConflictError(
+      // Keep the original driver error as cause so labels/code are not lost.
+      const conflict = createWalletConflictError(
         'Wallet ledger write collided with a concurrent posting; retry with a fresh read.',
         'WALLET_CONCURRENCY_CONFLICT'
       );
+      conflict.cause = error;
+      throw conflict;
     }
     throw error;
   }
@@ -407,48 +452,234 @@ const postWalletMovements = async ({
  * The callback receives a fresh session on every attempt so authoritative
  * reads are repeated rather than retrying only the Farmer update.
  */
+const annotateTransactionError = (error, diagnostics) => {
+  if (!error || typeof error !== 'object') return error;
+  try {
+    error.transactionDiagnostics = diagnostics;
+  } catch {
+    // some host errors are frozen; diagnostics are best-effort only
+  }
+  return error;
+};
+
 const runWalletTransaction = async (work, {
   maxAttempts = 3,
+  commitMaxAttempts = null,
   txOptions = undefined,
   sessionFactory = null,
+  retryBaseDelayMs = 25,
+  retryMaxDelayMs = 500,
+  sleep = defaultSleep,
+  random = Math.random,
+  onRetry = null,
+  context = null,
 } = {}) => {
+  const boundedMaxAttempts = Math.max(1, Number(maxAttempts) || 1);
+  const boundedCommitMaxAttempts = Math.max(
+    1,
+    Number(commitMaxAttempts) || boundedMaxAttempts
+  );
   let attempt = 0;
   let lastError = null;
-  while (attempt < maxAttempts) {
-    attempt += 1;
-    const session = sessionFactory
-      ? await sessionFactory(attempt)
-      : await mongoose.startSession();
-    let transactionStarted = false;
+  const delayFor = (retryAttempt) => computeRetryDelay(retryAttempt, {
+    baseDelayMs: retryBaseDelayMs,
+    maxDelayMs: retryMaxDelayMs,
+    random,
+  });
+  const notifyRetry = async (payload) => {
+    if (typeof onRetry !== 'function') return;
     try {
+      await onRetry(payload);
+    } catch {
+      // retry observer failures must never replace the original error
+    }
+  };
+
+  while (attempt < boundedMaxAttempts) {
+    attempt += 1;
+    let session = null;
+    let stage = 'start_session';
+    let transactionStarted = false;
+    let abortError = null;
+    let commitAttempt = 0;
+    try {
+      session = sessionFactory
+        ? await sessionFactory(attempt)
+        : await mongoose.startSession();
+      stage = 'start_transaction';
       if (txOptions) session.startTransaction(txOptions);
       else session.startTransaction();
       transactionStarted = true;
-      const result = await work(session, { attempt, maxAttempts });
+      stage = 'work';
+      const result = await work(session, { attempt, maxAttempts: boundedMaxAttempts });
       if (result && result.__abortWalletTransaction === true) {
+        stage = 'abort';
         await session.abortTransaction();
         transactionStarted = false;
         return result.value;
       }
-      await session.commitTransaction();
-      return result;
-    } catch (error) {
-      lastError = error;
-      if (transactionStarted || (typeof session.inTransaction === 'function' && session.inTransaction())) {
+
+      stage = 'commit';
+      // A commit that fails with UnknownTransactionCommitResult may already
+      // have committed on the server. Retry ONLY commitTransaction on this
+      // same session; never abort or rerun the financial work callback.
+      while (commitAttempt < boundedCommitMaxAttempts) {
+        commitAttempt += 1;
         try {
-          await session.abortTransaction();
-        } catch {
-          // ignore abort failure; the original error is authoritative
+          await session.commitTransaction();
+          transactionStarted = false;
+          return result;
+        } catch (commitError) {
+          if (!hasWalletErrorLabel(commitError, 'UnknownTransactionCommitResult')) {
+            throw commitError;
+          }
+          const willRetryCommit = commitAttempt < boundedCommitMaxAttempts;
+          const delayMs = willRetryCommit ? delayFor(commitAttempt) : 0;
+          const safeError = serializeErrorForLog(commitError, { includeStack: false });
+          const diagnostics = {
+            attempt,
+            maxAttempts: boundedMaxAttempts,
+            stage: 'commit',
+            commitAttempt,
+            maxCommitAttempts: boundedCommitMaxAttempts,
+            retryable: true,
+            willRetry: willRetryCommit,
+            delayMs: willRetryCommit ? delayMs : null,
+            context: context || undefined,
+            error: safeError,
+          };
+          annotateTransactionError(commitError, diagnostics);
+          if (!willRetryCommit) throw commitError;
+
+          logger.warn('Wallet transaction commit retrying after unknown result', {
+            operation: context?.operation || 'wallet_transaction',
+            correlationId: context?.correlationId || null,
+            attempt,
+            maxAttempts: boundedMaxAttempts,
+            stage: 'commit',
+            commitAttempt,
+            maxCommitAttempts: boundedCommitMaxAttempts,
+            delayMs,
+            context: context || undefined,
+            error: safeError,
+          });
+          await notifyRetry({
+            error: commitError,
+            diagnostics,
+            attempt,
+            maxAttempts: boundedMaxAttempts,
+            stage: 'commit',
+            commitAttempt,
+            maxCommitAttempts: boundedCommitMaxAttempts,
+            delayMs,
+          });
+          await sleep(delayMs);
         }
       }
-      if (!isRetryableWalletConflict(error) || attempt >= maxAttempts) {
-        throw error;
+      throw new Error('Wallet transaction commit retry loop exited unexpectedly');
+    } catch (error) {
+      lastError = error;
+      const failureStage = stage;
+      const unknownCommitResult = failureStage === 'commit' &&
+        hasWalletErrorLabel(error, 'UnknownTransactionCommitResult');
+      // Never abort after an unknown commit result: the transaction may have
+      // committed, and aborting/rerunning work could double-post finance rows.
+      if (
+        session &&
+        !unknownCommitResult &&
+        (transactionStarted || (
+          typeof session.inTransaction === 'function' && session.inTransaction()
+        ))
+      ) {
+        try {
+          await session.abortTransaction();
+        } catch (cleanupError) {
+          // ignore abort failure; the original error is authoritative
+          abortError = cleanupError;
+        }
       }
+      const retryable = isRetryableWalletConflict(error);
+      const willRetry = retryable && !unknownCommitResult && attempt < boundedMaxAttempts;
+      const delayMs = willRetry ? delayFor(attempt) : 0;
+      const safeError = serializeErrorForLog(error, { includeStack: false });
+      const diagnostics = {
+        attempt,
+        maxAttempts: boundedMaxAttempts,
+        stage: failureStage,
+        ...(failureStage === 'commit'
+          ? {
+            commitAttempt: Math.max(1, commitAttempt),
+            maxCommitAttempts: boundedCommitMaxAttempts,
+          }
+          : {}),
+        retryable,
+        willRetry,
+        delayMs: willRetry ? delayMs : null,
+        context: context || undefined,
+        error: safeError,
+        ...(abortError
+          ? { abortError: serializeErrorForLog(abortError, { includeStack: false }) }
+          : {}),
+      };
+      annotateTransactionError(error, diagnostics);
+
+      if (willRetry) {
+        logger.warn('Wallet transaction retrying after transient failure', {
+          operation: context?.operation || 'wallet_transaction',
+          correlationId: context?.correlationId || null,
+          attempt,
+          maxAttempts: boundedMaxAttempts,
+          stage: failureStage,
+          delayMs,
+          context: context || undefined,
+          error: safeError,
+        });
+        await notifyRetry({
+          error,
+          diagnostics,
+          attempt,
+          maxAttempts: boundedMaxAttempts,
+          stage: failureStage,
+          delayMs,
+        });
+        await sleep(delayMs);
+        continue;
+      }
+
+      if (retryable) {
+        try {
+          error.retryExhausted = true;
+          if (error.statusCode == null) error.statusCode = 409;
+        } catch {
+          // keep original error shape if it is not extensible
+        }
+      }
+      logger.error('Wallet transaction failed', {
+        operation: context?.operation || 'wallet_transaction',
+        correlationId: context?.correlationId || null,
+        attempt,
+        maxAttempts: boundedMaxAttempts,
+        stage: failureStage,
+        ...(failureStage === 'commit'
+          ? {
+            commitAttempt: Math.max(1, commitAttempt),
+            maxCommitAttempts: boundedCommitMaxAttempts,
+          }
+          : {}),
+        retryExhausted: Boolean(
+          retryable && (unknownCommitResult || attempt >= boundedMaxAttempts)
+        ),
+        context: context || undefined,
+        error: safeError,
+      });
+      throw error;
     } finally {
-      try {
-        if (typeof session.endSession === 'function') await session.endSession();
-      } catch {
-        // ignore session cleanup errors
+      if (session) {
+        try {
+          if (typeof session.endSession === 'function') await session.endSession();
+        } catch {
+          // ignore session cleanup errors
+        }
       }
     }
   }
@@ -462,6 +693,7 @@ module.exports = {
   getMaxPostingSeq,
   isRetryableWalletConflict,
   createWalletConflictError,
+  computeRetryDelay,
   runWalletTransaction,
   makeWalletError,
   round2,
